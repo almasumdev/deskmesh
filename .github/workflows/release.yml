@@ -1,8 +1,10 @@
 name: Release
 
-# Builds the Windows and Linux installers and attaches them to a GitHub release.
-# The Mac version is built and signed by packaging/publish-update.sh on the
-# maintainer's Mac, so its signing identity never leaves that computer.
+# Builds the Windows, Mac and Linux installers and attaches them to a GitHub
+# release. The Mac app is signed with the same identity every time, from the
+# MAC_SIGNING_* secrets, so an update keeps its permissions. Offering the release
+# to installed apps is a separate step, packaging/publish-update.sh, because the
+# key that signs updates never leaves the maintainer's computer.
 # Run it by pushing a tag like v0.1.0, which must match the version in Cargo.toml.
 
 on:
@@ -58,6 +60,44 @@ jobs:
       - run: packaging/linux/test-x11.sh target/release/deskmesh
       - run: gh release upload "$TAG" dist/* --clobber
 
+  macos:
+    name: macOS app
+    needs: prepare
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace
+      - name: Build for Apple silicon and Intel
+        run: |
+          cargo build --release -p deskmesh-app --target aarch64-apple-darwin
+          cargo build --release -p deskmesh-app --target x86_64-apple-darwin
+          lipo -create -output deskmesh-universal \
+            target/aarch64-apple-darwin/release/deskmesh \
+            target/x86_64-apple-darwin/release/deskmesh
+      - name: Set up signing
+        env:
+          SIGNING_P12: ${{ secrets.MAC_SIGNING_P12 }}
+          SIGNING_PASSWORD: ${{ secrets.MAC_SIGNING_PASSWORD }}
+          SIGNING_FINGERPRINT: ${{ secrets.MAC_SIGNING_FINGERPRINT }}
+        run: packaging/macos/signing-from-secrets.sh
+      - run: DESKMESH_BINARY=deskmesh-universal packaging/macos/build-app.sh
+      # The very same certificate as before, or Macs would ask for permissions again.
+      - name: Check the signature
+        env:
+          SIGNING_FINGERPRINT: ${{ secrets.MAC_SIGNING_FINGERPRINT }}
+        run: |
+          codesign --verify --strict dist/DeskMesh.app
+          mkdir certs && (cd certs && codesign -d --extract-certificates ../dist/DeskMesh.app)
+          signed=$(openssl x509 -inform DER -in certs/codesign0 -noout -fingerprint -sha1 | sed 's/.*=//; s/://g')
+          [ "$signed" = "$SIGNING_FINGERPRINT" ] || { echo "Signed with $signed, expected $SIGNING_FINGERPRINT"; exit 1; }
+      - run: gh release upload "$TAG" dist/*.zip --clobber
+
   windows:
     name: Windows installer
     needs: prepare
@@ -83,7 +123,7 @@ jobs:
 
   publish:
     name: Publish release
-    needs: [linux, windows]
+    needs: [linux, macos, windows]
     runs-on: ubuntu-latest
     steps:
       - run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false

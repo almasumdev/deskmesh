@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=DeskMesh
+Comment=One keyboard and mouse across all your computers
+Exec=deskmesh
+Icon=deskmesh
+Terminal=false
+Categories=Utility;Network;

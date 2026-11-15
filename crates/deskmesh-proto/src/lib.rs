@@ -1,0 +1,83 @@
+//! Wire messages, the platform-neutral input event model and key codes.
+//!
+//! Everything that travels between two DeskMesh peers is defined here, so
+//! both sides of a connection always agree on the format.
+
+use serde::{Deserialize, Serialize};
+
+pub mod keys;
+mod session;
+
+pub use session::{
+    Button, ClipboardData, Course, Edge, LayoutPlace, Motion, PeerStatus, Refusal, Session,
+};
+
+/// Version of the peer-to-peer protocol. Goes up when messages are added, which
+/// older versions skip.
+pub const PROTOCOL_VERSION: u16 = 8;
+/// The oldest version this one can work with. Only goes up on a change older
+/// versions can't skip. `Hello` and `PairRequest` must never change shape, or
+/// two versions couldn't even tell each other this.
+pub const OLDEST_COMPATIBLE_PROTOCOL: u16 = 7;
+
+/// Whether this version and another one, as it describes itself, can work
+/// together.
+pub fn compatible_with(protocol: u16, oldest: u16) -> bool {
+    protocol >= OLDEST_COMPATIBLE_PROTOCOL && oldest <= PROTOCOL_VERSION
+}
+
+/// One display, in the sending OS's desktop coordinates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Screen {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub scale: f64,
+    pub primary: bool,
+}
+
+/// What a device tells its peers about itself.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeviceInfo {
+    pub name: String,
+    pub os: String,
+    pub app_version: String,
+    pub screens: Vec<Screen>,
+}
+
+/// Messages on the control stream, the first stream of every connection.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Control {
+    /// First message between devices that are already paired. Each side
+    /// sends one.
+    Hello {
+        protocol: u16,
+        oldest: u16,
+        device: DeviceInfo,
+    },
+    /// First message between devices that are not paired yet. Each side
+    /// sends one, then both show the pairing code.
+    PairRequest {
+        protocol: u16,
+        oldest: u16,
+        device: DeviceInfo,
+    },
+    /// Each side's answer to "do the codes match?". Pairing succeeds only
+    /// if both accept.
+    PairDecision { accepted: bool },
+    /// The other side refuses this connection. `protocol` is its version, so
+    /// this side can tell which of them is older.
+    Reject { reason: RejectReason, protocol: u16 },
+    /// Keyboard and mouse control between two connected peers.
+    Session(Session),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RejectReason {
+    /// The receiving device has no record of the sender (never paired, or
+    /// forgotten).
+    NotPaired,
+    /// The two devices run incompatible protocol versions.
+    IncompatibleVersion,
+}

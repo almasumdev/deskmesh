@@ -1,0 +1,4 @@
+[DeskMesh]
+title=DeskMesh
+description=One keyboard and mouse across all your computers.
+ports=47031/udp|5353/udp

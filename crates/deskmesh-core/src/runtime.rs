@@ -1,0 +1,1112 @@
+//! Runs the engine against this computer's real keyboard, mouse and
+//! network connections.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use deskmesh_net::{DeviceId, Node, NodeEvent};
+use deskmesh_platform::{
+    self as platform, Capture, Clipboard, ClipboardChange, ClipboardContent, Injector, MouseButton,
+    Obstacle, Origin, PlatformError, RawEvent,
+};
+use deskmesh_proto::{Button, DeviceInfo, Edge, LayoutPlace, Motion, PeerStatus, Screen, Session};
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::MissedTickBehavior;
+
+use crate::clipboard_sync;
+use crate::engine::{Action, Engine, Inject, LocalInput, Mode, Os, PeerInfo};
+
+/// While forwarding, a heartbeat goes out whenever the pointer has been
+/// still this long, so Wi-Fi radios stay awake and motion stays smooth.
+const HEARTBEAT: Duration = Duration::from_millis(20);
+
+/// Pointer movement goes out at most this often (125 times a second). A
+/// gaming mouse reports up to 1000 times a second, far more than a screen can
+/// show, and each packet takes up airtime on Wi-Fi.
+const MOTION_PACE: Duration = Duration::from_millis(8);
+
+/// How long a peer has to accept control before the pointer comes back. Longer
+/// than the stalls seen on weak Wi-Fi, and short enough not to feel stuck.
+const ANSWER_WAIT: Duration = Duration::from_secs(2);
+
+/// A gap in pointer data this long gets logged as a network stall.
+const NETWORK_STALL: Duration = Duration::from_millis(100);
+
+/// When the other computer in a session has sent nothing for this long, control
+/// ends rather than leave the pointer stuck there and this computer's own input
+/// held back. Longer than the 2-second Wi-Fi dropouts measured on a Mac, which
+/// come back by themselves.
+const SILENCE: Duration = Duration::from_secs(3);
+
+/// How often the computer beyond a nearby edge is woken while the pointer stays
+/// near it.
+const WAKE_EVERY: Duration = Duration::from_millis(100);
+
+/// How often a smoothed scroll sends its next small step.
+const SCROLL_STEP: Duration = Duration::from_millis(8);
+const SMOOTH_SCROLL: bool = cfg!(target_os = "macos");
+/// How often to check for an admin window or password field blocking input.
+const OBSTACLE_CHECK: Duration = Duration::from_millis(500);
+/// How often to check whether the screens have changed.
+const SCREENS_CHECK: Duration = Duration::from_secs(2);
+
+pub struct KvmOptions {
+    pub layout: HashMap<Edge, DeviceId>,
+    /// Also act on input DeskMesh injected itself (for tests that drive the
+    /// local keyboard and mouse).
+    pub include_injected: bool,
+    /// Sync the clipboard with connected peers.
+    pub clipboard: bool,
+    /// Answer test requests about the clipboard.
+    pub test_mode: bool,
+    /// Ctrl acts as Cmd/Windows on the other system, and the other way round.
+    pub swap_ctrl_cmd: bool,
+    /// How far the pointer moves on other computers, 1.0 being the same
+    /// distance as here.
+    pub pointer_speed: f64,
+    /// How long the pointer must push against an edge before it crosses.
+    pub edge_delay: Duration,
+    /// Scroll the other way on other computers.
+    pub reverse_scroll: bool,
+    /// How long after arriving the pointer has to stay. Tests drive crossings
+    /// faster than a hand can, so they turn this off.
+    pub arrival_guard: Duration,
+}
+
+#[derive(Debug)]
+pub enum KvmEvent {
+    /// A network event the engine does not consume.
+    Node(NodeEvent),
+    Mode(Mode),
+    PeerStatus(DeviceId, PeerStatus),
+    /// Something worth telling the user once.
+    Info(String),
+    /// A line for the log only.
+    Log(String),
+    /// A peer's map of where every computer sits.
+    PeerArrangement {
+        id: DeviceId,
+        version: u64,
+        places: Vec<LayoutPlace>,
+    },
+    /// A peer's answer to [`Kvm::request_clipboard_status`].
+    ClipboardStatus(DeviceId, String),
+    /// Something blocks sharing right now (`Some`, with what to tell the
+    /// user), or the block cleared (`None`).
+    Notice(Option<String>),
+}
+
+enum Command {
+    RequestStatus(DeviceId),
+    Status(oneshot::Sender<KvmStatus>),
+    SetLayout(HashMap<Edge, DeviceId>),
+    SetPaused(bool),
+    SetMayControl(DeviceId, bool),
+    SetClipboard { enabled: bool, max_bytes: usize },
+    SetSwapCtrlCmd(bool),
+    SetPointerSpeed(f64),
+    SetEdgeDelay(Duration),
+    SetReverseScroll(bool),
+    TakeBack,
+    RequestClipboardStatus(DeviceId),
+    Stop,
+}
+
+/// This computer's view of the session.
+#[derive(Debug, Clone)]
+pub struct KvmStatus {
+    pub mode: Mode,
+    pub local: PeerStatus,
+    /// Pointer movements forwarded so far.
+    pub motions_sent: u64,
+    /// Events seen from a real keyboard or mouse so far. Tests use this to
+    /// tell when someone was using the computer during a run.
+    pub device_events: u64,
+}
+
+/// Handle to the running keyboard and mouse sharing.
+pub struct Kvm {
+    commands: mpsc::UnboundedSender<Command>,
+    clipboard: Option<Arc<Clipboard>>,
+}
+
+impl Kvm {
+    /// Takes over the node's events and starts capturing input. Must be
+    /// called from inside a Tokio runtime.
+    pub fn start(
+        node: Node,
+        events: mpsc::UnboundedReceiver<NodeEvent>,
+        options: KvmOptions,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<KvmEvent>), PlatformError> {
+        let mut engine = Engine::new(Os::from_name(platform::os_name()), current_screens()?);
+        let edges: Vec<Edge> = options.layout.keys().copied().collect();
+        engine.set_layout(options.layout);
+        engine.set_edge_delay(options.edge_delay, platform::reports_only_edge_arrivals());
+        engine.set_reverse_scroll(options.reverse_scroll);
+        engine.set_arrival_guard(options.arrival_guard);
+        engine.set_jump_order(node.peers().iter().map(|p| p.id).collect());
+
+        let (input_tx, input) = mpsc::unbounded_channel();
+        let device_events = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&device_events);
+        let handler = move |raw: RawEvent, origin: Origin| {
+            if origin == Origin::Device {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+            let _ = input_tx.send((local_input(raw), origin != Origin::OtherApp));
+        };
+        let capture = if options.include_injected {
+            Capture::start_including_injected(handler)?
+        } else {
+            Capture::start(handler)?
+        };
+
+        capture.set_edges(&edges);
+
+        let (inject, inject_rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("deskmesh-inject".into())
+            .spawn(move || inject_loop(inject_rx))
+            .map_err(|e| PlatformError::Os(format!("could not start the input thread: {e}")))?;
+
+        let (out, out_rx) = mpsc::unbounded_channel();
+        let (commands, commands_rx) = mpsc::unbounded_channel();
+        let (changes_tx, clip_changes) = mpsc::unbounded_channel();
+        let clipboard = if options.clipboard {
+            Clipboard::start(move |change| {
+                let _ = changes_tx.send(change);
+            })
+            .ok()
+            .map(Arc::new)
+        } else {
+            None
+        };
+        let (received_tx, clip_received) = mpsc::unbounded_channel();
+        let parts = Parts {
+            clipboard: clipboard.clone(),
+            clip_changes,
+            clip_received,
+            received_tx,
+            clip_enabled: true,
+            clip_max_bytes: clipboard_sync::DEFAULT_MAX_BYTES,
+            clip_seq: Arc::new(AtomicU64::new(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |since| since.as_millis() as u64),
+            )),
+            clip_seen: Arc::default(),
+            clip_latest: Arc::default(),
+            test_mode: options.test_mode,
+            swap_ctrl_cmd: options.swap_ctrl_cmd,
+            pointer_speed: options.pointer_speed,
+            last_motion_in: None,
+            heard_controller: None,
+            target_packets: None,
+            last_wake: None,
+            edges,
+            engine,
+            node,
+            events,
+            input,
+            capture,
+            inject,
+            out,
+            commands: commands_rx,
+            device_events,
+        };
+        tokio::spawn(parts.run());
+        Ok((
+            Self {
+                commands,
+                clipboard,
+            },
+            out_rx,
+        ))
+    }
+
+    /// Asks a peer for its status; the answer arrives as [`KvmEvent::PeerStatus`].
+    pub fn request_peer_status(&self, id: DeviceId) {
+        let _ = self.commands.send(Command::RequestStatus(id));
+    }
+
+    pub async fn status(&self) -> Option<KvmStatus> {
+        let (tx, rx) = oneshot::channel();
+        self.commands.send(Command::Status(tx)).ok()?;
+        rx.await.ok()
+    }
+
+    /// Turns clipboard sync on or off and sets the largest item to send.
+    pub fn set_clipboard(&self, enabled: bool, max_bytes: usize) {
+        let _ = self
+            .commands
+            .send(Command::SetClipboard { enabled, max_bytes });
+    }
+
+    /// Tests: this computer's clipboard, if sync is running.
+    pub fn clipboard(&self) -> Option<Arc<Clipboard>> {
+        self.clipboard.clone()
+    }
+
+    /// Tests: asks a peer started in test mode what is on its clipboard.
+    pub fn request_clipboard_status(&self, id: DeviceId) {
+        let _ = self.commands.send(Command::RequestClipboardStatus(id));
+    }
+
+    /// Stops sharing: input is unblocked and anything held is released.
+    pub fn stop(&self) {
+        let _ = self.commands.send(Command::Stop);
+    }
+
+    /// Something that stops sharing from any thread, for when the system is
+    /// shutting down.
+    pub fn stopper(&self) -> impl Fn() + Send + Sync + 'static {
+        let commands = self.commands.clone();
+        move || {
+            let _ = commands.send(Command::Stop);
+        }
+    }
+
+    /// Turns sharing off or on.
+    pub fn set_paused(&self, paused: bool) {
+        let _ = self.commands.send(Command::SetPaused(paused));
+    }
+
+    /// Applies a changed "may control this computer" permission right away.
+    pub fn set_may_control(&self, id: DeviceId, may_control: bool) {
+        let _ = self.commands.send(Command::SetMayControl(id, may_control));
+    }
+
+    /// Applies a changed pointer speed right away.
+    pub fn set_pointer_speed(&self, speed: f64) {
+        let _ = self.commands.send(Command::SetPointerSpeed(speed));
+    }
+
+    /// Applies a changed delay before crossing right away.
+    pub fn set_edge_delay(&self, delay: Duration) {
+        let _ = self.commands.send(Command::SetEdgeDelay(delay));
+    }
+
+    /// Applies a changed scroll direction right away.
+    pub fn set_reverse_scroll(&self, on: bool) {
+        let _ = self.commands.send(Command::SetReverseScroll(on));
+    }
+
+    /// Brings control back to this computer.
+    pub fn take_back(&self) {
+        let _ = self.commands.send(Command::TakeBack);
+    }
+
+    /// Applies a changed Ctrl and Cmd swap right away.
+    pub fn set_swap_ctrl_cmd(&self, on: bool) {
+        let _ = self.commands.send(Command::SetSwapCtrlCmd(on));
+    }
+
+    pub fn set_layout(&self, layout: HashMap<Edge, DeviceId>) {
+        let _ = self.commands.send(Command::SetLayout(layout));
+    }
+}
+
+/// What to tell the user about an obstacle, when it matters in this mode.
+fn obstacle_notice(obstacle: Option<Obstacle>, mode: Mode) -> Option<&'static str> {
+    match (obstacle, mode) {
+        (Some(Obstacle::AdminWindow), Mode::Receiving(_)) => Some(
+            "Can't control an administrator window. Click another window on this computer, \
+             or run DeskMesh as administrator.",
+        ),
+        (Some(Obstacle::SecureScreen), _) => Some(
+            "Windows is showing a sign-in screen or administrator prompt. Answer it with this \
+             computer's own keyboard and mouse.",
+        ),
+        (Some(Obstacle::DesktopRefused), _) => Some(
+            "This desktop didn't allow DeskMesh to use the keyboard and mouse. Quit and open \
+             DeskMesh again to be asked again.",
+        ),
+        (Some(Obstacle::SecureInput), Mode::Local | Mode::Sending(_)) => Some(
+            "Typing is paused while a password field is active on this Mac. Click outside the field to continue.",
+        ),
+        _ => None,
+    }
+}
+
+fn current_screens() -> Result<Vec<Screen>, PlatformError> {
+    Ok(platform::screens()?
+        .into_iter()
+        .map(|s| Screen {
+            x: s.x,
+            y: s.y,
+            width: s.width,
+            height: s.height,
+            scale: s.scale,
+            primary: s.primary,
+        })
+        .collect())
+}
+
+fn local_input(raw: RawEvent) -> LocalInput {
+    match raw {
+        RawEvent::Motion { x, y, dx, dy } => LocalInput::Motion { x, y, dx, dy },
+        RawEvent::Button {
+            button, pressed, ..
+        } => LocalInput::Button {
+            button: to_proto(button),
+            pressed,
+        },
+        RawEvent::Scroll { dx, dy } => LocalInput::Scroll { dx, dy },
+        RawEvent::Key { code, pressed } => LocalInput::Key { code, pressed },
+    }
+}
+
+fn to_proto(button: MouseButton) -> Button {
+    match button {
+        MouseButton::Left => Button::Left,
+        MouseButton::Right => Button::Right,
+        MouseButton::Middle => Button::Middle,
+        MouseButton::Back => Button::Back,
+        MouseButton::Forward => Button::Forward,
+    }
+}
+
+fn to_platform(button: Button) -> MouseButton {
+    match button {
+        Button::Left => MouseButton::Left,
+        Button::Right => MouseButton::Right,
+        Button::Middle => MouseButton::Middle,
+        Button::Back => MouseButton::Back,
+        Button::Forward => MouseButton::Forward,
+    }
+}
+
+/// Injection runs on its own thread: the OS handles are not shareable, and
+/// a slow injection must never hold up the network.
+fn inject_loop(commands: std::sync::mpsc::Receiver<Inject>) {
+    let Ok(mut injector) = Injector::new() else {
+        return;
+    };
+    let mut scroll = ScrollSmoother::default();
+    let mut next_step = Instant::now();
+    // A command read while looking for newer pointer positions.
+    let mut held_back = None;
+    loop {
+        let command = if held_back.is_some() {
+            held_back.take()
+        } else if scroll.active() {
+            match commands.recv_timeout(next_step.saturating_duration_since(Instant::now())) {
+                Ok(command) => Some(command),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match commands.recv() {
+                Ok(command) => Some(command),
+                Err(_) => break,
+            }
+        };
+        let _ = match command {
+            Some(Inject::MoveTo(mut x, mut y)) => {
+                // If moves have queued up, only the newest position matters.
+                // Posting them all would leave the pointer running behind.
+                while let Ok(newer) = commands.try_recv() {
+                    if let Inject::MoveTo(newer_x, newer_y) = newer {
+                        (x, y) = (newer_x, newer_y);
+                    } else {
+                        held_back = Some(newer);
+                        break;
+                    }
+                }
+                injector.move_to(x, y)
+            }
+            Some(Inject::MoveBy(dx, dy)) => injector.move_by(dx, dy),
+            Some(Inject::Button(button, pressed)) => injector.button(to_platform(button), pressed),
+            Some(Inject::Scroll(dx, dy)) if SMOOTH_SCROLL => {
+                if !scroll.active() {
+                    next_step = Instant::now();
+                }
+                scroll.add(dx, dy);
+                Ok(())
+            }
+            Some(Inject::Scroll(dx, dy)) => injector.scroll(dx, dy),
+            Some(Inject::Key(code, pressed)) => injector.key(code, pressed),
+            Some(Inject::ReleaseAll) => {
+                scroll = ScrollSmoother::default();
+                injector.release_all();
+                Ok(())
+            }
+            None => Ok(()),
+        };
+        if scroll.active() && Instant::now() >= next_step {
+            let (dx, dy) = scroll.step();
+            let _ = injector.scroll(dx, dy);
+            next_step = Instant::now() + SCROLL_STEP;
+        }
+    }
+    // Dropping the injector releases anything still held.
+}
+
+/// Spreads a wheel notch over several small scrolls. Windows apps animate
+/// wheel notches themselves; on a Mac a notch would otherwise be one jump.
+#[derive(Default)]
+struct ScrollSmoother {
+    dx: f64,
+    dy: f64,
+}
+
+impl ScrollSmoother {
+    /// Below this, in notches, what is left goes out in one last step.
+    const LAST_STEP: f64 = 0.02;
+    /// The share of what is left to scroll that each step takes.
+    const SHARE: f64 = 0.35;
+
+    fn active(&self) -> bool {
+        self.dx != 0.0 || self.dy != 0.0
+    }
+
+    fn add(&mut self, dx: f64, dy: f64) {
+        // Turning the wheel the other way drops what was left of the old way.
+        if self.dx * dx < 0.0 {
+            self.dx = 0.0;
+        }
+        if self.dy * dy < 0.0 {
+            self.dy = 0.0;
+        }
+        self.dx += dx;
+        self.dy += dy;
+    }
+
+    fn step(&mut self) -> (f64, f64) {
+        let take = |left: &mut f64| {
+            let amount = if left.abs() <= Self::LAST_STEP {
+                *left
+            } else {
+                *left * Self::SHARE
+            };
+            *left -= amount;
+            amount
+        };
+        (take(&mut self.dx), take(&mut self.dy))
+    }
+}
+
+/// A copy made here, framed and ready to send.
+struct LatestCopy {
+    framed: Vec<u8>,
+    at: Instant,
+    sent_to: HashSet<DeviceId>,
+}
+
+/// A computer connecting this soon after a copy gets it. Short, because this
+/// replaces whatever that computer has on its clipboard.
+const LATEST_COPY_LASTS: Duration = Duration::from_secs(60);
+
+struct Parts {
+    clipboard: Option<Arc<Clipboard>>,
+    /// Copies made on this computer.
+    clip_changes: mpsc::UnboundedReceiver<ClipboardChange>,
+    /// Decoded copies from peers, ready to put on the clipboard.
+    clip_received: mpsc::UnboundedReceiver<ClipboardContent>,
+    received_tx: mpsc::UnboundedSender<ClipboardContent>,
+    clip_enabled: bool,
+    clip_max_bytes: usize,
+    /// Numbers copies from here, so another computer can drop an older one that
+    /// arrives after a newer one. Starts from the time, so it keeps going up
+    /// across restarts.
+    clip_seq: Arc<AtomicU64>,
+    /// The newest copy seen from each computer.
+    clip_seen: Arc<Mutex<HashMap<DeviceId, u64>>>,
+    /// The newest copy from here, to give a computer that connects soon after.
+    clip_latest: Arc<Mutex<Option<LatestCopy>>>,
+    test_mode: bool,
+    swap_ctrl_cmd: bool,
+    pointer_speed: f64,
+    last_motion_in: Option<Instant>,
+    /// When anything last came from the computer in control of this one.
+    heard_controller: Option<Instant>,
+    /// Packets counted from the computer being controlled, and since when the
+    /// count has stood still.
+    target_packets: Option<(DeviceId, u64, Instant)>,
+    /// When the computer beyond a nearby edge was last woken.
+    last_wake: Option<Instant>,
+    /// The edges that lead to another computer.
+    edges: Vec<Edge>,
+    engine: Engine,
+    node: Node,
+    events: mpsc::UnboundedReceiver<NodeEvent>,
+    /// Captured input, and whether it came from a real device.
+    input: mpsc::UnboundedReceiver<(LocalInput, bool)>,
+    capture: Capture,
+    inject: std::sync::mpsc::Sender<Inject>,
+    out: mpsc::UnboundedSender<KvmEvent>,
+    commands: mpsc::UnboundedReceiver<Command>,
+    device_events: Arc<AtomicU64>,
+}
+
+impl Parts {
+    async fn run(mut self) {
+        let mut heartbeat = tokio::time::interval(HEARTBEAT);
+        heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut last_motion = Instant::now();
+        // Movement waiting for its turn on the network.
+        let mut waiting: Option<(DeviceId, Motion)> = None;
+        let mut last_sent = Instant::now();
+        let mut answer_due: Option<Instant> = None;
+        let mut pace = tokio::time::interval(MOTION_PACE);
+        pace.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut obstacle_check = tokio::time::interval(OBSTACLE_CHECK);
+        obstacle_check.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut notice: Option<&'static str> = None;
+        let mut screens_check = tokio::time::interval(SCREENS_CHECK);
+        screens_check.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut screens = current_screens().ok();
+        loop {
+            let actions = tokio::select! {
+                Some((input, physical)) = self.input.recv() => {
+                    let actions = self.engine.on_local_from(input, physical);
+                    self.wake_what_is_ahead();
+                    actions
+                }
+                event = self.events.recv() => match event {
+                    Some(event) => self.on_node_event(event),
+                    None => break,
+                },
+                Some(change) = self.clip_changes.recv() => {
+                    self.on_clipboard_change(change);
+                    Vec::new()
+                }
+                Some(content) = self.clip_received.recv() => {
+                    if let Some(clipboard) = &self.clipboard {
+                        clipboard.write(content);
+                    }
+                    Vec::new()
+                }
+                Some(command) = self.commands.recv() => {
+                    if matches!(command, Command::Stop) {
+                        break;
+                    }
+                    self.on_command(command)
+                }
+                _ = obstacle_check.tick() => {
+                    let obstacle = platform::input_obstacle();
+                    let now = obstacle_notice(obstacle, self.engine.mode());
+                    if now != notice {
+                        notice = now;
+                        let _ = self.out.send(KvmEvent::Notice(now.map(str::to_string)));
+                    }
+                    // Input can't cross it either way, and someone has to be able
+                    // to answer it.
+                    if obstacle == Some(Obstacle::SecureScreen) {
+                        self.engine.give_up_control()
+                    } else {
+                        Vec::new()
+                    }
+                }
+                // Each check on Wayland would open a session with the desktop.
+                _ = screens_check.tick(), if !platform::reports_only_edge_arrivals() => {
+                    if let Ok(now) = current_screens()
+                        && screens.as_ref() != Some(&now)
+                    {
+                        self.engine.set_screens(now.clone());
+                        screens = Some(now);
+                    }
+                    Vec::new()
+                }
+                _ = heartbeat.tick() => {
+                    if answer_due.is_some_and(|due| Instant::now() >= due) {
+                        answer_due = None;
+                        self.engine.answer_timed_out()
+                    } else if self.controller_went_quiet() {
+                        self.engine.controller_silent()
+                    } else if self.target_went_quiet() {
+                        self.engine.target_silent()
+                    } else if last_motion.elapsed() >= HEARTBEAT {
+                        self.engine.heartbeat()
+                    } else {
+                        Vec::new()
+                    }
+                }
+                _ = pace.tick(), if waiting.is_some() => {
+                    if let Some((id, motion)) = waiting.take() {
+                        self.send_motion(id, motion);
+                        last_sent = Instant::now();
+                    }
+                    Vec::new()
+                }
+            };
+            let mut actions = VecDeque::from(actions);
+            while let Some(action) = actions.pop_front() {
+                // The rest of what was planned assumed this would work.
+                if action == Action::Block(true) && !self.capture.set_swallow(true) {
+                    actions = self.engine.block_failed().into();
+                    answer_due = None;
+                    continue;
+                }
+                if action == Action::Block(true) {
+                    continue;
+                }
+                if let Action::Motion(id, motion) = action {
+                    last_motion = Instant::now();
+                    if let Some(earlier) = waiting.take() {
+                        if earlier.0 == id {
+                            waiting = Some((id, motion.after(earlier.1)));
+                        } else {
+                            self.send_motion(earlier.0, earlier.1);
+                            waiting = Some((id, motion));
+                        }
+                    } else {
+                        waiting = Some((id, motion));
+                    }
+                    if last_sent.elapsed() >= MOTION_PACE
+                        && let Some((id, motion)) = waiting.take()
+                    {
+                        self.send_motion(id, motion);
+                        last_sent = Instant::now();
+                    }
+                    continue;
+                }
+                if matches!(action, Action::ModeChanged(_)) {
+                    answer_due = self
+                        .engine
+                        .awaiting_answer()
+                        .then(|| Instant::now() + ANSWER_WAIT);
+                }
+                // A click or key must land after the movement before it.
+                if let Some((id, motion)) = waiting.take() {
+                    self.send_motion(id, motion);
+                    last_sent = Instant::now();
+                }
+                self.apply(action);
+            }
+        }
+        self.capture.set_swallow(false);
+        self.capture.set_pointer_hidden(false);
+        let _ = self.inject.send(Inject::ReleaseAll);
+    }
+
+    fn on_node_event(&mut self, event: NodeEvent) -> Vec<Action> {
+        match event {
+            NodeEvent::Session {
+                id,
+                msg: Session::ClipboardStatusRequest,
+            } => {
+                if self.test_mode {
+                    let node = self.node.clone();
+                    let clipboard = self.clipboard.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let summary =
+                            clipboard.map_or_else(|| "unavailable".to_string(), |c| c.summary());
+                        node.send(&id, Session::ClipboardStatus { summary });
+                    });
+                }
+                Vec::new()
+            }
+            NodeEvent::Session {
+                id,
+                msg: Session::ClipboardStatus { summary },
+            } => {
+                let _ = self.out.send(KvmEvent::ClipboardStatus(id, summary));
+                Vec::new()
+            }
+            NodeEvent::Clipboard { id, data } => {
+                self.on_clipboard_received(id, data);
+                Vec::new()
+            }
+            NodeEvent::Session {
+                id,
+                msg: Session::Arrangement { version, places },
+            } => {
+                let _ = self.out.send(KvmEvent::PeerArrangement {
+                    id,
+                    version,
+                    places,
+                });
+                Vec::new()
+            }
+            NodeEvent::Session { id, msg } => self.engine.on_session(id, msg),
+            NodeEvent::Motion { id, motion, course } => {
+                if self.engine.mode() == Mode::Receiving(id) {
+                    self.heard_controller = Some(Instant::now());
+                }
+                self.note_motion_gap();
+                self.engine.on_motion_along(id, motion, course)
+            }
+            NodeEvent::Connected { id, device, addr } => {
+                self.engine.peer_connected(id, self.peer_info(&id, &device));
+                self.send_latest_copy(id);
+                self.engine
+                    .set_jump_order(self.node.peers().iter().map(|p| p.id).collect());
+                let _ = self
+                    .out
+                    .send(KvmEvent::Node(NodeEvent::Connected { id, device, addr }));
+                Vec::new()
+            }
+            NodeEvent::Disconnected { id, name, reason } => {
+                let actions = self.engine.peer_disconnected(id);
+                let _ = self
+                    .out
+                    .send(KvmEvent::Node(NodeEvent::Disconnected { id, name, reason }));
+                actions
+            }
+            other => {
+                let _ = self.out.send(KvmEvent::Node(other));
+                Vec::new()
+            }
+        }
+    }
+
+    fn on_command(&mut self, command: Command) -> Vec<Action> {
+        match command {
+            Command::RequestStatus(id) => {
+                self.node.send(&id, Session::StatusRequest);
+            }
+            Command::Status(reply) => {
+                let _ = reply.send(KvmStatus {
+                    mode: self.engine.mode(),
+                    local: self.engine.status(),
+                    motions_sent: self.engine.motions_sent(),
+                    device_events: self.device_events.load(Ordering::Relaxed),
+                });
+            }
+            Command::SetLayout(layout) => {
+                self.edges = layout.keys().copied().collect();
+                if !matches!(self.engine.mode(), Mode::Receiving(_)) {
+                    self.capture.set_edges(&self.edges);
+                }
+                self.engine.set_layout(layout);
+            }
+            Command::SetPaused(paused) => return self.engine.set_paused(paused),
+            Command::SetMayControl(id, on) => return self.engine.set_may_control(id, on),
+            Command::SetClipboard { enabled, max_bytes } => {
+                self.clip_enabled = enabled;
+                self.clip_max_bytes = max_bytes;
+            }
+            Command::SetSwapCtrlCmd(on) => {
+                self.swap_ctrl_cmd = on;
+                self.engine.set_swap_ctrl_meta(on);
+            }
+            Command::SetPointerSpeed(speed) => {
+                self.pointer_speed = speed;
+                self.engine.set_pointer_speed(speed);
+            }
+            Command::SetEdgeDelay(delay) => {
+                self.engine
+                    .set_edge_delay(delay, platform::reports_only_edge_arrivals());
+            }
+            Command::SetReverseScroll(on) => self.engine.set_reverse_scroll(on),
+            Command::TakeBack => return self.engine.take_back(),
+            Command::RequestClipboardStatus(id) => {
+                self.node.send(&id, Session::ClipboardStatusRequest);
+            }
+            Command::Stop => {}
+        }
+        Vec::new()
+    }
+
+    /// A copy made here goes straight to every connected peer allowed to get
+    /// it. Compressing and sending happen off to the side, never in the way
+    /// of keyboard and mouse handling.
+    fn on_clipboard_change(&self, change: ClipboardChange) {
+        let content = match change {
+            ClipboardChange::Content(content) => content,
+            ClipboardChange::Secret => {
+                let _ = self
+                    .out
+                    .send(KvmEvent::Log("copy marked secret, not sent".into()));
+                return;
+            }
+            ClipboardChange::Unreadable => {
+                let _ = self.out.send(KvmEvent::Log(
+                    "copy is not text or an image, not sent".into(),
+                ));
+                return;
+            }
+            ClipboardChange::WriteFailed(error) => {
+                let _ = self.out.send(KvmEvent::Info(format!(
+                    "A copy from another computer could not be put on the clipboard: {error}"
+                )));
+                return;
+            }
+        };
+        if !self.clip_enabled {
+            return;
+        }
+        let kind = content.kind();
+        let node = self.node.clone();
+        let out = self.out.clone();
+        let max_bytes = self.clip_max_bytes;
+        let seq = self.clip_seq.fetch_add(1, Ordering::Relaxed);
+        let latest = Arc::clone(&self.clip_latest);
+        tokio::task::spawn_blocking(move || {
+            let Some(data) = clipboard_sync::encode(&content) else {
+                let _ = out.send(KvmEvent::Log(format!("copy could not be encoded: {kind}")));
+                return;
+            };
+            if data.len() > max_bytes {
+                let _ = out.send(KvmEvent::Info(format!(
+                    "Copied item not synced: it is {} MB and the limit is {} MB.",
+                    data.len().div_ceil(1024 * 1024),
+                    max_bytes / (1024 * 1024)
+                )));
+                return;
+            }
+            let framed = clipboard_sync::frame(seq, &data);
+            let connected = node.connections();
+            let mut sent_to = HashSet::new();
+            for peer in node.peers() {
+                if peer.permissions.clipboard_send && connected.iter().any(|c| c.id == peer.id) {
+                    node.send_clipboard(&peer.id, framed.clone());
+                    sent_to.insert(peer.id);
+                }
+            }
+            let _ = out.send(KvmEvent::Log(format!(
+                "copy sent to {} computer(s): {kind}, {} KB",
+                sent_to.len(),
+                data.len() / 1024
+            )));
+            *latest.lock().unwrap_or_else(PoisonError::into_inner) = Some(LatestCopy {
+                framed,
+                at: Instant::now(),
+                sent_to,
+            });
+        });
+    }
+
+    /// A computer that wasn't connected for the newest copy gets it now, if that
+    /// was recent. One that already had it may have copied something newer since.
+    fn send_latest_copy(&self, id: DeviceId) {
+        if !self.clip_enabled {
+            return;
+        }
+        let allowed = self
+            .node
+            .peers()
+            .iter()
+            .find(|p| p.id == id)
+            .is_some_and(|p| p.permissions.clipboard_send);
+        let mut latest = self
+            .clip_latest
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(copy) = latest.as_mut()
+            && allowed
+            && copy.at.elapsed() < LATEST_COPY_LASTS
+            && copy.sent_to.insert(id)
+        {
+            self.node.send_clipboard(&id, copy.framed.clone());
+        }
+    }
+
+    fn on_clipboard_received(&self, id: DeviceId, data: Vec<u8>) {
+        let allowed = self
+            .node
+            .peers()
+            .iter()
+            .find(|p| p.id == id)
+            .is_some_and(|p| p.permissions.clipboard_receive);
+        if !self.clip_enabled || !allowed {
+            return;
+        }
+        let received = self.received_tx.clone();
+        let out = self.out.clone();
+        let seen = Arc::clone(&self.clip_seen);
+        tokio::task::spawn_blocking(move || {
+            let Some((seq, body)) = clipboard_sync::unframe(&data) else {
+                return;
+            };
+            let log = if let Some(content) = clipboard_sync::decode(body) {
+                // Decided after decoding, as a big item can take a while, and a
+                // newer one may have overtaken it by then.
+                let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+                if seen.get(&id).is_some_and(|newest| *newest > seq) {
+                    format!("older copy dropped: {}", content.kind())
+                } else {
+                    seen.insert(id, seq);
+                    let log = format!("copy received: {}", content.kind());
+                    let _ = received.send(content);
+                    log
+                }
+            } else {
+                format!(
+                    "copy received but could not be decoded: {} KB",
+                    data.len() / 1024
+                )
+            };
+            let _ = out.send(KvmEvent::Log(log));
+        });
+    }
+
+    /// Sends movement with the course so far, so the other computer can make up
+    /// for any movement the network loses.
+    fn send_motion(&self, id: DeviceId, motion: Motion) {
+        self.node.send_motion(&id, motion, self.engine.course(id));
+    }
+
+    /// A heartbeat comes from the computer in control every few hundredths of a
+    /// second, even with its mouse still. Nothing for `SILENCE` means it's gone.
+    fn controller_went_quiet(&self) -> bool {
+        matches!(self.engine.mode(), Mode::Receiving(_))
+            && self
+                .heard_controller
+                .is_some_and(|at| at.elapsed() >= SILENCE)
+    }
+
+    /// The computer being controlled answers every heartbeat sent to it. If no
+    /// packet at all has come back for `SILENCE`, it can't be reached. Until it
+    /// accepts control, `ANSWER_WAIT` covers this instead.
+    fn target_went_quiet(&mut self) -> bool {
+        let Mode::Sending(peer) = self.engine.mode() else {
+            self.target_packets = None;
+            return false;
+        };
+        let Some(count) = self.node.packets_from(&peer) else {
+            return false;
+        };
+        let now = Instant::now();
+        match self.target_packets {
+            Some((id, seen, since)) if id == peer && seen == count => {
+                !self.engine.awaiting_answer() && now - since >= SILENCE
+            }
+            _ => {
+                self.target_packets = Some((peer, count, now));
+                false
+            }
+        }
+    }
+
+    /// Wakes the computer beyond an edge the pointer is nearing, so its Wi-Fi and
+    /// system are ready by the time the pointer gets there. The packet is a still
+    /// heartbeat, which a computer not under control ignores.
+    fn wake_what_is_ahead(&mut self) {
+        let Some(peer) = self.engine.approaching() else {
+            return;
+        };
+        if self.last_wake.is_some_and(|at| at.elapsed() < WAKE_EVERY) {
+            return;
+        }
+        self.last_wake = Some(Instant::now());
+        let still = Motion {
+            seq: 0,
+            dx: 0.0,
+            dy: 0.0,
+        };
+        self.node.send_motion(&peer, still, None);
+    }
+
+    /// While forwarding, data arrives at least every heartbeat, so a long gap
+    /// here means the network stalled.
+    fn note_motion_gap(&mut self) {
+        let now = Instant::now();
+        let earlier = self.last_motion_in.replace(now);
+        if !matches!(self.engine.mode(), Mode::Receiving(_)) {
+            return;
+        }
+        if let Some(gap) = earlier.map(|e| now - e)
+            && gap >= NETWORK_STALL
+        {
+            let _ = self.out.send(KvmEvent::Log(format!(
+                "network stall: no pointer data for {} ms",
+                gap.as_millis()
+            )));
+        }
+    }
+
+    fn peer_info(&self, id: &DeviceId, device: &DeviceInfo) -> PeerInfo {
+        let may_control = self
+            .node
+            .peers()
+            .iter()
+            .find(|p| p.id == *id)
+            .is_some_and(|p| p.permissions.control);
+        PeerInfo {
+            os: Os::from_name(&device.os),
+            swap_ctrl_meta: self.swap_ctrl_cmd,
+            speed: self.pointer_speed,
+            may_control,
+        }
+    }
+
+    fn apply(&mut self, action: Action) {
+        match action {
+            Action::Send(id, msg) => {
+                self.node.send(&id, msg);
+            }
+            Action::Motion(id, motion) => self.send_motion(id, motion),
+            Action::Inject(command) => {
+                let _ = self.inject.send(command);
+            }
+            Action::Block(on) => {
+                self.capture.set_swallow(on);
+            }
+            Action::HidePointer(on) => self.capture.set_pointer_hidden(on),
+            Action::ModeChanged(mode) => {
+                // Time spent not being controlled is not a network stall.
+                self.last_motion_in = None;
+                self.heard_controller = matches!(mode, Mode::Receiving(_)).then(Instant::now);
+                self.target_packets = None;
+                // While another computer drives this one, nothing here should
+                // trigger input capture, least of all that computer's movement.
+                if matches!(mode, Mode::Receiving(_)) {
+                    self.capture.set_edges(&[]);
+                } else {
+                    self.capture.set_edges(&self.edges);
+                }
+                let _ = self.out.send(KvmEvent::Mode(mode));
+            }
+            Action::PeerStatus(id, status) => {
+                let _ = self.out.send(KvmEvent::PeerStatus(id, status));
+            }
+            Action::Info(text) => {
+                let _ = self.out.send(KvmEvent::Info(text));
+            }
+            Action::Log(text) => {
+                let _ = self.out.send(KvmEvent::Log(text));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ScrollSmoother;
+
+    #[test]
+    fn a_notch_is_spread_over_steps_and_nothing_is_lost() {
+        let mut scroll = ScrollSmoother::default();
+        scroll.add(0.0, 1.0);
+        let mut total = 0.0;
+        let mut steps = 0;
+        while scroll.active() {
+            let (dx, dy) = scroll.step();
+            assert_eq!(dx, 0.0);
+            assert!(dy > 0.0 && dy < 0.5, "a small step, got {dy}");
+            total += dy;
+            steps += 1;
+            assert!(steps < 30, "it finishes");
+        }
+        assert!(steps >= 5, "more than one jump, got {steps} steps");
+        assert!((total - 1.0).abs() < 1e-9, "total {total}");
+    }
+
+    #[test]
+    fn turning_the_wheel_back_drops_what_was_left() {
+        let mut scroll = ScrollSmoother::default();
+        scroll.add(0.0, 1.0);
+        scroll.step();
+        scroll.add(0.0, -1.0);
+        let (_, dy) = scroll.step();
+        assert!(dy < 0.0, "goes the new way at once, got {dy}");
+    }
+
+    #[test]
+    fn notches_in_a_row_add_up() {
+        let mut scroll = ScrollSmoother::default();
+        scroll.add(0.0, 1.0);
+        scroll.step();
+        scroll.add(0.0, 1.0);
+        let mut total = 0.35;
+        while scroll.active() {
+            total += scroll.step().1;
+        }
+        assert!((total - 2.0).abs() < 1e-9, "total {total}");
+    }
+}

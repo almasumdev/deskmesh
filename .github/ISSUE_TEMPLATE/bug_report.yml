@@ -1,0 +1,32 @@
+name: Bug report
+description: Something isn't working as it should
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: computers
+    attributes:
+      label: Computers
+      description: For each computer, the system and the DeskMesh version shown under About.
+      placeholder: |
+        Windows 11, DeskMesh 0.1.13
+        macOS 15, DeskMesh 0.1.13
+    validations:
+      required: true
+  - type: dropdown
+    id: network
+    attributes:
+      label: Network
+      options: [All on Ethernet, Some on Wi-Fi, All on Wi-Fi, Not sure]
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: Diagnose → Open log folder → deskmesh.log. Paste the part around the problem, with anything private removed.
+      render: text

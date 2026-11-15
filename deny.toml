@@ -1,0 +1,54 @@
+# Dependency policy. Run with `cargo deny check`.
+# Only permissive licenses: DeskMesh is source-available and non-commercial,
+# which copyleft licenses (GPL, LGPL, AGPL) would not allow.
+
+[graph]
+all-features = true
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
+    "NCSA",
+    "Zlib",
+    "CC0-1.0",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    # Slint, used under its royalty-free desktop license (requires the badge on the downloads page).
+    "LicenseRef-Slint-Royalty-free-2.0",
+]
+confidence-threshold = 0.9
+unused-allowed-license = "allow"
+
+# File-level copyleft, used unmodified as a deep dependency of the UI stack.
+[[licenses.exceptions]]
+crate = "option-ext"
+allow = ["MPL-2.0"]
+
+# Public-domain style, for the Linux tray icon.
+[[licenses.exceptions]]
+crate = "ksni"
+allow = ["Unlicense"]
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[advisories]
+yanked = "deny"
+# Vulnerabilities always fail. "Unmaintained" only fails for our direct
+# dependencies, since deep ones in the UI toolkit are out of our hands.
+unmaintained = "workspace"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

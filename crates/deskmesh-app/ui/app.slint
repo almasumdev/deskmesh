@@ -1,0 +1,2525 @@
+// The DeskMesh window: Devices, Layout, Settings, Diagnostics and About, plus
+// the request-to-connect dialog and first-run setup. All data comes from
+// `Backend`, which the app fills in.
+
+import { Palette, ScrollView } from "std-widgets.slint";
+import "fonts/Figtree-Regular.ttf";
+import "fonts/Figtree-Medium.ttf";
+import "fonts/Figtree-SemiBold.ttf";
+import "fonts/Figtree-Bold.ttf";
+import "fonts/Figtree-ExtraBold.ttf";
+
+export struct PeerRow {
+    reason: string,
+    id: string,
+    name: string,
+    os: string,
+    state: string, // "connected", "offline"
+    latency: string,
+    network: string,
+    screens: string,
+    fingerprint: string,
+    may-control: bool,
+    clipboard-send: bool,
+    clipboard-receive: bool,
+    shortcut: string,
+    rtt-path: string,
+}
+
+export struct NearbyRow {
+    id: string,
+    name: string,
+    os: string,
+    address: string,
+}
+
+export struct MachineBox {
+    id: string,
+    name: string,
+    detail: string,
+    screens: string,
+    x: float,
+    y: float,
+    width: float,
+    height: float,
+    is-self: bool,
+    online: bool,
+    placed: bool,
+}
+
+export struct CheckRow {
+    title: string,
+    detail: string,
+    ok: bool,
+}
+
+export struct ShortcutRow {
+    name: string,
+    keys: string,
+}
+
+export global Theme {
+    out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    out property <color> bg: dark ? #0F1522 : #F2F4F9;
+    out property <color> card: dark ? #1A2233 : #FFFFFF;
+    out property <color> tile: dark ? #27314A : #EEF1F7;
+    out property <color> panel: dark ? #222B3E : #F5F7FB;
+    out property <color> input: dark ? #141B2A : #FFFFFF;
+    out property <color> input-line: dark ? #3C4760 : #C7CEDD;
+    out property <color> fg: dark ? #E9EDF6 : #14203A;
+    out property <color> soft-fg: dark ? #C2CADB : #3A4560;
+    out property <color> muted: dark ? #A0AABF : #55607A;
+    out property <color> accent: dark ? #2F62EA : #1D4FD8;
+    out property <color> accent-text: dark ? #8FB0FF : #1D4FD8;
+    out property <color> accent-line: dark ? #6E93F5 : #1D4FD8;
+    out property <color> accent-soft: dark ? #1E2F57 : #E6EDFF;
+    out property <color> on-accent: #FFFFFF;
+    out property <color> self-screen: dark ? #1E2F57 : #DCE6FF;
+    out property <color> self-text: dark ? #A9C0FF : #2C4A9A;
+    out property <color> screen-line: dark ? #8A95AD : #2A3550;
+    out property <color> off: dark ? #55607A : #8791A8;
+    out property <color> dot-off: dark ? #3C4760 : #C7CEDD;
+    out property <color> ok: dark ? #4FD28F : #0E8048;
+    out property <color> ok-dot: dark ? #2CC47A : #15A05A;
+    out property <color> ok-soft: dark ? #16352A : #E4F5EC;
+    out property <color> warn: dark ? #F2A65A : #A84A00;
+    out property <color> warn-soft: dark ? #3A2A16 : #FFF1E3;
+    out property <color> bad: dark ? #FF8A80 : #B3261E;
+    out property <color> bad-soft: dark ? #3A1F1C : #FBECEA;
+    out property <color> shadow: dark ? #00000050 : #14203A14;
+    out property <color> scrim: dark ? #070B14CC : #14203A99;
+}
+
+// The pictures on buttons and rows, on a 24 by 24 grid.
+export global Glyph {
+    out property <string> monitor: "M4 5h16v11H4z M9 20h6 M12 16v4";
+    out property <string> layout: "M3 6h7v12H3z M14 6h7v7h-7z";
+    out property <string> sliders: "M4 7h9 M17 7h3 M13 5v4 M17 5v4 M4 17h3 M11 17h9 M7 15v4 M11 15v4";
+    out property <string> pulse: "M3 12h4l3-7 4 14 3-7h4";
+    out property <string> info: "M12 3a9 9 0 1 0 0 18a9 9 0 0 0 0-18z M12 11v5 M12 7.5v.5";
+    out property <string> down: "M6 9l6 6 6-6";
+    out property <string> up: "M6 15l6-6 6 6";
+    out property <string> check: "M5 12l5 5 9-10";
+    out property <string> close: "M6 6l12 12 M18 6L6 18";
+    out property <string> download: "M12 4v11 M7 11l5 5 5-5 M5 20h14";
+    out property <string> warning: "M12 4l9 16H3z M12 10v4 M12 17v.5";
+    out property <string> lock: "M6 11h12v9H6z M9 11V8a3 3 0 0 1 6 0v3";
+    out property <string> pointer: "M6 3l13 10-6 1 3 7-3 1-3-7-4 4z";
+}
+
+export global Backend {
+    // This computer.
+    in property <string> this-name;
+    in property <string> this-detail;
+    in property <string> summary;
+    in property <string> heading;
+    in property <string> heading-detail;
+    // "ready", "active" or "problem".
+    in property <string> mode-tone;
+    in property <string> this-address;
+    in property <string> notice;
+    // Devices.
+    in property <[PeerRow]> peers;
+    in property <[NearbyRow]> nearby;
+    in-out property <string> expanded-peer;
+    in-out property <bool> adding-address;
+    // Layout.
+    in property <[MachineBox]> machines;
+    in property <string> layout-note;
+    in property <bool> layout-saved: true;
+    // Settings.
+    in property <[ShortcutRow]> shortcuts;
+    in-out property <bool> sharing: true;
+    in-out property <bool> start-at-login;
+    in property <bool> clipboard-enabled;
+    in property <int> clipboard-max-mb;
+    in property <bool> swap-ctrl-cmd;
+    in property <int> pointer-speed-percent;
+    in property <int> edge-delay-ms;
+    in property <bool> reverse-scroll;
+    in property <bool> has-mac-permissions;
+    // Where a dragged computer will land.
+    in-out property <bool> drop-visible;
+    in property <float> drop-x;
+    in property <float> drop-y;
+    in property <float> drop-width;
+    in property <float> drop-height;
+    in property <string> port;
+    in property <string> version;
+    in property <string> protocol;
+    in property <bool> check-updates;
+    // The update bar. Empty stage means hidden; otherwise "available",
+    // "downloading", "permission", "installing", "done" or "failed".
+    in property <string> update-stage;
+    in property <string> update-title;
+    in property <string> update-detail;
+    in property <float> update-progress;
+    in property <bool> update-has-notes;
+    // A newer version can be installed, whether or not the bar is showing.
+    in property <bool> update-ready;
+    in property <string> update-status;
+    // Diagnostics.
+    in property <string> checks-title;
+    in property <[CheckRow]> checks;
+    in property <bool> needs-permissions;
+    in property <bool> needs-accessibility;
+    in property <bool> needs-input-monitoring;
+    // Request to connect. Empty stage means hidden; otherwise "connecting",
+    // "incoming", "waiting", "done" or "failed".
+    in property <string> pair-stage;
+    in property <string> pair-name;
+    in property <string> pair-os;
+    in property <int> pair-seconds;
+    in property <string> pair-message;
+    // First-run setup. Empty step means hidden; otherwise "name",
+    // "permissions", "pair" or "arrange".
+    in property <string> setup-step;
+    in property <int> setup-index;
+    in property <[string]> setup-titles;
+    in property <string> setup-next-label;
+    in property <bool> setup-can-continue;
+    in-out property <string> setup-name;
+
+    callback pair-with(string /* address */);
+    callback pair-answer(bool);
+    callback pair-close();
+    callback pair-arrange();
+    callback forget(string /* id */);
+    callback set-may-control(string /* id */, bool);
+    callback machine-dropped(string /* id */, float /* x */, float /* y */);
+    callback set-sharing(bool);
+    callback set-clipboard(bool /* enabled */, int /* largest item in MB */);
+    callback set-swap-ctrl-cmd(bool);
+    callback set-pointer-speed(int /* percent */);
+    callback set-edge-delay(int /* milliseconds */);
+    callback set-reverse-scroll(bool);
+    callback dismiss-notice();
+    callback copy-address();
+    callback open-log();
+    callback quit();
+    callback restart();
+    callback update-now();
+    callback update-later();
+    callback update-cancel();
+    callback update-close();
+    callback update-notes();
+    callback update-check();
+    callback set-check-updates(bool);
+    callback machine-dragged(float /* x */, float /* y */);
+    callback set-clipboard-permission(string /* id */, bool /* send */, bool /* receive */);
+    callback set-start-at-login(bool);
+    callback set-name(string);
+    callback request-permissions();
+    callback request-accessibility();
+    callback request-input-monitoring();
+    callback setup-next();
+    callback setup-back();
+}
+
+component Title inherits Text {
+    color: Theme.fg;
+    font-size: 22px;
+    font-weight: 800;
+    letter-spacing: -0.2px;
+}
+
+component BigTitle inherits Text {
+    color: Theme.fg;
+    font-size: 30px;
+    font-weight: 800;
+    letter-spacing: -0.3px;
+    wrap: word-wrap;
+}
+
+component Lead inherits Text {
+    color: Theme.soft-fg;
+    font-size: 14px;
+    wrap: word-wrap;
+}
+
+component SectionLabel inherits Text {
+    color: Theme.fg;
+    font-size: 13.5px;
+    font-weight: 800;
+}
+
+component Muted inherits Text {
+    color: Theme.muted;
+    font-size: 12px;
+    wrap: word-wrap;
+}
+
+component Name inherits Text {
+    color: Theme.fg;
+    font-size: 14px;
+    font-weight: 700;
+    overflow: elide;
+}
+
+component Label inherits Text {
+    color: Theme.fg;
+    font-size: 13px;
+    font-weight: 500;
+    vertical-alignment: center;
+    wrap: word-wrap;
+}
+
+component Glyphic {
+    in property <string> commands;
+    in property <color> color: Theme.muted;
+    in property <length> size: 19px;
+    in property <length> weight: 1.8px;
+    width: root.size;
+    height: root.size;
+    Path {
+        width: 100%;
+        height: 100%;
+        commands: root.commands;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        fill: transparent;
+        stroke: root.color;
+        stroke-width: root.weight;
+    }
+}
+
+component Card inherits Rectangle {
+    background: Theme.card;
+    border-radius: 14px;
+    drop-shadow-blur: 14px;
+    drop-shadow-offset-y: 3px;
+    drop-shadow-color: Theme.shadow;
+}
+
+component IconTile inherits Rectangle {
+    in property <bool> lifted;
+    width: 38px;
+    height: 38px;
+    border-radius: 10px;
+    background: self.lifted ? Theme.card : Theme.tile;
+    Glyphic {
+        commands: Glyph.monitor;
+        color: root.lifted ? Theme.accent-text : Theme.soft-fg;
+        size: 20px;
+    }
+}
+
+component Dot inherits Rectangle {
+    in property <string> state;
+    width: 9px;
+    height: 9px;
+    border-radius: 4.5px;
+    background: state == "connected" ? Theme.ok-dot : Theme.off;
+}
+
+// Lets Tab reach a control, and Space or Return press it.
+component PressKeys inherits FocusScope {
+    callback pressed();
+    key-pressed(event) => {
+        if event.text == " " || event.text == "\n" {
+            root.pressed();
+            return accept;
+        }
+        reject
+    }
+}
+
+// Shows which control the keyboard is on.
+component FocusRing inherits Rectangle {
+    in property <bool> shown;
+    border-width: root.shown ? 2px : 0px;
+    border-color: Theme.accent-line;
+    background: transparent;
+}
+
+component Btn {
+    in property <string> text;
+    in property <string> kind: "normal"; // "normal", "primary", "danger", "ghost"
+    in property <bool> enabled: true;
+    callback clicked();
+    horizontal-stretch: 0;
+    min-height: 32px;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        root.clicked();
+    }
+    Rectangle {
+        border-radius: 9px;
+        border-width: root.kind == "normal" ? 1px : 0px;
+        border-color: Theme.input-line;
+        opacity: root.enabled ? 1 : 0.45;
+        background: root.kind == "primary" ? (touch.has-hover && root.enabled ? Theme.accent.brighter(0.1) : Theme.accent)
+            : root.kind == "normal" ? (touch.has-hover && root.enabled ? Theme.panel : Theme.card)
+            : transparent;
+        FocusRing {
+            shown: focus.has-focus;
+            border-radius: 9px;
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: root.kind == "primary" ? 14px : root.kind == "normal" ? 12px : 6px;
+        padding-right: self.padding-left;
+        Text {
+            text: root.text;
+            font-size: 12.5px;
+            font-weight: root.kind == "normal" ? 600 : 700;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+            color: root.kind == "primary" ? Theme.on-accent : root.kind == "danger" ? Theme.bad : root.kind == "ghost" ? Theme.accent-text : Theme.fg;
+        }
+    }
+
+    focus := PressKeys {
+        enabled: root.enabled;
+        pressed => {
+            root.clicked();
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// A small action inside a line of text.
+component LinkBtn {
+    in property <string> text;
+    callback clicked();
+    horizontal-stretch: 0;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => {
+        root.clicked();
+    }
+    HorizontalLayout {
+        Text {
+            text: root.text;
+            color: Theme.accent-text;
+            font-size: 12px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+
+    focus := PressKeys {
+        pressed => {
+            root.clicked();
+        }
+    }
+
+    FocusRing {
+        shown: focus.has-focus;
+        border-radius: 3px;
+    }
+
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// A round button with only a picture on it.
+component IconBtn {
+    in property <string> commands;
+    in property <string> label;
+    callback clicked();
+    width: 28px;
+    height: 28px;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => {
+        root.clicked();
+    }
+    Glyphic {
+        commands: root.commands;
+        size: 15px;
+        weight: 2px;
+    }
+
+    focus := PressKeys {
+        pressed => {
+            root.clicked();
+        }
+    }
+
+    FocusRing {
+        shown: focus.has-focus;
+        border-radius: 6px;
+    }
+
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+component Switch {
+    in property <bool> on;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+    width: 38px;
+    height: 22px;
+    accessible-role: switch;
+    accessible-checkable: true;
+    accessible-checked: root.on;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        root.toggled(!root.on);
+    }
+    Rectangle {
+        border-radius: 11px;
+        background: root.on ? Theme.accent : Theme.off;
+        opacity: root.enabled ? 1 : 0.45;
+        Rectangle {
+            x: root.on ? 18px : 2px;
+            y: 2px;
+            width: 18px;
+            height: 18px;
+            border-radius: 9px;
+            background: #FFFFFF;
+            animate x { duration: 120ms; }
+        }
+    }
+
+    focus := PressKeys {
+        enabled: root.enabled;
+        pressed => {
+            root.toggled(!root.on);
+        }
+    }
+
+    FocusRing {
+        shown: focus.has-focus;
+        border-radius: 11px;
+    }
+
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            root.toggled(!root.on);
+        }
+    }
+}
+
+// One of several choices, side by side.
+component Pick {
+    in property <[string]> options;
+    in property <int> current;
+    callback picked(int);
+    horizontal-stretch: 0;
+    Rectangle {
+        border-radius: 9px;
+        background: Theme.tile;
+    }
+
+    HorizontalLayout {
+        padding: 2px;
+        for option[i] in root.options: Rectangle {
+            border-radius: 7px;
+            background: i == root.current ? Theme.accent : transparent;
+            accessible-role: button;
+            accessible-label: option;
+            accessible-action-default => {
+                root.picked(i);
+            }
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                padding-top: 4px;
+                padding-bottom: 4px;
+                Text {
+                    text: option;
+                    font-size: 11.5px;
+                    font-weight: 600;
+                    color: i == root.current ? Theme.on-accent : Theme.soft-fg;
+                    vertical-alignment: center;
+                }
+            }
+
+            focus := PressKeys {
+                pressed => {
+                    root.picked(i);
+                }
+            }
+
+            FocusRing {
+                shown: focus.has-focus;
+                border-radius: 7px;
+            }
+
+            TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    root.picked(i);
+                }
+            }
+        }
+    }
+}
+
+// A label on the left, a control on the right.
+component SettingRow {
+    in property <string> title;
+    HorizontalLayout {
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 10px;
+        Label {
+            text: root.title;
+            horizontal-stretch: 1;
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            @children
+        }
+    }
+}
+
+// A text field in the app's own colors, so the hint text clearly reads as a hint.
+component TextBox {
+    in property <string> placeholder;
+    in-out property <string> text <=> input.text;
+    callback accepted(string);
+    min-height: 34px;
+    Rectangle {
+        background: Theme.input;
+        border-width: 1px;
+        border-color: input.has-focus ? Theme.accent-line : Theme.input-line;
+        border-radius: 9px;
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        input := TextInput {
+            color: Theme.fg;
+            font-size: 13px;
+            vertical-alignment: center;
+            single-line: true;
+            accepted => {
+                root.accepted(self.text);
+            }
+        }
+    }
+
+    if input.text == "": Text {
+        x: 10px;
+        height: parent.height;
+        text: root.placeholder;
+        color: Theme.muted;
+        font-size: 13px;
+        vertical-alignment: center;
+    }
+}
+
+// A message across the page, in a soft color.
+component Bar inherits Rectangle {
+    in property <color> tint: Theme.accent-soft;
+    background: self.tint;
+    border-radius: 14px;
+}
+
+component NewComputerBar inherits Bar {
+    in property <NearbyRow> device;
+    HorizontalLayout {
+        padding: 12px;
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 12px;
+        VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            Glyphic {
+                commands: Glyph.monitor;
+                color: Theme.accent-text;
+                size: 22px;
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            Name {
+                text: "New computer found: " + root.device.name;
+            }
+
+            Muted {
+                text: root.device.os + ", on this network";
+                color: Theme.soft-fg;
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            Btn {
+                text: "Connect";
+                kind: "primary";
+                clicked => {
+                    Backend.pair-with(root.device.address);
+                }
+            }
+        }
+    }
+}
+
+component UpdateBar inherits Bar {
+    tint: Backend.update-stage == "done" ? Theme.ok-soft : Backend.update-stage == "failed" ? Theme.warn-soft : Theme.accent-soft;
+    HorizontalLayout {
+        padding: 12px;
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 12px;
+        VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            Glyphic {
+                commands: Backend.update-stage == "done" ? Glyph.check : Backend.update-stage == "failed" ? Glyph.warning : Backend.update-stage == "permission" ? Glyph.lock : Glyph.download;
+                color: Backend.update-stage == "done" ? Theme.ok : Backend.update-stage == "failed" ? Theme.warn : Theme.accent-text;
+                size: 22px;
+                weight: 2px;
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 1px;
+            Name {
+                text: Backend.update-title;
+            }
+
+            if Backend.update-stage == "downloading" || Backend.update-stage == "installing": Rectangle {
+                height: 14px;
+                Rectangle {
+                    y: 6px;
+                    height: 6px;
+                    border-radius: 3px;
+                    background: Theme.card;
+                    clip: true;
+                    Rectangle {
+                        x: 0;
+                        width: parent.width * Backend.update-progress;
+                        height: 6px;
+                        background: Theme.accent;
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 4px;
+                alignment: start;
+                Muted {
+                    text: Backend.update-detail;
+                    color: Theme.soft-fg;
+                }
+
+                if Backend.update-has-notes: LinkBtn {
+                    text: "What's new";
+                    clicked => {
+                        Backend.update-notes();
+                    }
+                }
+            }
+        }
+
+        if Backend.update-stage == "available" || Backend.update-stage == "failed": VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            Btn {
+                text: "Later";
+                kind: "ghost";
+                clicked => {
+                    Backend.update-later();
+                }
+            }
+        }
+        if Backend.update-stage == "available" || Backend.update-stage == "failed": VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            Btn {
+                text: Backend.update-stage == "failed" ? "Try again" : "Update now";
+                kind: "primary";
+                clicked => {
+                    Backend.update-now();
+                }
+            }
+        }
+        if Backend.update-stage == "downloading" || Backend.update-stage == "permission": VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            Btn {
+                text: "Cancel";
+                kind: "ghost";
+                clicked => {
+                    Backend.update-cancel();
+                }
+            }
+        }
+        if Backend.update-stage == "done": VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            IconBtn {
+                commands: Glyph.close;
+                label: "Close";
+                clicked => {
+                    Backend.update-close();
+                }
+            }
+        }
+    }
+}
+
+component PeerCard inherits Card {
+    in property <PeerRow> peer;
+    in property <bool> open;
+    in property <bool> confirming;
+    callback toggle();
+    callback ask-forget();
+    callback cancel-forget();
+    VerticalLayout {
+        Rectangle {
+            border-radius: 14px;
+            background: head.has-hover ? Theme.panel : transparent;
+            HorizontalLayout {
+                padding: 13px;
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 12px;
+                VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: center;
+                    IconTile { }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    Name {
+                        text: root.peer.name;
+                    }
+
+                    Muted {
+                        text: root.peer.os + (root.peer.screens != "" ? " · " + root.peer.screens : "") + (root.peer.reason != "" ? " · " + root.peer.reason : "");
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: center;
+                    HorizontalLayout {
+                        spacing: 7px;
+                        VerticalLayout {
+                            horizontal-stretch: 0;
+                            alignment: center;
+                            Dot {
+                                state: root.peer.state;
+                            }
+                        }
+
+                        Text {
+                            text: root.peer.state == "connected" ? "Connected" : "Offline";
+                            color: root.peer.state == "connected" ? Theme.ok : Theme.muted;
+                            font-size: 12.5px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: center;
+                    Glyphic {
+                        commands: root.open ? Glyph.up : Glyph.down;
+                        size: 15px;
+                        weight: 2px;
+                    }
+                }
+            }
+
+            head-focus := PressKeys {
+                pressed => {
+                    root.toggle();
+                }
+            }
+
+            FocusRing {
+                shown: head-focus.has-focus;
+                border-radius: 14px;
+            }
+
+            head := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    root.toggle();
+                }
+            }
+        }
+
+        if root.open: VerticalLayout {
+            padding-left: 14px;
+            padding-right: 14px;
+            padding-bottom: 10px;
+            spacing: 6px;
+            Rectangle {
+                background: Theme.panel;
+                border-radius: 10px;
+                VerticalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    padding-top: 4px;
+                    padding-bottom: 4px;
+                    SettingRow {
+                        title: "Can control this computer";
+                        Switch {
+                            on: root.peer.may-control;
+                            toggled(on) => {
+                                Backend.set-may-control(root.peer.id, on);
+                            }
+                        }
+                    }
+
+                    SettingRow {
+                        title: "Send what I copy to " + root.peer.name;
+                        Switch {
+                            on: root.peer.clipboard-send;
+                            toggled(on) => {
+                                Backend.set-clipboard-permission(root.peer.id, on, root.peer.clipboard-receive);
+                            }
+                        }
+                    }
+
+                    SettingRow {
+                        title: "Accept what " + root.peer.name + " copies";
+                        Switch {
+                            on: root.peer.clipboard-receive;
+                            toggled(on) => {
+                                Backend.set-clipboard-permission(root.peer.id, root.peer.clipboard-send, on);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !root.confirming: HorizontalLayout {
+                spacing: 10px;
+                Muted {
+                    text: root.peer.shortcut != "" ? "Jump here with " + root.peer.shortcut : "";
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+
+                Btn {
+                    text: "Forget this computer";
+                    kind: "danger";
+                    clicked => {
+                        root.ask-forget();
+                    }
+                }
+            }
+
+            if root.confirming: Rectangle {
+                background: Theme.bad-soft;
+                border-radius: 10px;
+                HorizontalLayout {
+                    padding: 8px;
+                    padding-left: 12px;
+                    spacing: 8px;
+                    Text {
+                        text: "Forget " + root.peer.name + "? You'll need to connect again.";
+                        color: Theme.fg;
+                        font-size: 12.5px;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        wrap: word-wrap;
+                    }
+
+                    Btn {
+                        text: "Cancel";
+                        clicked => {
+                            root.cancel-forget();
+                        }
+                    }
+
+                    Btn {
+                        text: "Forget";
+                        kind: "danger";
+                        clicked => {
+                            root.cancel-forget();
+                            Backend.forget(root.peer.id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The backup way to connect, only shown after asking for it.
+component AddressCard inherits Card {
+    in-out property <string> address;
+    callback closed();
+    VerticalLayout {
+        padding: 12px;
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 8px;
+        HorizontalLayout {
+            SectionLabel {
+                text: "Add by address";
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+            }
+
+            IconBtn {
+                commands: Glyph.close;
+                label: "Close";
+                clicked => {
+                    root.closed();
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            TextBox {
+                placeholder: "192.168.1.50 or office-pc.local";
+                horizontal-stretch: 1;
+                text <=> root.address;
+                accepted => {
+                    Backend.pair-with(root.address);
+                }
+            }
+
+            Btn {
+                text: "Connect";
+                kind: "primary";
+                enabled: root.address != "";
+                clicked => {
+                    Backend.pair-with(root.address);
+                }
+            }
+        }
+
+        if Backend.this-address != "": HorizontalLayout {
+            spacing: 4px;
+            alignment: start;
+            Muted {
+                text: "This computer's address is " + Backend.this-address + ".";
+            }
+
+            LinkBtn {
+                text: "Copy";
+                clicked => {
+                    Backend.copy-address();
+                }
+            }
+        }
+    }
+}
+
+// A step the first-run setup or Devices asks for: turning on a permission.
+component PermissionStep inherits Card {
+    in property <int> number;
+    in property <CheckRow> check;
+    in property <bool> button: true;
+    HorizontalLayout {
+        padding: 12px;
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 12px;
+        VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            if root.check.ok: Glyphic {
+                commands: Glyph.check;
+                color: Theme.ok;
+                size: 26px;
+                weight: 2.4px;
+            }
+            if !root.check.ok: Rectangle {
+                width: 26px;
+                height: 26px;
+                border-radius: 13px;
+                background: Theme.accent-soft;
+                Text {
+                    text: root.number;
+                    color: Theme.accent-text;
+                    font-weight: 800;
+                }
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            Name {
+                text: root.check.title;
+            }
+
+            Muted {
+                text: root.check.detail;
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            if root.check.ok: Text {
+                text: "Allowed";
+                color: Theme.ok;
+                font-size: 12.5px;
+                font-weight: 700;
+            }
+            if !root.check.ok && root.button: Btn {
+                text: "Allow";
+                kind: "primary";
+                clicked => {
+                    if root.number == 1 {
+                        Backend.request-accessibility();
+                    } else {
+                        Backend.request-input-monitoring();
+                    }
+                }
+            }
+        }
+    }
+}
+
+component DevicesPane {
+    property <string> confirming;
+    property <string> address;
+    scroll := ScrollView {
+        width: parent.width;
+        height: parent.height;
+        viewport-width: self.visible-width;
+        viewport-height: max(content.preferred-height, self.visible-height);
+        content := VerticalLayout {
+            width: scroll.visible-width;
+            height: scroll.viewport-height;
+            padding: 20px;
+            padding-top: 18px;
+            padding-bottom: 18px;
+            spacing: 16px;
+            HorizontalLayout {
+                spacing: 12px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 1px;
+                    Title {
+                        text: Backend.heading;
+                        color: Backend.mode-tone == "problem" ? Theme.warn : Theme.fg;
+                        overflow: elide;
+                    }
+
+                    Text {
+                        text: Backend.heading-detail;
+                        color: Theme.muted;
+                        font-size: 13px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: center;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: "Sharing";
+                            color: Theme.muted;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+
+                        Switch {
+                            on: Backend.sharing;
+                            toggled(on) => {
+                                Backend.set-sharing(on);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if Backend.update-stage != "": UpdateBar { }
+
+            for device in Backend.nearby: NewComputerBar {
+                device: device;
+            }
+
+            if Backend.has-mac-permissions && Backend.needs-permissions: VerticalLayout {
+                spacing: 8px;
+                for check[i] in Backend.checks: PermissionStep {
+                    number: i + 1;
+                    check: check;
+                }
+                Text {
+                    text: "Each button opens System Settings. Turn DeskMesh on there. DeskMesh never records what you type.";
+                    color: Theme.muted;
+                    font-size: 12.5px;
+                    wrap: word-wrap;
+                }
+            }
+
+            if !(Backend.has-mac-permissions && Backend.needs-permissions): VerticalLayout {
+                spacing: 7px;
+                SectionLabel {
+                    text: "This computer";
+                }
+
+                Bar {
+                    HorizontalLayout {
+                        padding: 13px;
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        spacing: 12px;
+                        VerticalLayout {
+                            horizontal-stretch: 0;
+                            alignment: center;
+                            IconTile {
+                                lifted: true;
+                            }
+                        }
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            Name {
+                                text: Backend.this-name;
+                            }
+
+                            Muted {
+                                text: Backend.this-detail;
+                                color: Theme.soft-fg;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !(Backend.has-mac-permissions && Backend.needs-permissions): VerticalLayout {
+                spacing: 7px;
+                SectionLabel {
+                    text: "Your computers";
+                }
+
+                for peer in Backend.peers: VerticalLayout {
+                    padding-bottom: 8px;
+                    PeerCard {
+                        peer: peer;
+                        open: Backend.expanded-peer == peer.id;
+                        confirming: root.confirming == peer.id;
+                        toggle => {
+                            Backend.expanded-peer = Backend.expanded-peer == peer.id ? "" : peer.id;
+                            root.confirming = "";
+                        }
+                        ask-forget => {
+                            root.confirming = peer.id;
+                        }
+                        cancel-forget => {
+                            root.confirming = "";
+                        }
+                    }
+                }
+
+                if Backend.peers.length == 0: Muted {
+                    text: "None yet. Open DeskMesh on your other computers and they appear here.";
+                }
+            }
+
+            // Keeps the line below at the bottom of the page.
+            Rectangle {
+                vertical-stretch: 1;
+            }
+
+            if Backend.adding-address: AddressCard {
+                address <=> root.address;
+                closed => {
+                    Backend.adding-address = false;
+                }
+            }
+            if !Backend.adding-address && !(Backend.has-mac-permissions && Backend.needs-permissions): HorizontalLayout {
+                Muted {
+                    text: "New computers appear here by themselves.";
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                }
+
+                LinkBtn {
+                    text: "Add by address";
+                    clicked => {
+                        Backend.adding-address = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Where a dragged computer will land.
+component DropPreview {
+    x: Backend.drop-x * 1px;
+    y: Backend.drop-y * 1px;
+    width: Backend.drop-width * 1px;
+    height: Backend.drop-height * 1px;
+    Rectangle {
+        background: Theme.accent-soft;
+        border-color: Theme.accent-line;
+        border-width: 1px;
+        border-radius: 8px;
+    }
+}
+
+// A computer on the map, drawn as just its screen.
+component MachineTile {
+    in property <MachineBox> machine;
+    property <length> drag-x;
+    property <length> drag-y;
+    x: machine.x * 1px + drag-x;
+    y: machine.y * 1px + drag-y;
+    width: machine.width * 1px;
+    height: machine.height * 1px;
+    Rectangle {
+        background: root.machine.is-self ? Theme.self-screen : Theme.tile;
+        border-color: root.machine.is-self ? Theme.accent-line : Theme.screen-line;
+        border-width: 3px;
+        border-radius: 8px;
+        opacity: root.machine.online ? 1 : 0.6;
+        drop-shadow-blur: touch.pressed ? 12px : 0px;
+        drop-shadow-color: #00000044;
+        VerticalLayout {
+            padding: 9px;
+            padding-left: 10px;
+            padding-right: 8px;
+            spacing: 1px;
+            alignment: end;
+            Text {
+                text: root.machine.name;
+                color: Theme.fg;
+                font-size: 12.5px;
+                font-weight: 700;
+                overflow: elide;
+            }
+
+            Text {
+                text: root.machine.is-self ? root.machine.detail : root.machine.online && root.machine.placed && root.machine.screens != "" ? root.machine.screens : root.machine.detail;
+                color: root.machine.is-self ? Theme.self-text : Theme.muted;
+                font-size: 11.5px;
+                overflow: elide;
+            }
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: self.pressed ? grabbing : grab;
+        moved => {
+            if self.pressed {
+                root.drag-x += self.mouse-x - self.pressed-x;
+                root.drag-y += self.mouse-y - self.pressed-y;
+                Backend.machine-dragged((root.x + root.width / 2) / 1px, (root.y + root.height / 2) / 1px);
+                Backend.drop-visible = true;
+            }
+        }
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.up && event.button == PointerEventButton.left {
+                Backend.drop-visible = false;
+                Backend.machine-dropped(
+                    root.machine.id,
+                    (root.x + root.width / 2) / 1px,
+                    (root.y + root.height / 2) / 1px);
+                root.drag-x = 0;
+                root.drag-y = 0;
+            }
+        }
+    }
+}
+
+// The screens of all your computers. Scrolls in a narrow window, so no computer
+// is ever out of reach.
+component DeskMap inherits Card {
+    scroll := ScrollView {
+        width: parent.width;
+        height: parent.height;
+        viewport-width: max(540px, self.visible-width);
+        viewport-height: max(300px, self.visible-height);
+        Rectangle {
+            x: (scroll.viewport-width - self.width) / 2;
+            y: (scroll.viewport-height - self.height) / 2;
+            width: 540px;
+            height: 300px;
+            if Backend.drop-visible: DropPreview { }
+            for machine in Backend.machines: MachineTile {
+                machine: machine;
+            }
+        }
+    }
+}
+
+component LayoutPane {
+    VerticalLayout {
+        padding: 20px;
+        padding-top: 18px;
+        padding-bottom: 18px;
+        spacing: 14px;
+        VerticalLayout {
+            spacing: 1px;
+            Title {
+                text: "Layout";
+            }
+
+            Text {
+                text: "Drag the screens into the same order as on your real desk.";
+                color: Theme.muted;
+                font-size: 13px;
+                wrap: word-wrap;
+            }
+        }
+
+        DeskMap {
+            vertical-stretch: 1;
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            if Backend.layout-saved: VerticalLayout {
+                horizontal-stretch: 0;
+                alignment: center;
+                Glyphic {
+                    commands: Glyph.check;
+                    color: Theme.ok;
+                    size: 16px;
+                    weight: 2.4px;
+                }
+            }
+            Text {
+                text: Backend.layout-note;
+                color: Theme.fg;
+                font-size: 13px;
+                wrap: word-wrap;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+        }
+    }
+}
+
+component SettingsPane {
+    property <string> new-name: Backend.this-name;
+    scroll := ScrollView {
+        width: parent.width;
+        height: parent.height;
+        viewport-width: self.visible-width;
+        viewport-height: content.preferred-height;
+        content := VerticalLayout {
+            width: scroll.visible-width;
+            padding: 20px;
+            padding-top: 18px;
+            padding-bottom: 18px;
+            spacing: 12px;
+            alignment: start;
+            Title {
+                text: "Settings";
+            }
+
+            Card {
+                VerticalLayout {
+                    padding: 12px;
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 2px;
+                    SectionLabel {
+                        text: "Mouse and keyboard";
+                    }
+
+                    SettingRow {
+                        title: "Pointer speed on other computers";
+                        Pick {
+                            options: ["50%", "75%", "100%", "125%", "150%", "200%"];
+                            current: Backend.pointer-speed-percent == 50 ? 0 : Backend.pointer-speed-percent == 75 ? 1 : Backend.pointer-speed-percent == 100 ? 2 : Backend.pointer-speed-percent == 125 ? 3 : Backend.pointer-speed-percent == 150 ? 4 : Backend.pointer-speed-percent == 200 ? 5 : -1;
+                            picked(i) => {
+                                Backend.set-pointer-speed(i == 0 ? 50 : i == 1 ? 75 : i == 2 ? 100 : i == 3 ? 125 : i == 4 ? 150 : 200);
+                            }
+                        }
+                    }
+
+                    SettingRow {
+                        title: "Pause at screen edges";
+                        Pick {
+                            options: ["None", "Short", "Long"];
+                            current: Backend.edge-delay-ms == 0 ? 0 : Backend.edge-delay-ms == 120 ? 1 : Backend.edge-delay-ms == 250 ? 2 : -1;
+                            picked(i) => {
+                                Backend.set-edge-delay(i == 0 ? 0 : i == 1 ? 120 : 250);
+                            }
+                        }
+                    }
+
+                    SettingRow {
+                        title: "Swap Ctrl and Cmd";
+                        Switch {
+                            on: Backend.swap-ctrl-cmd;
+                            toggled(on) => {
+                                Backend.set-swap-ctrl-cmd(on);
+                            }
+                        }
+                    }
+
+                    SettingRow {
+                        title: "Reverse scrolling";
+                        Switch {
+                            on: Backend.reverse-scroll;
+                            toggled(on) => {
+                                Backend.set-reverse-scroll(on);
+                            }
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 12px;
+                Card {
+                    horizontal-stretch: 1;
+                    VerticalLayout {
+                        padding: 12px;
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        spacing: 2px;
+                        alignment: start;
+                        SectionLabel {
+                            text: "Copy and paste";
+                        }
+
+                        SettingRow {
+                            title: "Share what I copy";
+                            Switch {
+                                on: Backend.clipboard-enabled;
+                                toggled(on) => {
+                                    Backend.set-clipboard(on, Backend.clipboard-max-mb);
+                                }
+                            }
+                        }
+
+                        SettingRow {
+                            title: "Largest item";
+                            Pick {
+                                options: ["5", "10", "25", "50 MB"];
+                                current: Backend.clipboard-max-mb == 5 ? 0 : Backend.clipboard-max-mb == 10 ? 1 : Backend.clipboard-max-mb == 25 ? 2 : Backend.clipboard-max-mb == 50 ? 3 : -1;
+                                picked(i) => {
+                                    Backend.set-clipboard(Backend.clipboard-enabled, i == 0 ? 5 : i == 1 ? 10 : i == 2 ? 25 : 50);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Card {
+                    horizontal-stretch: 1;
+                    VerticalLayout {
+                        padding: 12px;
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        spacing: 2px;
+                        alignment: start;
+                        SectionLabel {
+                            text: "This computer";
+                        }
+
+                        SettingRow {
+                            title: "Start when I log in";
+                            Switch {
+                                on: Backend.start-at-login;
+                                toggled(on) => {
+                                    Backend.set-start-at-login(on);
+                                }
+                            }
+                        }
+
+                        SettingRow {
+                            title: "Check for updates";
+                            Switch {
+                                on: Backend.check-updates;
+                                toggled(on) => {
+                                    Backend.set-check-updates(on);
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            padding-top: 6px;
+                            padding-bottom: 6px;
+                            spacing: 10px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                Label {
+                                    text: "Version " + Backend.version;
+                                }
+
+                                Muted {
+                                    text: Backend.update-status;
+                                }
+                            }
+
+                            VerticalLayout {
+                                horizontal-stretch: 0;
+                                alignment: center;
+                                Btn {
+                                    text: Backend.update-ready ? "Update now" : "Check now";
+                                    kind: Backend.update-ready ? "primary" : "normal";
+                                    clicked => {
+                                        if Backend.update-ready {
+                                            Backend.update-now();
+                                        } else {
+                                            Backend.update-check();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Card {
+                VerticalLayout {
+                    padding: 12px;
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 6px;
+                    SectionLabel {
+                        text: "Name of this computer";
+                    }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        TextBox {
+                            horizontal-stretch: 1;
+                            text <=> root.new-name;
+                            accepted(text) => {
+                                if text != "" && text != Backend.this-name {
+                                    Backend.set-name(text);
+                                    Backend.restart();
+                                }
+                            }
+                        }
+
+                        Btn {
+                            text: "Save and restart";
+                            enabled: root.new-name != "" && root.new-name != Backend.this-name;
+                            clicked => {
+                                Backend.set-name(root.new-name);
+                                Backend.restart();
+                            }
+                        }
+                    }
+                }
+            }
+
+            Card {
+                VerticalLayout {
+                    padding: 12px;
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 2px;
+                    SectionLabel {
+                        text: "Shortcuts";
+                    }
+
+                    for shortcut in Backend.shortcuts: HorizontalLayout {
+                        padding-top: 6px;
+                        padding-bottom: 6px;
+                        spacing: 10px;
+                        Label {
+                            text: shortcut.name;
+                            horizontal-stretch: 1;
+                        }
+
+                        Rectangle {
+                            horizontal-stretch: 0;
+                            background: Theme.tile;
+                            border-radius: 6px;
+                            HorizontalLayout {
+                                padding-left: 7px;
+                                padding-right: 7px;
+                                padding-top: 2px;
+                                padding-bottom: 2px;
+                                Text {
+                                    text: shortcut.keys;
+                                    color: Theme.soft-fg;
+                                    font-size: 12px;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Card {
+                HorizontalLayout {
+                    padding: 12px;
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 10px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        Name {
+                            text: "Quit DeskMesh";
+                            font-size: 13px;
+                        }
+
+                        Muted {
+                            text: "Stops sharing until you open it again.";
+                        }
+                    }
+
+                    VerticalLayout {
+                        horizontal-stretch: 0;
+                        alignment: center;
+                        Btn {
+                            text: "Quit";
+                            clicked => {
+                                Backend.quit();
+                            }
+                        }
+                    }
+                }
+            }
+
+            Muted {
+                text: "Passwords are never shared. Closing the window keeps DeskMesh running.";
+            }
+        }
+    }
+}
+
+component DiagnosticsPane {
+    scroll := ScrollView {
+        width: parent.width;
+        height: parent.height;
+        viewport-width: self.visible-width;
+        viewport-height: content.preferred-height;
+        content := VerticalLayout {
+            width: scroll.visible-width;
+            padding: 20px;
+            padding-top: 18px;
+            padding-bottom: 18px;
+            spacing: 12px;
+            alignment: start;
+            HorizontalLayout {
+                spacing: 12px;
+                Title {
+                    text: "Diagnostics";
+                    horizontal-stretch: 1;
+                }
+
+                VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: center;
+                    Btn {
+                        text: "Open log folder";
+                        clicked => {
+                            Backend.open-log();
+                        }
+                    }
+                }
+            }
+
+            if Backend.peers.length > 0: Card {
+                VerticalLayout {
+                    padding: 12px;
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 6px;
+                    SectionLabel {
+                        text: "Connections";
+                    }
+
+                    for peer in Backend.peers: HorizontalLayout {
+                        padding-top: 6px;
+                        padding-bottom: 6px;
+                        spacing: 12px;
+                        VerticalLayout {
+                            horizontal-stretch: 0;
+                            alignment: center;
+                            Dot {
+                                state: peer.state;
+                            }
+                        }
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            Name {
+                                text: peer.name;
+                                font-size: 13px;
+                            }
+
+                            Muted {
+                                text: peer.network;
+                            }
+                        }
+
+                        Path {
+                            width: 130px;
+                            height: 30px;
+                            commands: peer.rtt-path;
+                            stroke: Theme.accent-text;
+                            stroke-width: 1.6px;
+                            viewbox-width: 120;
+                            viewbox-height: 30;
+                        }
+
+                        Text {
+                            text: peer.latency;
+                            color: Theme.fg;
+                            font-size: 13px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                            horizontal-alignment: right;
+                            min-width: 58px;
+                        }
+                    }
+                }
+            }
+
+            Card {
+                VerticalLayout {
+                    padding: 12px;
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 6px;
+                    SectionLabel {
+                        text: Backend.checks-title;
+                    }
+
+                    for check in Backend.checks: HorizontalLayout {
+                        padding-top: 6px;
+                        padding-bottom: 6px;
+                        spacing: 12px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            Label {
+                                text: check.title;
+                                font-weight: 600;
+                            }
+
+                            Muted {
+                                text: check.detail;
+                            }
+                        }
+
+                        Text {
+                            text: check.ok ? "Allowed" : "Missing";
+                            color: check.ok ? Theme.ok : Theme.bad;
+                            font-size: 12.5px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    if Backend.needs-permissions: HorizontalLayout {
+                        alignment: start;
+                        Btn {
+                            text: "Ask for permissions";
+                            kind: "primary";
+                            clicked => {
+                                Backend.request-permissions();
+                            }
+                        }
+                    }
+                }
+            }
+
+            Muted {
+                text: "Version " + Backend.version + ", protocol " + Backend.protocol + ", network port UDP " + Backend.port + ". DeskMesh never records what you type or copy.";
+            }
+        }
+    }
+}
+
+component AboutPane {
+    VerticalLayout {
+        padding: 20px;
+        spacing: 6px;
+        alignment: center;
+        HorizontalLayout {
+            alignment: center;
+            Image {
+                source: @image-url("icon.png");
+                width: 84px;
+                height: 84px;
+            }
+        }
+
+        Text {
+            text: "DeskMesh";
+            color: Theme.fg;
+            font-size: 28px;
+            font-weight: 800;
+            horizontal-alignment: center;
+        }
+
+        Text {
+            text: "One keyboard and mouse across all your computers.";
+            color: Theme.soft-fg;
+            font-size: 14px;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+
+        Text {
+            text: "Made by Masum · Version " + Backend.version;
+            color: Theme.muted;
+            font-size: 13px;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+}
+
+component PairingDialog {
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: Theme.scrim;
+        TouchArea { }
+    }
+
+    Rectangle {
+        width: 380px;
+        height: card.preferred-height;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        background: Theme.card;
+        border-radius: 18px;
+        drop-shadow-blur: 40px;
+        drop-shadow-offset-y: 12px;
+        drop-shadow-color: #14203A59;
+        card := VerticalLayout {
+            padding: 26px;
+            spacing: 10px;
+            alignment: start;
+            if Backend.pair-stage == "incoming": HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 64px;
+                    height: 64px;
+                    border-radius: 32px;
+                    border-width: 4px;
+                    border-color: Theme.accent-line;
+                    Text {
+                        text: Backend.pair-seconds;
+                        color: Theme.accent-text;
+                        font-size: 26px;
+                        font-weight: 800;
+                    }
+                }
+            }
+
+            Text {
+                text: Backend.pair-stage == "done" ? "Connected to " + Backend.pair-name
+                    : Backend.pair-stage == "failed" ? "Not connected"
+                    : Backend.pair-stage == "incoming" ? Backend.pair-name + " wants to connect"
+                    : "Connect to " + Backend.pair-name;
+                color: Theme.fg;
+                font-size: 19px;
+                font-weight: 800;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+
+            if Backend.pair-stage == "connecting": Text {
+                text: "Connecting…";
+                color: Theme.soft-fg;
+                horizontal-alignment: center;
+            }
+
+            if Backend.pair-stage == "incoming": Text {
+                text: "It connects by itself when the countdown ends, and can then use this computer's keyboard, mouse and clipboard.";
+                color: Theme.soft-fg;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+
+            if Backend.pair-stage == "incoming": Text {
+                text: "Cancel if this isn't your computer.";
+                color: Theme.soft-fg;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+
+            if Backend.pair-stage == "waiting": Text {
+                text: "Waiting for " + Backend.pair-name + "… It connects in a few seconds unless it's cancelled there.";
+                color: Theme.soft-fg;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+
+            if Backend.pair-stage == "done" || Backend.pair-stage == "failed": Text {
+                text: Backend.pair-message;
+                color: Theme.soft-fg;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+
+            HorizontalLayout {
+                alignment: center;
+                spacing: 8px;
+                padding-top: 8px;
+                if Backend.pair-stage == "incoming": Btn {
+                    text: "Cancel";
+                    kind: "primary";
+                    clicked => {
+                        Backend.pair-answer(false);
+                    }
+                }
+                if Backend.pair-stage == "incoming": Btn {
+                    text: "Connect now";
+                    clicked => {
+                        Backend.pair-answer(true);
+                    }
+                }
+                if Backend.pair-stage == "waiting" || Backend.pair-stage == "connecting" || Backend.pair-stage == "failed" : Btn {
+                    text: "Close";
+                    clicked => {
+                        Backend.pair-close();
+                    }
+                }
+                if Backend.pair-stage == "done": Btn {
+                    text: "Done";
+                    clicked => {
+                        Backend.pair-close();
+                    }
+                }
+                if Backend.pair-stage == "done": Btn {
+                    text: "Arrange screens";
+                    kind: "primary";
+                    clicked => {
+                        Backend.pair-arrange();
+                    }
+                }
+            }
+        }
+    }
+}
+
+// First-run setup: name this computer, grant permissions (macOS), pair, arrange.
+component SetupWizard {
+    property <string> address;
+    property <bool> adding;
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: Theme.bg;
+        TouchArea { }
+    }
+
+    VerticalLayout {
+        width: parent.width;
+        height: parent.height;
+        padding-top: 30px;
+        padding-bottom: 24px;
+        padding-left: 36px;
+        padding-right: 36px;
+        spacing: 18px;
+        HorizontalLayout {
+            vertical-stretch: 0;
+            spacing: 6px;
+            alignment: start;
+            for title[i] in Backend.setup-titles: Rectangle {
+                width: i == Backend.setup-index ? 26px : 9px;
+                height: 9px;
+                border-radius: 4.5px;
+                background: i <= Backend.setup-index ? Theme.accent : Theme.dot-off;
+                accessible-role: text;
+                accessible-label: title;
+            }
+        }
+
+        if Backend.setup-step == "name": HorizontalLayout {
+            vertical-stretch: 1;
+            spacing: 34px;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                spacing: 8px;
+                BigTitle {
+                    text: "One keyboard and mouse for all your computers";
+                }
+
+                Lead {
+                    text: "Takes about a minute. You'll need DeskMesh on each computer.";
+                }
+
+                VerticalLayout {
+                    padding-top: 14px;
+                    spacing: 6px;
+                    Text {
+                        text: "Name this computer";
+                        color: Theme.fg;
+                        font-weight: 700;
+                    }
+
+                    TextBox {
+                        text <=> Backend.setup-name;
+                    }
+
+                    Muted {
+                        text: "Your other computers will see this name.";
+                    }
+                }
+            }
+
+            VerticalLayout {
+                horizontal-stretch: 0;
+                alignment: center;
+                Rectangle {
+                    width: 230px;
+                    height: 144px;
+                    background: Theme.self-screen;
+                    border-width: 4px;
+                    border-color: Theme.accent-line;
+                    border-radius: 10px;
+                    Path {
+                        width: 44px;
+                        height: 44px;
+                        commands: Glyph.pointer;
+                        viewbox-width: 24;
+                        viewbox-height: 24;
+                        fill: Theme.accent-text;
+                        stroke: #FFFFFF;
+                        stroke-width: 1.2px;
+                    }
+                }
+            }
+        }
+        if Backend.setup-step == "permissions": VerticalLayout {
+            vertical-stretch: 1;
+            spacing: 8px;
+            alignment: start;
+            BigTitle {
+                text: "Let DeskMesh use the keyboard and mouse";
+            }
+
+            Lead {
+                text: "macOS asks once. Each button opens System Settings, where you turn DeskMesh on.";
+            }
+
+            VerticalLayout {
+                padding-top: 12px;
+                spacing: 8px;
+                for check[i] in Backend.checks: PermissionStep {
+                    number: i + 1;
+                    check: check;
+                }
+            }
+
+            Muted {
+                text: "DeskMesh never records what you type.";
+            }
+        }
+        if Backend.setup-step == "pair": VerticalLayout {
+            vertical-stretch: 1;
+            spacing: 8px;
+            alignment: start;
+            BigTitle {
+                text: "Connect your other computers";
+            }
+
+            Lead {
+                text: "Open DeskMesh on them. They appear here when they're on the same network.";
+            }
+
+            VerticalLayout {
+                padding-top: 12px;
+                spacing: 8px;
+                for peer in Backend.peers: Card {
+                    HorizontalLayout {
+                        padding: 12px;
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        spacing: 12px;
+                        VerticalLayout {
+                            horizontal-stretch: 0;
+                            alignment: center;
+                            Dot {
+                                state: peer.state;
+                            }
+                        }
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            Name {
+                                text: peer.name;
+                            }
+
+                            Muted {
+                                text: peer.os;
+                            }
+                        }
+
+                        Text {
+                            text: peer.state == "connected" ? "Connected" : "Offline";
+                            color: peer.state == "connected" ? Theme.ok : Theme.muted;
+                            font-size: 12.5px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+                for device in Backend.nearby: Card {
+                    HorizontalLayout {
+                        padding: 12px;
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        spacing: 12px;
+                        VerticalLayout {
+                            horizontal-stretch: 0;
+                            alignment: center;
+                            Dot {
+                                state: "offline";
+                            }
+                        }
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            Name {
+                                text: device.name;
+                            }
+
+                            Muted {
+                                text: device.os;
+                            }
+                        }
+
+                        VerticalLayout {
+                            horizontal-stretch: 0;
+                            alignment: center;
+                            Btn {
+                                text: "Connect";
+                                kind: "primary";
+                                clicked => {
+                                    Backend.pair-with(device.address);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !root.adding: HorizontalLayout {
+                padding-top: 6px;
+                Muted {
+                    text: "Still looking for more…";
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                }
+
+                LinkBtn {
+                    text: "Add by address";
+                    clicked => {
+                        root.adding = true;
+                    }
+                }
+            }
+            if root.adding: AddressCard {
+                address <=> root.address;
+                closed => {
+                    root.adding = false;
+                }
+            }
+        }
+        if Backend.setup-step == "arrange": VerticalLayout {
+            vertical-stretch: 1;
+            spacing: 8px;
+            BigTitle {
+                text: "Set up your desk";
+                vertical-stretch: 0;
+            }
+
+            Lead {
+                text: "Drag the screens into the same order as on your real desk. You can change this any time.";
+                vertical-stretch: 0;
+            }
+
+            VerticalLayout {
+                padding-top: 10px;
+                vertical-stretch: 1;
+                DeskMap {
+                    vertical-stretch: 1;
+                }
+            }
+        }
+
+        HorizontalLayout {
+            vertical-stretch: 0;
+            spacing: 8px;
+            if Backend.setup-index > 0: Btn {
+                text: "Back";
+                kind: "ghost";
+                clicked => {
+                    Backend.setup-back();
+                }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+
+            Btn {
+                text: Backend.setup-next-label;
+                kind: Backend.setup-next-label == "Skip for now" ? "normal" : "primary";
+                enabled: Backend.setup-can-continue;
+                clicked => {
+                    Backend.setup-next();
+                }
+            }
+        }
+    }
+}
+
+component NavItem {
+    in property <string> text;
+    in property <string> commands;
+    in property <bool> current;
+    callback clicked();
+    width: 62px;
+    height: 54px;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => {
+        root.clicked();
+    }
+    Rectangle {
+        border-radius: 10px;
+        background: root.current ? Theme.accent-soft : touch.has-hover ? Theme.panel : transparent;
+    }
+
+    VerticalLayout {
+        horizontal-stretch: 0;
+        alignment: center;
+        spacing: 3px;
+        HorizontalLayout {
+            alignment: center;
+            Glyphic {
+                commands: root.commands;
+                color: root.current ? Theme.accent-text : Theme.muted;
+            }
+        }
+
+        Text {
+            text: root.text;
+            font-size: 11px;
+            font-weight: root.current ? 700 : 500;
+            color: root.current ? Theme.accent-text : Theme.muted;
+            horizontal-alignment: center;
+        }
+    }
+
+    focus := PressKeys {
+        pressed => {
+            root.clicked();
+        }
+    }
+
+    FocusRing {
+        shown: focus.has-focus;
+        border-radius: 10px;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "DeskMesh";
+    icon: @image-url("icon.png");
+    preferred-width: 760px;
+    preferred-height: 540px;
+    min-width: 620px;
+    min-height: 420px;
+    background: Theme.bg;
+    default-font-family: "Figtree";
+    default-font-size: 13px;
+
+    // 0 Devices, 1 Layout, 2 Settings, 3 Diagnostics, 4 About.
+    in-out property <int> pane: 0;
+    // For rendering sample images: 0 follows the system, 1 light, 2 dark.
+    in property <int> scheme: 0;
+    changed scheme => {
+        Palette.color-scheme = scheme == 2 ? ColorScheme.dark : scheme == 1 ? ColorScheme.light : ColorScheme.unknown;
+    }
+
+    HorizontalLayout {
+        Rectangle {
+            width: 76px;
+            background: Theme.card;
+            VerticalLayout {
+                padding-top: 14px;
+                spacing: 4px;
+                alignment: start;
+                HorizontalLayout {
+                    alignment: center;
+                    padding-bottom: 10px;
+                    Image {
+                        source: @image-url("icon.png");
+                        width: 36px;
+                        height: 36px;
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: center;
+                    NavItem {
+                        text: "Devices";
+                        commands: Glyph.monitor;
+                        current: root.pane == 0;
+                        clicked => {
+                            root.pane = 0;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: center;
+                    NavItem {
+                        text: "Layout";
+                        commands: Glyph.layout;
+                        current: root.pane == 1;
+                        clicked => {
+                            root.pane = 1;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: center;
+                    NavItem {
+                        text: "Settings";
+                        commands: Glyph.sliders;
+                        current: root.pane == 2;
+                        clicked => {
+                            root.pane = 2;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: center;
+                    NavItem {
+                        text: "Diagnose";
+                        commands: Glyph.pulse;
+                        current: root.pane == 3;
+                        clicked => {
+                            root.pane = 3;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: center;
+                    NavItem {
+                        text: "About";
+                        commands: Glyph.info;
+                        current: root.pane == 4;
+                        clicked => {
+                            root.pane = 4;
+                        }
+                    }
+                }
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            if Backend.notice != "": VerticalLayout {
+                padding: 12px;
+                padding-left: 20px;
+                padding-right: 20px;
+                padding-bottom: 0;
+                Bar {
+                    tint: Theme.warn-soft;
+                    HorizontalLayout {
+                        padding: 10px;
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        spacing: 10px;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: Backend.notice;
+                            color: Theme.fg;
+                            font-size: 12.5px;
+                            wrap: word-wrap;
+                            vertical-alignment: center;
+                        }
+
+                        VerticalLayout {
+                            horizontal-stretch: 0;
+                            alignment: center;
+                            LinkBtn {
+                                text: "Close";
+                                clicked => {
+                                    Backend.dismiss-notice();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Rectangle {
+                vertical-stretch: 1;
+                if root.pane == 0: DevicesPane {
+                    width: parent.width;
+                    height: parent.height;
+                }
+                if root.pane == 1: LayoutPane {
+                    width: parent.width;
+                    height: parent.height;
+                }
+                if root.pane == 2: SettingsPane {
+                    width: parent.width;
+                    height: parent.height;
+                }
+                if root.pane == 3: DiagnosticsPane {
+                    width: parent.width;
+                    height: parent.height;
+                }
+                if root.pane == 4: AboutPane {
+                    width: parent.width;
+                    height: parent.height;
+                }
+            }
+        }
+    }
+
+    if Backend.setup-step != "": SetupWizard {
+        width: root.width;
+        height: root.height;
+    }
+
+    if Backend.pair-stage != "": PairingDialog {
+        width: root.width;
+        height: root.height;
+    }
+}

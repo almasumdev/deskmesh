@@ -1,0 +1,28 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.13"
+edition = "2024"
+rust-version = "1.90"
+publish = false
+license-file = "LICENSE"
+repository = "https://github.com/almasumdev/deskmesh"
+
+[workspace.dependencies]
+deskmesh-proto = { path = "crates/deskmesh-proto" }
+deskmesh-net = { path = "crates/deskmesh-net" }
+deskmesh-platform = { path = "crates/deskmesh-platform" }
+deskmesh-core = { path = "crates/deskmesh-core" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

@@ -1,0 +1,19 @@
+[package]
+name = "deskmesh-core"
+description = "DeskMesh engine: control state machine, layout, routing and clipboard sync"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+deskmesh-proto.workspace = true
+deskmesh-net.workspace = true
+deskmesh-platform.workspace = true
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.1.8"
+tokio = { version = "1.54.1", features = ["rt", "sync", "time", "macros"] }
+png = "0.18.1"
+
+[lints]
+workspace = true

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<service>
+  <short>DeskMesh</short>
+  <description>One keyboard and mouse across all your computers.</description>
+  <port protocol="udp" port="47031"/>
+  <port protocol="udp" port="5353"/>
+</service>

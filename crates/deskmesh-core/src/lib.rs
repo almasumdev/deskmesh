@@ -1,0 +1,14 @@
+//! The DeskMesh engine: decides which computer is in control, routes input
+//! to the right peer, keeps the shared screen layout and syncs the clipboard.
+//!
+//! This crate has no UI dependency. The app talks to it over channels, so it
+//! can also run headless.
+
+pub mod clipboard_sync;
+pub mod engine;
+pub mod layout;
+pub mod runtime;
+
+pub use engine::{ARRIVAL_GUARD, Action, Engine, Inject, LocalInput, Mode, Os, PeerInfo};
+pub use layout::Layout;
+pub use runtime::{Kvm, KvmEvent, KvmOptions, KvmStatus};

@@ -1,0 +1,311 @@
+//! Messages for sharing the keyboard and mouse between two connected peers.
+//!
+//! The controller is the device whose keyboard and mouse are in use; the
+//! target is the device being driven. Pointer motion travels as unreliable
+//! datagrams ([`Motion`]); everything else uses the reliable control stream.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Edge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl Edge {
+    pub fn opposite(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+            Self::Top => Self::Bottom,
+            Self::Bottom => Self::Top,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Button {
+    Left,
+    Right,
+    Middle,
+    Back,
+    Forward,
+}
+
+/// One computer's cell on the shared layout map.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutPlace {
+    /// Its device ID in hex.
+    pub device: String,
+    pub name: String,
+    pub col: i32,
+    pub row: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Session {
+    /// Controller → target: you are now being controlled. The pointer comes
+    /// in through `edge` of the target's desktop, at `position` along it
+    /// (0.0 = top or left end, 1.0 = bottom or right end). `held` lists the
+    /// keys (USB HID usages) already held down, usually modifiers.
+    Enter {
+        edge: Edge,
+        position: f64,
+        held: Vec<u16>,
+    },
+    /// Controller → target: you are now being controlled, after a jump
+    /// shortcut rather than an edge. The pointer goes back to where it was
+    /// on the target. `facing` is the target's edge that faces the
+    /// controller in the layout, if any, so the pointer can still come back
+    /// through it.
+    Jump {
+        facing: Option<Edge>,
+        held: Vec<u16>,
+    },
+    /// Controller → target: control ends; release everything.
+    Leave,
+    /// Target → controller: the pointer left the target through `edge`
+    /// (the one facing the controller), at `position` along it.
+    Exited {
+        edge: Edge,
+        position: f64,
+    },
+    /// Target → controller: the [`Session::Enter`] or [`Session::Jump`] was
+    /// accepted. Until this arrives, the controller doesn't know its input is
+    /// going anywhere.
+    Entered,
+    /// Target → controller: this computer can't be controlled right now, so
+    /// the controller keeps its own pointer.
+    Refused {
+        reason: Refusal,
+    },
+    /// Both ways: where every computer sits, as this computer knows it. The
+    /// highest version wins, so arranging screens on any computer applies to
+    /// all of them.
+    Arrangement {
+        version: u64,
+        places: Vec<LayoutPlace>,
+    },
+    /// Target → controller: someone used the target's own keyboard or
+    /// mouse, so the target takes control back.
+    Takeover,
+    /// Controller → target: keep the pointer on this computer until told
+    /// otherwise, moving it by relative amounts for full-screen apps and games.
+    Lock {
+        on: bool,
+    },
+    /// Target → controller: the pointer went past an edge with another computer
+    /// beyond it, so carry on to that computer, entering by `edge`.
+    Onward {
+        /// Its device ID in hex.
+        to: String,
+        edge: Edge,
+        position: f64,
+    },
+    /// A key by USB HID usage (keyboard page), independent of layout.
+    Key {
+        usage: u16,
+        pressed: bool,
+    },
+    Button {
+        button: Button,
+        pressed: bool,
+    },
+    /// Scroll in wheel notches. Positive `dy` scrolls up, positive `dx` right.
+    Scroll {
+        dx: f32,
+        dy: f32,
+    },
+    /// Ask the peer for its [`PeerStatus`] (diagnostics and tests).
+    StatusRequest,
+    Status(PeerStatus),
+    /// Tests only: ask what is on the peer's clipboard, as a description that
+    /// never contains the content. Answered only by a peer started for testing.
+    ClipboardStatusRequest,
+    ClipboardStatus {
+        summary: String,
+    },
+}
+
+/// Why a computer won't be controlled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Refusal {
+    /// DeskMesh there lacks the OS permissions it needs to act on input. If
+    /// neither is missing, it has them now but hasn't restarted yet.
+    NoPermission {
+        accessibility_missing: bool,
+        input_monitoring_missing: bool,
+    },
+    /// Sharing is turned off there.
+    Paused,
+    /// A Linux desktop without the input portals DeskMesh needs.
+    UnsupportedDesktop,
+    /// This computer isn't allowed to control that one.
+    NotAllowed,
+}
+
+/// A copied item travelling to another computer, on a QUIC stream of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClipboardData {
+    Text(String),
+    Png(Vec<u8>),
+    /// Formatted text, with plain text for apps that can't use it.
+    Html {
+        html: String,
+        text: String,
+    },
+}
+
+impl ClipboardData {
+    /// Formatted text goes after a plain copy of itself. A version that doesn't
+    /// know about formatting reads the plain copy and stops there, so a copy still
+    /// reaches it.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        if let Self::Html { text, .. } = self {
+            bytes = postcard::to_stdvec(&Self::Text(text.clone())).unwrap_or_default();
+        }
+        bytes.extend(postcard::to_stdvec(self).unwrap_or_default());
+        bytes
+    }
+
+    /// Takes the fullest version it can read.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let (first, rest) = postcard::take_from_bytes::<Self>(bytes).ok()?;
+        match postcard::from_bytes::<Self>(rest) {
+            Ok(fuller) if !rest.is_empty() => Some(fuller),
+            _ => Some(first),
+        }
+    }
+}
+
+/// A peer's view of the session, for diagnostics and tests.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PeerStatus {
+    /// "local", "sending" or "receiving".
+    pub mode: String,
+    /// Where the peer's pointer is, in its own desktop coordinates.
+    pub pointer: (f64, f64),
+    /// Keys the peer is holding down on behalf of a controller.
+    pub held: Vec<u16>,
+}
+
+/// Pointer movement, sent as a datagram. Movement is in logical units (one
+/// unit is about one pixel at 100% scaling), so it feels the same on screens
+/// with different scaling. A zero movement is a heartbeat that keeps the
+/// connection, and Wi-Fi radios on the way, awake.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Motion {
+    /// Increases with every datagram, so late or reordered ones are dropped.
+    pub seq: u32,
+    pub dx: f32,
+    pub dy: f32,
+}
+
+/// How far the pointer has moved in all since it arrived on the target, sent
+/// after a [`Motion`] in the same datagram. Each datagram carries the whole
+/// distance so far, so one that is lost or late on the network costs nothing:
+/// the next one, even a heartbeat, makes up for it. Versions that don't know it
+/// read the `Motion` and ignore the rest.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Course {
+    /// Counts the controller's visits, so a datagram from an earlier one that
+    /// turns up late is never taken for this one.
+    pub visit: u32,
+    pub x: f64,
+    pub y: f64,
+}
+
+impl Motion {
+    pub fn encode(&self) -> Vec<u8> {
+        postcard::to_stdvec(self).unwrap_or_default()
+    }
+
+    /// The datagram for this movement and, if known, the course so far.
+    pub fn encode_with(&self, course: Option<Course>) -> Vec<u8> {
+        let mut bytes = self.encode();
+        if let Some(course) = course {
+            bytes.extend(postcard::to_stdvec(&course).unwrap_or_default());
+        }
+        bytes
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        postcard::from_bytes(bytes).ok()
+    }
+
+    /// Reads a datagram, with the course if the sender included one.
+    pub fn decode_with(bytes: &[u8]) -> Option<(Self, Option<Course>)> {
+        let (motion, rest) = postcard::take_from_bytes::<Self>(bytes).ok()?;
+        let course = postcard::from_bytes::<Course>(rest)
+            .ok()
+            .filter(|c| c.x.is_finite() && c.y.is_finite());
+        Some((motion, course))
+    }
+
+    /// This movement merged with an earlier one that has not been sent.
+    pub fn after(self, earlier: Self) -> Self {
+        Self {
+            seq: self.seq,
+            dx: earlier.dx + self.dx,
+            dy: earlier.dy + self.dy,
+        }
+    }
+
+    /// True if `self` came after `previous`, allowing for wrap-around.
+    pub fn is_newer_than(&self, previous: u32) -> bool {
+        let gap = self.seq.wrapping_sub(previous);
+        gap != 0 && gap < u32::MAX / 2
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_version_that_knows_no_formatting_still_gets_the_text() {
+        let copy = ClipboardData::Html {
+            html: "<b>bold</b>".to_string(),
+            text: "bold".to_string(),
+        };
+        let bytes = copy.encode();
+        // What older versions do: read one item and ignore the rest.
+        let older: ClipboardData = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(older, ClipboardData::Text("bold".to_string()));
+        assert_eq!(ClipboardData::decode(&bytes), Some(copy));
+    }
+
+    #[test]
+    fn older_versions_read_movement_that_carries_a_course() {
+        let motion = Motion {
+            seq: 7,
+            dx: 3.0,
+            dy: -2.0,
+        };
+        let course = Course {
+            visit: 4,
+            x: 120.5,
+            y: -40.0,
+        };
+        let bytes = motion.encode_with(Some(course));
+        // What older versions do: read a Motion and ignore the rest.
+        assert_eq!(Motion::decode(&bytes), Some(motion));
+        assert_eq!(Motion::decode_with(&bytes), Some((motion, Some(course))));
+        // And movement from an older version still reads.
+        assert_eq!(Motion::decode_with(&motion.encode()), Some((motion, None)));
+    }
+
+    #[test]
+    fn plain_copies_read_as_they_always_did() {
+        for copy in [
+            ClipboardData::Text("hello".to_string()),
+            ClipboardData::Png(vec![1, 2, 3]),
+        ] {
+            assert_eq!(ClipboardData::decode(&copy.encode()), Some(copy));
+        }
+        assert_eq!(ClipboardData::decode(&[]), None);
+    }
+}

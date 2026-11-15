@@ -1,0 +1,31 @@
+[package]
+name = "deskmesh-platform"
+description = "DeskMesh OS backends: input capture and injection, clipboard, screens"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+deskmesh-proto.workspace = true
+arboard = { version = "3.7.0", default-features = false, features = ["image-data"] }
+
+[lints]
+workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10.1"
+core-graphics = { version = "0.25.0", features = ["highsierra"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSEvent", "NSPasteboard"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSString", "NSProcessInfo"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.13.13", default-features = false, features = ["tokio", "input_capture", "global_shortcuts", "remote_desktop", "screencast"] }
+futures-util = "0.3"
+reis = { version = "0.7.1", features = ["tokio"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "time", "sync", "macros"] }
+x11rb = { version = "0.13.2", default-features = false, features = ["randr", "xfixes", "xinput", "xtest"] }
+
+[target."cfg(windows)".dependencies]
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_StationsAndDesktops", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_Security", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Memory"] }
+

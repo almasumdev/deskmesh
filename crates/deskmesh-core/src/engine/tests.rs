@@ -1,0 +1,1709 @@
+use super::*;
+
+fn id(name: &str) -> DeviceId {
+    DeviceId::of_certificate(name.as_bytes())
+}
+
+fn screen(width: f64, height: f64, scale: f64) -> Screen {
+    Screen {
+        x: 0.0,
+        y: 0.0,
+        width,
+        height,
+        scale,
+        primary: true,
+    }
+}
+
+fn peer(os: Os) -> PeerInfo {
+    PeerInfo {
+        os,
+        swap_ctrl_meta: true,
+        speed: 1.0,
+        may_control: true,
+    }
+}
+
+/// A Windows PC (2560x1440 at 125%) with a Mac to its right.
+fn windows_with_mac_right() -> (Engine, DeviceId) {
+    let mac = id("mac");
+    let mut engine = Engine::new(Os::Windows, vec![screen(2560.0, 1440.0, 1.25)]);
+    engine.set_layout(HashMap::from([(Edge::Right, mac)]));
+    engine.peer_connected(mac, peer(Os::Mac));
+    (engine, mac)
+}
+
+/// A Mac (1512x982 points) being controlled by a Windows PC.
+fn mac_controlled_by_windows() -> (Engine, DeviceId) {
+    let pc = id("pc");
+    let mut engine = Engine::new(Os::Mac, vec![screen(1512.0, 982.0, 2.0)]);
+    engine.peer_connected(pc, peer(Os::Windows));
+    engine.on_session(
+        pc,
+        Session::Enter {
+            edge: Edge::Left,
+            position: 0.5,
+            held: vec![],
+        },
+    );
+    (engine, pc)
+}
+
+fn cross_right(engine: &mut Engine) -> Vec<Action> {
+    engine.on_local(LocalInput::Motion {
+        x: 2559.0,
+        y: 720.0,
+        dx: 5.0,
+        dy: 0.0,
+    })
+}
+
+/// Pushes on into the right edge the way a hand does, a few small movements, as
+/// the edge just come back through takes a little pushing.
+fn push_on_right(engine: &mut Engine) -> Vec<Action> {
+    let mut all = Vec::new();
+    for _ in 0..4 {
+        all.extend(cross_right(engine));
+        if engine.mode() != Mode::Local {
+            break;
+        }
+    }
+    all
+}
+
+fn sent(actions: &[Action]) -> Vec<&Session> {
+    actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Send(_, msg) => Some(msg),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn crossing_an_edge_with_a_neighbor_starts_sending() {
+    let (mut engine, mac) = windows_with_mac_right();
+    let actions = cross_right(&mut engine);
+    assert_eq!(engine.mode(), Mode::Sending(mac));
+    assert!(actions.contains(&Action::Block(true)));
+    match sent(&actions)[..] {
+        [
+            Session::Enter {
+                edge,
+                position,
+                held,
+            },
+        ] => {
+            assert_eq!(*edge, Edge::Left);
+            assert!((position - 0.5).abs() < 0.01, "position {position}");
+            assert!(held.is_empty());
+        }
+        ref other => panic!("expected one Enter, got {other:?}"),
+    }
+}
+
+#[test]
+fn no_crossing_without_a_connected_neighbor() {
+    let (mut engine, mac) = windows_with_mac_right();
+    // Left edge has no neighbor.
+    assert!(
+        engine
+            .on_local(LocalInput::Motion {
+                x: 0.0,
+                y: 500.0,
+                dx: -5.0,
+                dy: 0.0
+            })
+            .is_empty()
+    );
+    // Moving right but not at the edge.
+    assert!(
+        engine
+            .on_local(LocalInput::Motion {
+                x: 2000.0,
+                y: 500.0,
+                dx: 5.0,
+                dy: 0.0
+            })
+            .is_empty()
+    );
+    engine.peer_disconnected(mac);
+    assert!(cross_right(&mut engine).is_empty());
+    assert_eq!(engine.mode(), Mode::Local);
+}
+
+#[test]
+fn motion_is_sent_in_logical_units() {
+    let (mut engine, mac) = windows_with_mac_right();
+    cross_right(&mut engine);
+    let actions = engine.on_local(LocalInput::Motion {
+        x: 0.0,
+        y: 0.0,
+        dx: 10.0,
+        dy: 5.0,
+    });
+    match &actions[..] {
+        [Action::Motion(to, m)] => {
+            assert_eq!(*to, mac);
+            assert_eq!((m.dx, m.dy), (8.0, 4.0), "125% scaling divides by 1.25");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn keys_are_translated_and_ctrl_becomes_cmd_on_a_mac() {
+    let (mut engine, _) = windows_with_mac_right();
+    cross_right(&mut engine);
+    let a = engine.on_local(LocalInput::Key {
+        code: 0x1E,
+        pressed: true,
+    });
+    assert_eq!(
+        sent(&a),
+        [&Session::Key {
+            usage: 0x04,
+            pressed: true
+        }]
+    );
+    let ctrl = engine.on_local(LocalInput::Key {
+        code: 0x1D,
+        pressed: true,
+    });
+    assert_eq!(
+        sent(&ctrl),
+        [&Session::Key {
+            usage: usage::LEFT_META,
+            pressed: true
+        }]
+    );
+}
+
+#[test]
+fn release_shortcut_takes_control_back() {
+    let (mut engine, _) = windows_with_mac_right();
+    cross_right(&mut engine);
+    for code in [0x1D, 0x38, 0x2A] {
+        engine.on_local(LocalInput::Key {
+            code,
+            pressed: true,
+        });
+    }
+    let actions = engine.on_local(LocalInput::Key {
+        code: 0x01,
+        pressed: true,
+    });
+    assert_eq!(engine.mode(), Mode::Local);
+    assert_eq!(
+        sent(&actions),
+        [&Session::Leave],
+        "Esc itself is not forwarded"
+    );
+    assert!(actions.contains(&Action::Block(false)));
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, Action::Inject(Inject::MoveTo(x, _)) if *x == 1280.0)),
+        "mid-screen, so a small movement cannot carry it back across"
+    );
+}
+
+#[test]
+fn keys_held_while_crossing_move_to_the_other_computer() {
+    let (mut engine, _) = windows_with_mac_right();
+    engine.on_local(LocalInput::Key {
+        code: 0x2A,
+        pressed: true,
+    });
+    let actions = cross_right(&mut engine);
+    assert!(
+        actions.contains(&Action::Inject(Inject::Key(0x2A, false))),
+        "released here"
+    );
+    match sent(&actions)[..] {
+        [Session::Enter { held, .. }] => assert_eq!(held, &vec![usage::LEFT_SHIFT]),
+        ref other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn enter_places_the_pointer_just_inside_the_edge() {
+    let (engine, pc) = mac_controlled_by_windows();
+    assert_eq!(engine.mode(), Mode::Receiving(pc));
+    let (x, y) = engine.status().pointer;
+    assert_eq!(x, 1.0);
+    assert!((y - 490.5).abs() < 1.0, "y {y}");
+}
+
+#[test]
+fn motion_moves_the_pointer_and_leaving_through_the_entry_edge_hands_back() {
+    let (mut engine, pc) = mac_controlled_by_windows();
+    let moved = engine.on_motion(
+        pc,
+        Motion {
+            seq: 1,
+            dx: 100.0,
+            dy: 10.0,
+        },
+    );
+    assert_eq!(
+        moved,
+        [Action::Inject(Inject::MoveTo(
+            101.0,
+            engine.status().pointer.1
+        ))]
+    );
+    let back = engine.on_motion(
+        pc,
+        Motion {
+            seq: 2,
+            dx: -200.0,
+            dy: 0.0,
+        },
+    );
+    assert!(matches!(
+        sent(&back)[..],
+        [Session::Exited {
+            edge: Edge::Left,
+            ..
+        }]
+    ));
+    assert!(back.contains(&Action::Inject(Inject::ReleaseAll)));
+    assert_eq!(engine.mode(), Mode::Local);
+}
+
+#[test]
+fn motion_stops_at_other_edges() {
+    let (mut engine, pc) = mac_controlled_by_windows();
+    engine.on_motion(
+        pc,
+        Motion {
+            seq: 1,
+            dx: 5000.0,
+            dy: 5000.0,
+        },
+    );
+    assert_eq!(engine.status().pointer, (1511.0, 981.0));
+    assert_eq!(engine.mode(), Mode::Receiving(pc));
+}
+
+#[test]
+fn late_motion_is_dropped() {
+    let (mut engine, pc) = mac_controlled_by_windows();
+    engine.on_motion(
+        pc,
+        Motion {
+            seq: 5,
+            dx: 10.0,
+            dy: 0.0,
+        },
+    );
+    assert!(
+        engine
+            .on_motion(
+                pc,
+                Motion {
+                    seq: 3,
+                    dx: 10.0,
+                    dy: 0.0
+                }
+            )
+            .is_empty()
+    );
+    assert!(
+        engine
+            .on_motion(
+                pc,
+                Motion {
+                    seq: 5,
+                    dx: 10.0,
+                    dy: 0.0
+                }
+            )
+            .is_empty()
+    );
+    assert!(
+        !engine
+            .on_motion(
+                pc,
+                Motion {
+                    seq: 6,
+                    dx: 10.0,
+                    dy: 0.0
+                }
+            )
+            .is_empty()
+    );
+}
+
+#[test]
+fn held_remote_keys_are_released_on_disconnect() {
+    let (mut engine, pc) = mac_controlled_by_windows();
+    let press = engine.on_session(
+        pc,
+        Session::Key {
+            usage: usage::LEFT_SHIFT,
+            pressed: true,
+        },
+    );
+    assert_eq!(press, [Action::Inject(Inject::Key(56, true))]);
+    assert_eq!(engine.status().held, vec![usage::LEFT_SHIFT]);
+    let gone = engine.peer_disconnected(pc);
+    assert!(gone.contains(&Action::Inject(Inject::ReleaseAll)));
+    assert!(engine.status().held.is_empty());
+    assert_eq!(engine.mode(), Mode::Local);
+}
+
+#[test]
+fn using_the_controlled_computer_takes_it_back() {
+    let (mut engine, _pc) = mac_controlled_by_windows();
+    let nudge = engine.on_local(LocalInput::Motion {
+        x: 0.0,
+        y: 0.0,
+        dx: 1.0,
+        dy: 1.0,
+    });
+    assert!(nudge.is_empty(), "a tiny bump is ignored");
+    let used = engine.on_local(LocalInput::Motion {
+        x: 0.0,
+        y: 0.0,
+        dx: 10.0,
+        dy: 0.0,
+    });
+    assert_eq!(sent(&used), [&Session::Takeover]);
+    assert!(used.contains(&Action::Inject(Inject::ReleaseAll)));
+    assert_eq!(engine.mode(), Mode::Local);
+}
+
+#[test]
+fn the_controller_gives_up_on_takeover_and_returns_the_pointer() {
+    let (mut engine, mac) = windows_with_mac_right();
+    cross_right(&mut engine);
+    let actions = engine.on_session(mac, Session::Takeover);
+    assert_eq!(engine.mode(), Mode::Local);
+    assert!(actions.contains(&Action::Block(false)));
+}
+
+#[test]
+fn exiting_back_places_the_pointer_where_it_crossed() {
+    let (mut engine, mac) = windows_with_mac_right();
+    cross_right(&mut engine);
+    let actions = engine.on_session(
+        mac,
+        Session::Exited {
+            edge: Edge::Left,
+            position: 0.25,
+        },
+    );
+    assert_eq!(engine.mode(), Mode::Local);
+    let moved = actions.iter().find_map(|a| match a {
+        Action::Inject(Inject::MoveTo(x, y)) => Some((*x, *y)),
+        _ => None,
+    });
+    let (x, y) = moved.expect("pointer placed");
+    assert!((2555.0..2560.0).contains(&x), "right edge, x {x}");
+    assert!((y - 359.75).abs() < 1.0, "a quarter of the way down, y {y}");
+}
+
+#[test]
+fn a_peer_without_permission_cannot_take_control() {
+    let pc = id("pc");
+    let mut engine = Engine::new(Os::Mac, vec![screen(1512.0, 982.0, 2.0)]);
+    engine.peer_connected(
+        pc,
+        PeerInfo {
+            may_control: false,
+            ..peer(Os::Windows)
+        },
+    );
+    let actions = engine.on_session(
+        pc,
+        Session::Enter {
+            edge: Edge::Left,
+            position: 0.5,
+            held: vec![],
+        },
+    );
+    assert_eq!(
+        sent(&actions),
+        [&Session::Refused {
+            reason: Refusal::NotAllowed
+        }]
+    );
+    assert_eq!(engine.mode(), Mode::Local);
+}
+
+#[test]
+fn heartbeats_only_while_sending() {
+    let (mut engine, mac) = windows_with_mac_right();
+    assert!(engine.heartbeat().is_empty());
+    cross_right(&mut engine);
+    assert!(
+        matches!(&engine.heartbeat()[..], [Action::Motion(to, m)] if *to == mac && m.dx == 0.0)
+    );
+}
+
+#[test]
+fn status_requests_are_answered() {
+    let (mut engine, pc) = mac_controlled_by_windows();
+    let reply = engine.on_session(pc, Session::StatusRequest);
+    assert!(matches!(sent(&reply)[..], [Session::Status(s)] if s.mode == "receiving"));
+}
+
+#[test]
+fn input_from_other_programs_does_not_take_control_back() {
+    let (mut engine, pc) = mac_controlled_by_windows();
+    let synthetic = LocalInput::Motion {
+        x: 0.0,
+        y: 0.0,
+        dx: 50.0,
+        dy: 0.0,
+    };
+    assert!(engine.on_local_from(synthetic, false).is_empty());
+    assert_eq!(engine.mode(), Mode::Receiving(pc));
+}
+
+fn press(engine: &mut Engine, codes: &[u32]) -> Vec<Action> {
+    codes
+        .iter()
+        .flat_map(|&code| {
+            engine.on_local(LocalInput::Key {
+                code,
+                pressed: true,
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn jump_shortcut_moves_control_to_a_peer_and_back() {
+    let (mut engine, mac) = windows_with_mac_right();
+    engine.set_jump_order(vec![mac]);
+    engine.on_local(LocalInput::Motion {
+        x: 500.0,
+        y: 400.0,
+        dx: 1.0,
+        dy: 0.0,
+    });
+    // Ctrl, Alt, Shift, then 2.
+    let actions = press(&mut engine, &[0x1D, 0x38, 0x2A, 0x03]);
+    assert_eq!(engine.mode(), Mode::Sending(mac));
+    assert!(actions.contains(&Action::Block(true)));
+    assert!(sent(&actions).iter().any(|m| matches!(
+        m,
+        Session::Jump {
+            facing: Some(Edge::Left),
+            ..
+        }
+    )));
+    // Ctrl+Alt+Shift+1 comes home, to where the pointer was.
+    let home = press(&mut engine, &[0x02]);
+    assert_eq!(engine.mode(), Mode::Local);
+    assert_eq!(sent(&home), [&Session::Leave]);
+    assert!(home.contains(&Action::Inject(Inject::MoveTo(500.0, 400.0))));
+}
+
+#[test]
+fn jump_to_an_unknown_slot_does_nothing() {
+    let (mut engine, mac) = windows_with_mac_right();
+    engine.set_jump_order(vec![mac]);
+    assert!(
+        press(&mut engine, &[0x1D, 0x38, 0x2A, 0x05])
+            .iter()
+            .all(|a| !matches!(a, Action::Send(..)))
+    );
+    assert_eq!(engine.mode(), Mode::Local);
+}
+
+#[test]
+fn a_jump_puts_the_pointer_back_where_it_was() {
+    let (mut engine, pc) = mac_controlled_by_windows();
+    engine.on_motion(
+        pc,
+        Motion {
+            seq: 1,
+            dx: 300.0,
+            dy: 100.0,
+        },
+    );
+    let before = engine.status().pointer;
+    engine.on_session(pc, Session::Leave);
+    engine.on_session(
+        pc,
+        Session::Jump {
+            facing: None,
+            held: vec![],
+        },
+    );
+    assert_eq!(engine.status().pointer, before);
+    // With no facing edge, moving far left stops at the screen edge.
+    engine.on_motion(
+        pc,
+        Motion {
+            seq: 1,
+            dx: -5000.0,
+            dy: 0.0,
+        },
+    );
+    assert_eq!(engine.mode(), Mode::Receiving(pc));
+}
+
+#[test]
+fn pausing_hands_control_back_and_stops_crossing() {
+    let (mut engine, _) = windows_with_mac_right();
+    cross_right(&mut engine);
+    let actions = engine.set_paused(true);
+    assert_eq!(sent(&actions), [&Session::Leave]);
+    assert_eq!(engine.mode(), Mode::Local);
+    assert!(cross_right(&mut engine).is_empty());
+    engine.set_paused(false);
+    assert!(!push_on_right(&mut engine).is_empty());
+}
+
+#[test]
+fn a_paused_computer_refuses_control() {
+    let (mut engine, pc) = mac_controlled_by_windows();
+    let actions = engine.set_paused(true);
+    assert_eq!(sent(&actions), [&Session::Takeover]);
+    let again = engine.on_session(
+        pc,
+        Session::Enter {
+            edge: Edge::Left,
+            position: 0.5,
+            held: vec![],
+        },
+    );
+    assert_eq!(
+        sent(&again),
+        [&Session::Refused {
+            reason: Refusal::Paused
+        }]
+    );
+    assert_eq!(engine.mode(), Mode::Local);
+}
+
+#[test]
+fn removing_permission_ends_control_at_once() {
+    let (mut engine, pc) = mac_controlled_by_windows();
+    let actions = engine.set_may_control(pc, false);
+    assert_eq!(sent(&actions), [&Session::Takeover]);
+    assert!(actions.contains(&Action::Inject(Inject::ReleaseAll)));
+    assert_eq!(engine.mode(), Mode::Local);
+}
+
+#[test]
+fn a_small_reversal_after_crossing_does_not_hand_back() {
+    let (mut engine, pc) = mac_controlled_by_windows();
+    engine.on_motion(
+        pc,
+        Motion {
+            seq: 1,
+            dx: -5.0,
+            dy: 0.0,
+        },
+    );
+    assert_eq!(engine.mode(), Mode::Receiving(pc));
+    let back = engine.on_motion(
+        pc,
+        Motion {
+            seq: 2,
+            dx: -20.0,
+            dy: 0.0,
+        },
+    );
+    assert_eq!(engine.mode(), Mode::Local);
+    assert!(matches!(sent(&back)[..], [Session::Exited { .. }]));
+}
+
+#[test]
+fn a_small_movement_after_coming_back_does_not_cross_again() {
+    let (mut engine, mac) = windows_with_mac_right();
+    cross_right(&mut engine);
+    let actions = engine.on_session(
+        mac,
+        Session::Exited {
+            edge: Edge::Left,
+            position: 0.5,
+        },
+    );
+    let x = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Inject(Inject::MoveTo(x, _)) => Some(*x),
+            _ => None,
+        })
+        .expect("pointer placed");
+    engine.on_local(LocalInput::Motion {
+        x: x + 5.0,
+        y: 720.0,
+        dx: 5.0,
+        dy: 0.0,
+    });
+    assert_eq!(engine.mode(), Mode::Local);
+}
+
+#[test]
+fn keys_stay_themselves_unless_the_swap_is_on() {
+    let (mut engine, mac) = windows_with_mac_right();
+    engine.set_swap_ctrl_meta(false);
+    cross_right(&mut engine);
+    let press = |engine: &mut Engine, code| {
+        engine.on_local(LocalInput::Key {
+            code,
+            pressed: true,
+        })
+    };
+    let ctrl = press(&mut engine, 0x1D);
+    assert!(ctrl.contains(&Action::Send(
+        mac,
+        Session::Key {
+            usage: usage::LEFT_CTRL,
+            pressed: true
+        }
+    )));
+    let windows_key = press(&mut engine, 0xE05B);
+    assert!(windows_key.contains(&Action::Send(
+        mac,
+        Session::Key {
+            usage: usage::LEFT_META,
+            pressed: true
+        }
+    )));
+    engine.set_swap_ctrl_meta(true);
+    let right_ctrl = press(&mut engine, 0xE01D);
+    assert!(right_ctrl.contains(&Action::Send(
+        mac,
+        Session::Key {
+            usage: usage::RIGHT_META,
+            pressed: true
+        }
+    )));
+}
+
+#[test]
+fn pointer_speed_scales_movement_sent_to_a_peer() {
+    let (mut engine, _) = windows_with_mac_right();
+    cross_right(&mut engine);
+    let distance = |engine: &mut Engine| {
+        let actions = engine.on_local(LocalInput::Motion {
+            x: 100.0,
+            y: 100.0,
+            dx: 125.0,
+            dy: 0.0,
+        });
+        match actions[..] {
+            [Action::Motion(_, motion)] => motion.dx,
+            _ => panic!("expected one motion, got {actions:?}"),
+        }
+    };
+    assert_eq!(distance(&mut engine), 100.0, "125 pixels at 125% scaling");
+    engine.set_pointer_speed(1.5);
+    assert_eq!(distance(&mut engine), 150.0);
+}
+
+#[test]
+fn a_held_key_repeats_on_the_other_computer_but_modifiers_do_not() {
+    let (mut engine, mac) = windows_with_mac_right();
+    cross_right(&mut engine);
+    let press = |engine: &mut Engine, code| {
+        engine.on_local(LocalInput::Key {
+            code,
+            pressed: true,
+        })
+    };
+    let key = |usage| {
+        Action::Send(
+            mac,
+            Session::Key {
+                usage,
+                pressed: true,
+            },
+        )
+    };
+    // Backspace, as Windows reports it while held.
+    for _ in 0..3 {
+        assert!(press(&mut engine, 0x0E).contains(&key(0x2A)));
+    }
+    // Shift and Caps Lock go across once.
+    assert!(press(&mut engine, 0x2A).contains(&key(usage::LEFT_SHIFT)));
+    assert!(press(&mut engine, 0x2A).is_empty());
+    assert!(press(&mut engine, 0x3A).contains(&key(usage::CAPS_LOCK)));
+    assert!(press(&mut engine, 0x3A).is_empty());
+}
+
+#[test]
+fn a_repeated_key_is_injected_again_while_being_controlled() {
+    let (mut engine, pc) = mac_controlled_by_windows();
+    for _ in 0..2 {
+        let actions = engine.on_session(
+            pc,
+            Session::Key {
+                usage: 0x2A,
+                pressed: true,
+            },
+        );
+        assert_eq!(actions, [Action::Inject(Inject::Key(0x33, true))]);
+    }
+}
+
+#[test]
+fn a_refusal_gives_the_pointer_back_and_stops_retrying_until_it_moves_away() {
+    let (mut engine, mac) = windows_with_mac_right();
+    cross_right(&mut engine);
+    assert!(engine.awaiting_answer());
+    let actions = engine.on_session(
+        mac,
+        Session::Refused {
+            reason: Refusal::NoPermission {
+                accessibility_missing: false,
+                input_monitoring_missing: true,
+            },
+        },
+    );
+    assert_eq!(engine.mode(), Mode::Local);
+    assert!(actions.contains(&Action::Block(false)), "input unblocked");
+    assert!(actions.iter().any(
+        |a| matches!(a, Action::Info(text) if text.contains("Input Monitoring") && !text.contains("Accessibility"))
+    ));
+    assert!(
+        cross_right(&mut engine).is_empty(),
+        "pushing on the edge doesn't try again"
+    );
+    engine.on_local(LocalInput::Motion {
+        x: 1000.0,
+        y: 720.0,
+        dx: -5.0,
+        dy: 0.0,
+    });
+    assert!(
+        !cross_right(&mut engine).is_empty(),
+        "coming back to the edge does"
+    );
+}
+
+#[test]
+fn no_answer_gives_the_pointer_back() {
+    let (mut engine, _) = windows_with_mac_right();
+    cross_right(&mut engine);
+    let actions = engine.answer_timed_out();
+    assert_eq!(engine.mode(), Mode::Local);
+    assert!(actions.contains(&Action::Block(false)), "input unblocked");
+    assert_eq!(sent(&actions), [&Session::Leave]);
+}
+
+#[test]
+fn an_accepted_crossing_is_not_undone_by_the_timeout() {
+    let (mut engine, mac) = windows_with_mac_right();
+    cross_right(&mut engine);
+    engine.on_session(mac, Session::Entered);
+    assert!(!engine.awaiting_answer());
+    assert!(engine.answer_timed_out().is_empty());
+    assert_eq!(engine.mode(), Mode::Sending(mac));
+}
+
+#[test]
+fn being_controlled_answers_the_controller() {
+    let pc = id("pc");
+    let mut engine = Engine::new(Os::Mac, vec![screen(1512.0, 982.0, 2.0)]);
+    engine.peer_connected(pc, peer(Os::Windows));
+    let actions = engine.on_session(
+        pc,
+        Session::Enter {
+            edge: Edge::Left,
+            position: 0.5,
+            held: vec![],
+        },
+    );
+    assert_eq!(sent(&actions), [&Session::Entered]);
+    engine.set_paused(true);
+    let refused = engine.on_session(
+        pc,
+        Session::Enter {
+            edge: Edge::Left,
+            position: 0.5,
+            held: vec![],
+        },
+    );
+    assert_eq!(
+        sent(&refused),
+        [&Session::Refused {
+            reason: Refusal::Paused
+        }]
+    );
+}
+
+#[test]
+fn x11_keeps_held_keys_when_control_moves_away() {
+    let mac = id("mac");
+    let mut engine = Engine::new(Os::Linux, vec![screen(1920.0, 1080.0, 1.0)]);
+    engine.set_layout(HashMap::from([(Edge::Right, mac)]));
+    engine.peer_connected(mac, peer(Os::Mac));
+    // X11 keycode 37 is Left Ctrl.
+    engine.on_local(LocalInput::Key {
+        code: 37,
+        pressed: true,
+    });
+    let actions = engine.on_local(LocalInput::Motion {
+        x: 1919.0,
+        y: 500.0,
+        dx: 5.0,
+        dy: 0.0,
+    });
+    assert_eq!(engine.mode(), Mode::Sending(mac));
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Inject(Inject::Key(..)))),
+        "nothing injected, got {actions:?}"
+    );
+}
+
+/// Sending input can run into input capture on Wayland, so capture hears first.
+#[test]
+fn being_controlled_is_announced_before_anything_is_injected() {
+    let (mut engine, mac) = windows_with_mac_right();
+    let actions = engine.on_session(
+        mac,
+        Session::Enter {
+            edge: Edge::Left,
+            position: 0.5,
+            held: vec![usage::LEFT_SHIFT],
+        },
+    );
+    let announced = actions
+        .iter()
+        .position(|a| matches!(a, Action::ModeChanged(_)))
+        .unwrap();
+    let injected = actions
+        .iter()
+        .position(|a| matches!(a, Action::Inject(_)))
+        .unwrap();
+    assert!(announced < injected, "{actions:?}");
+}
+
+#[test]
+fn a_fast_mouse_takes_over_with_many_small_moves() {
+    let (mut engine, _) = mac_controlled_by_windows();
+    let step = LocalInput::Motion {
+        x: 0.0,
+        y: 0.0,
+        dx: 1.0,
+        dy: 1.0,
+    };
+    for _ in 0..3 {
+        assert!(engine.on_local(step).is_empty(), "not far enough yet");
+    }
+    let used = engine.on_local(step);
+    assert_eq!(sent(&used), [&Session::Takeover]);
+    assert_eq!(engine.mode(), Mode::Local);
+}
+
+/// A Mac in the middle, being controlled by the PC on its left, with the
+/// laptop on its right.
+fn mac_between_pc_and_laptop() -> (Engine, DeviceId, DeviceId) {
+    let (mut engine, pc) = mac_controlled_by_windows();
+    let laptop = id("laptop");
+    engine.peer_connected(laptop, peer(Os::Linux));
+    engine.set_layout(HashMap::from([(Edge::Left, pc), (Edge::Right, laptop)]));
+    (engine, pc, laptop)
+}
+
+fn motion(seq: u32, dx: f32) -> Motion {
+    Motion { seq, dx, dy: 0.0 }
+}
+
+#[test]
+fn past_the_far_edge_it_asks_the_controller_to_carry_on() {
+    let (mut engine, pc, laptop) = mac_between_pc_and_laptop();
+    let actions = engine.on_motion(pc, motion(1, 3000.0));
+    assert!(matches!(
+        sent(&actions)[..],
+        [Session::Onward { to, edge: Edge::Left, .. }] if *to == laptop.to_hex()
+    ));
+    assert_eq!(engine.mode(), Mode::Receiving(pc), "until told to leave");
+
+    let again = engine.on_motion(pc, motion(2, 50.0));
+    assert!(sent(&again).is_empty(), "asks once");
+
+    assert_eq!(engine.on_session(pc, Session::Leave).len(), 3);
+    assert_eq!(engine.mode(), Mode::Local);
+}
+
+#[test]
+fn past_the_edge_towards_the_controller_it_goes_home() {
+    let (mut engine, pc, _) = mac_between_pc_and_laptop();
+    let actions = engine.on_motion(pc, motion(1, -3000.0));
+    assert!(matches!(sent(&actions)[..], [Session::Exited { .. }]));
+    assert_eq!(engine.mode(), Mode::Local);
+}
+
+#[test]
+fn entered_from_one_side_it_can_go_back_to_a_computer_that_is_not_the_controller() {
+    let (mut engine, _, laptop) = mac_between_pc_and_laptop();
+    let far_away = id("far away");
+    engine.peer_connected(far_away, peer(Os::Windows));
+    engine.on_session(
+        far_away,
+        Session::Enter {
+            edge: Edge::Right,
+            position: 0.5,
+            held: vec![],
+        },
+    );
+    let actions = engine.on_motion(far_away, motion(1, 3000.0));
+    assert!(matches!(
+        sent(&actions)[..],
+        [Session::Onward { to, .. }] if *to == laptop.to_hex()
+    ));
+}
+
+#[test]
+fn the_controller_moves_control_to_the_next_computer() {
+    let (mut engine, mac) = windows_with_mac_right();
+    let laptop = id("laptop");
+    engine.peer_connected(laptop, peer(Os::Linux));
+    cross_right(&mut engine);
+    engine.on_session(mac, Session::Entered);
+
+    let actions = engine.on_session(
+        mac,
+        Session::Onward {
+            to: laptop.to_hex(),
+            edge: Edge::Left,
+            position: 0.25,
+        },
+    );
+    assert_eq!(engine.mode(), Mode::Sending(laptop));
+    assert!(engine.awaiting_answer());
+    assert!(actions.contains(&Action::Send(mac, Session::Leave)));
+    assert!(actions.contains(&Action::Send(
+        laptop,
+        Session::Enter {
+            edge: Edge::Left,
+            position: 0.25,
+            held: vec![],
+        },
+    )));
+}
+
+#[test]
+fn a_computer_the_controller_cant_reach_leaves_things_as_they_are() {
+    let (mut engine, mac) = windows_with_mac_right();
+    cross_right(&mut engine);
+    let actions = engine.on_session(
+        mac,
+        Session::Onward {
+            to: id("not connected").to_hex(),
+            edge: Edge::Left,
+            position: 0.5,
+        },
+    );
+    assert!(actions.is_empty());
+    assert_eq!(engine.mode(), Mode::Sending(mac));
+}
+
+fn press_left(engine: &mut Engine, pressed: bool) {
+    engine.on_local(LocalInput::Button {
+        button: Button::Left,
+        pressed,
+    });
+}
+
+#[test]
+fn dragging_something_to_the_edge_does_not_cross() {
+    let (mut engine, mac) = windows_with_mac_right();
+    press_left(&mut engine, true);
+    assert!(cross_right(&mut engine).is_empty());
+    assert_eq!(engine.mode(), Mode::Local);
+    press_left(&mut engine, false);
+    cross_right(&mut engine);
+    assert_eq!(engine.mode(), Mode::Sending(mac));
+}
+
+#[test]
+fn dragging_past_an_edge_while_controlled_stays_here() {
+    let (mut engine, pc, _) = mac_between_pc_and_laptop();
+    engine.on_session(
+        pc,
+        Session::Button {
+            button: Button::Left,
+            pressed: true,
+        },
+    );
+    for (seq, dx) in [(1, 3000.0), (2, -3000.0)] {
+        let actions = engine.on_motion(pc, motion(seq, dx));
+        assert!(sent(&actions).is_empty(), "stays here: {actions:?}");
+        assert_eq!(engine.mode(), Mode::Receiving(pc));
+    }
+    engine.on_session(
+        pc,
+        Session::Button {
+            button: Button::Left,
+            pressed: false,
+        },
+    );
+    let actions = engine.on_motion(pc, motion(3, -3000.0));
+    assert!(matches!(sent(&actions)[..], [Session::Exited { .. }]));
+}
+
+#[test]
+fn a_brief_touch_stays_and_a_steady_push_crosses() {
+    let (mut engine, mac) = windows_with_mac_right();
+    let delay = Duration::from_millis(30);
+    engine.set_edge_delay(delay, false);
+    assert!(cross_right(&mut engine).is_empty(), "first touch");
+    assert_eq!(engine.mode(), Mode::Local);
+    // Still pushing, in steps closer together than the gap that restarts it.
+    let now = Instant::now();
+    engine.edge_push = Some((Edge::Right, now - delay, now));
+    cross_right(&mut engine);
+    assert_eq!(engine.mode(), Mode::Sending(mac));
+}
+
+#[test]
+fn stopping_at_the_edge_starts_the_push_again() {
+    let (mut engine, _) = windows_with_mac_right();
+    engine.set_edge_delay(Duration::from_millis(30), false);
+    cross_right(&mut engine);
+    std::thread::sleep(EDGE_PUSH_GAP + Duration::from_millis(10));
+    assert!(cross_right(&mut engine).is_empty(), "a new push");
+    assert_eq!(engine.mode(), Mode::Local);
+}
+
+#[test]
+fn a_windows_push_past_the_edge_counts_with_no_movement() {
+    let (mut engine, mac) = windows_with_mac_right();
+    engine.on_local(LocalInput::Motion {
+        x: 2561.0,
+        y: 720.0,
+        dx: 0.0,
+        dy: 0.0,
+    });
+    assert_eq!(engine.mode(), Mode::Sending(mac));
+}
+
+#[test]
+fn moving_along_the_edge_does_not_cross() {
+    let (mut engine, _) = windows_with_mac_right();
+    engine.on_local(LocalInput::Motion {
+        x: 2559.0,
+        y: 720.0,
+        dx: 0.0,
+        dy: 5.0,
+    });
+    assert_eq!(engine.mode(), Mode::Local);
+}
+
+#[test]
+fn where_only_edges_are_reported_there_is_no_delay_and_nothing_stays_held() {
+    let (mut engine, mac) = windows_with_mac_right();
+    engine.set_edge_delay(Duration::from_secs(60), true);
+    cross_right(&mut engine);
+    assert_eq!(engine.mode(), Mode::Sending(mac), "no delay");
+    engine.on_session(mac, Session::Entered);
+    // Held while forwarding. The release happens after coming home, unseen.
+    press_left(&mut engine, true);
+    engine.on_local(LocalInput::Key {
+        code: 0x10,
+        pressed: true,
+    });
+    engine.on_session(mac, Session::Takeover);
+    cross_right(&mut engine);
+    assert_eq!(
+        engine.mode(),
+        Mode::Sending(mac),
+        "the button was forgotten"
+    );
+    let crossing = {
+        engine.on_session(mac, Session::Takeover);
+        cross_right(&mut engine)
+    };
+    assert!(
+        crossing.iter().any(|action| matches!(
+            action,
+            Action::Send(_, Session::Enter { held, .. }) if held.is_empty()
+        )),
+        "no keys carried: {crossing:?}"
+    );
+}
+
+#[test]
+fn a_new_controller_tells_the_earlier_one() {
+    let (mut engine, pc) = mac_controlled_by_windows();
+    let laptop = id("laptop");
+    engine.peer_connected(laptop, peer(Os::Linux));
+    let actions = engine.on_session(
+        laptop,
+        Session::Enter {
+            edge: Edge::Right,
+            position: 0.5,
+            held: vec![],
+        },
+    );
+    assert!(actions.contains(&Action::Send(pc, Session::Takeover)));
+    assert_eq!(engine.mode(), Mode::Receiving(laptop));
+}
+
+#[test]
+fn the_same_controller_coming_back_is_not_told_to_stop() {
+    let (mut engine, pc) = mac_controlled_by_windows();
+    let actions = engine.on_session(
+        pc,
+        Session::Enter {
+            edge: Edge::Left,
+            position: 0.5,
+            held: vec![],
+        },
+    );
+    assert!(!actions.contains(&Action::Send(pc, Session::Takeover)));
+}
+
+#[test]
+fn a_refusal_runs_out_even_without_moving_away() {
+    let (mut engine, mac) = windows_with_mac_right();
+    cross_right(&mut engine);
+    engine.on_session(
+        mac,
+        Session::Refused {
+            reason: Refusal::Paused,
+        },
+    );
+    assert!(cross_right(&mut engine).is_empty(), "refused for now");
+    engine.refused.insert(mac, Instant::now() - REFUSAL_LASTS);
+    push_on_right(&mut engine);
+    assert_eq!(engine.mode(), Mode::Sending(mac));
+}
+
+#[test]
+fn a_jump_does_not_send_its_own_shortcut_as_held_keys() {
+    let (mut engine, mac) = windows_with_mac_right();
+    engine.set_jump_order(vec![mac]);
+    // Ctrl, Alt, Shift, then 2 on Windows.
+    let mut actions = Vec::new();
+    for code in [0x1D, 0x38, 0x2A, 0x03] {
+        actions = engine.on_local(LocalInput::Key {
+            code,
+            pressed: true,
+        });
+    }
+    assert_eq!(engine.mode(), Mode::Sending(mac));
+    assert!(
+        actions.iter().any(|action| matches!(
+            action,
+            Action::Send(_, Session::Jump { held, .. }) if held.is_empty()
+        )),
+        "{actions:?}"
+    );
+}
+
+#[test]
+fn motion_and_scrolling_that_are_not_numbers_are_ignored() {
+    let (mut engine, pc) = mac_controlled_by_windows();
+    let before = engine.status().pointer;
+    assert!(engine.on_motion(pc, motion(1, f32::NAN)).is_empty());
+    assert_eq!(engine.status().pointer, before);
+    let scroll = engine.on_session(
+        pc,
+        Session::Scroll {
+            dx: f32::INFINITY,
+            dy: 0.0,
+        },
+    );
+    assert!(scroll.is_empty());
+}
+
+#[test]
+fn huge_scrolling_is_limited() {
+    let (mut engine, pc) = mac_controlled_by_windows();
+    let actions = engine.on_session(pc, Session::Scroll { dx: 0.0, dy: 1e9 });
+    assert_eq!(
+        actions,
+        [Action::Inject(Inject::Scroll(
+            0.0,
+            f64::from(LONGEST_SCROLL)
+        ))]
+    );
+}
+
+#[test]
+fn corners_do_not_cross_once_crossings_are_held_back() {
+    let (mut engine, _) = windows_with_mac_right();
+    engine.set_edge_delay(Duration::from_millis(1), false);
+    let now = Instant::now();
+    engine.edge_push = Some((Edge::Right, now - Duration::from_secs(1), now));
+    engine.on_local(LocalInput::Motion {
+        x: 2559.0,
+        y: 2.0,
+        dx: 5.0,
+        dy: 0.0,
+    });
+    assert_eq!(engine.mode(), Mode::Local);
+}
+
+#[test]
+fn the_pointer_cannot_leave_right_after_arriving() {
+    let (mut engine, mac) = windows_with_mac_right();
+    cross_right(&mut engine);
+    engine.on_session(mac, Session::Takeover);
+    engine.set_arrival_guard(ARRIVAL_GUARD);
+    engine.set_edge_delay(Duration::from_millis(1), false);
+    for _ in 0..3 {
+        cross_right(&mut engine);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(engine.mode(), Mode::Local, "still within the guard");
+    let now = Instant::now();
+    engine.arrived_at = Some(now - ARRIVAL_GUARD);
+    engine.edge_push = Some((Edge::Right, now - Duration::from_secs(1), now));
+    cross_right(&mut engine);
+    assert_eq!(engine.mode(), Mode::Sending(mac));
+}
+
+#[test]
+fn scroll_lock_keeps_the_pointer_here() {
+    let (mut engine, mac) = windows_with_mac_right();
+    let lock = LocalInput::Key {
+        code: 0x46,
+        pressed: true,
+    };
+    engine.on_local(lock);
+    assert!(cross_right(&mut engine).is_empty());
+    assert_eq!(engine.mode(), Mode::Local);
+    engine.on_local(lock);
+    cross_right(&mut engine);
+    assert_eq!(engine.mode(), Mode::Sending(mac));
+}
+
+#[test]
+fn scroll_lock_while_forwarding_tells_the_other_computer() {
+    let (mut engine, mac) = windows_with_mac_right();
+    cross_right(&mut engine);
+    let actions = engine.on_local(LocalInput::Key {
+        code: 0x46,
+        pressed: true,
+    });
+    assert!(actions.contains(&Action::Send(mac, Session::Lock { on: true })));
+}
+
+#[test]
+fn a_locked_pointer_only_passes_on_movement_and_never_leaves() {
+    let (mut engine, pc, _) = mac_between_pc_and_laptop();
+    engine.on_session(pc, Session::Lock { on: true });
+    let actions = engine.on_motion(pc, motion(1, 3000.0));
+    assert!(sent(&actions).is_empty());
+    assert!(matches!(actions[..], [Action::Inject(Inject::MoveBy(..))]));
+    assert_eq!(engine.mode(), Mode::Receiving(pc));
+}
+
+/// A 2000 wide monitor with a shorter 1000 wide one on its right.
+fn windows_with_uneven_monitors() -> (Engine, DeviceId) {
+    let mac = id("mac");
+    let tall = Screen {
+        x: 0.0,
+        y: 0.0,
+        width: 2000.0,
+        height: 1200.0,
+        scale: 1.0,
+        primary: true,
+    };
+    let short = Screen {
+        x: 2000.0,
+        y: 0.0,
+        width: 1000.0,
+        height: 600.0,
+        scale: 1.0,
+        primary: false,
+    };
+    let mut engine = Engine::new(Os::Windows, vec![tall, short]);
+    engine.set_layout(HashMap::from([(Edge::Right, mac)]));
+    engine.peer_connected(mac, peer(Os::Mac));
+    (engine, mac)
+}
+
+fn push_right(engine: &mut Engine, x: f64, y: f64) {
+    engine.on_local(LocalInput::Motion {
+        x,
+        y,
+        dx: 5.0,
+        dy: 0.0,
+    });
+}
+
+#[test]
+fn the_edge_between_two_monitors_does_not_cross() {
+    let (mut engine, _) = windows_with_uneven_monitors();
+    push_right(&mut engine, 1999.0, 300.0);
+    assert_eq!(engine.mode(), Mode::Local);
+}
+
+#[test]
+fn the_outer_edge_of_a_shorter_side_of_the_desktop_crosses() {
+    // Below the short monitor, the tall one's right edge is an outer edge.
+    let (mut engine, mac) = windows_with_uneven_monitors();
+    push_right(&mut engine, 1999.0, 900.0);
+    assert_eq!(engine.mode(), Mode::Sending(mac));
+}
+
+#[test]
+fn the_far_monitors_edge_crosses() {
+    let (mut engine, mac) = windows_with_uneven_monitors();
+    push_right(&mut engine, 2999.0, 300.0);
+    assert_eq!(engine.mode(), Mode::Sending(mac));
+}
+
+#[test]
+fn the_lock_shortcut_works_without_a_scroll_lock_key() {
+    let (mut engine, _) = windows_with_mac_right();
+    press(&mut engine, &[0x1D, 0x38, 0x2A, 0x26]);
+    assert!(cross_right(&mut engine).is_empty());
+    assert_eq!(engine.mode(), Mode::Local);
+}
+
+#[test]
+fn scrolling_can_be_reversed_for_other_computers() {
+    let (mut engine, mac) = windows_with_mac_right();
+    engine.set_reverse_scroll(true);
+    cross_right(&mut engine);
+    let actions = engine.on_local(LocalInput::Scroll { dx: 0.0, dy: 2.0 });
+    assert!(actions.contains(&Action::Send(mac, Session::Scroll { dx: 0.0, dy: -2.0 })));
+}
+
+#[test]
+fn control_can_be_taken_back_from_the_menu() {
+    let (mut engine, mac) = windows_with_mac_right();
+    assert!(engine.take_back().is_empty(), "nothing to take back");
+    cross_right(&mut engine);
+    let actions = engine.take_back();
+    assert!(actions.contains(&Action::Send(mac, Session::Leave)));
+    assert_eq!(engine.mode(), Mode::Local);
+}
+
+#[test]
+fn when_input_cant_be_held_back_the_pointer_stays_and_doesnt_retry_at_once() {
+    let (mut engine, mac) = windows_with_mac_right();
+    cross_right(&mut engine);
+    let actions = engine.block_failed();
+    assert!(actions.contains(&Action::Send(mac, Session::Leave)));
+    assert!(actions.contains(&Action::Block(false)));
+    assert_eq!(engine.mode(), Mode::Local);
+    assert!(cross_right(&mut engine).is_empty());
+}
+
+#[test]
+fn the_pointer_is_hidden_when_it_leaves_and_shown_when_this_computer_is_used() {
+    let (mut engine, pc) = mac_controlled_by_windows();
+    let left = engine.on_motion(pc, motion(1, -3000.0));
+    assert!(left.contains(&Action::HidePointer(true)), "{left:?}");
+
+    // Moving around again is what brings it back.
+    let used = engine.on_local(LocalInput::Motion {
+        x: 100.0,
+        y: 100.0,
+        dx: 1.0,
+        dy: 0.0,
+    });
+    assert_eq!(used, [Action::HidePointer(false)]);
+    let again = engine.on_local(LocalInput::Motion {
+        x: 101.0,
+        y: 100.0,
+        dx: 1.0,
+        dy: 0.0,
+    });
+    assert!(again.is_empty(), "only once: {again:?}");
+}
+
+#[test]
+fn the_pointer_is_hidden_when_control_is_passed_on() {
+    let (mut engine, pc) = mac_controlled_by_windows();
+    let left = engine.on_session(pc, Session::Leave);
+    assert!(left.contains(&Action::HidePointer(true)), "{left:?}");
+}
+
+#[test]
+fn the_pointer_comes_back_when_it_returns_here() {
+    let (mut engine, pc) = mac_controlled_by_windows();
+    engine.on_session(pc, Session::Leave);
+    let back = engine.on_session(
+        pc,
+        Session::Enter {
+            edge: Edge::Left,
+            position: 0.5,
+            held: vec![],
+        },
+    );
+    assert!(back.contains(&Action::HidePointer(false)), "{back:?}");
+}
+
+#[test]
+fn taking_over_with_this_computers_own_mouse_does_not_hide_the_pointer() {
+    let (mut engine, _) = mac_controlled_by_windows();
+    let actions = engine.on_local(LocalInput::Motion {
+        x: 0.0,
+        y: 0.0,
+        dx: 50.0,
+        dy: 0.0,
+    });
+    assert!(!actions.contains(&Action::HidePointer(true)), "{actions:?}");
+}
+
+#[test]
+fn a_secure_screen_ends_control_in_both_directions() {
+    let (mut engine, mac) = windows_with_mac_right();
+    assert!(engine.give_up_control().is_empty());
+    cross_right(&mut engine);
+    assert!(
+        engine
+            .give_up_control()
+            .contains(&Action::Send(mac, Session::Leave))
+    );
+    assert_eq!(engine.mode(), Mode::Local);
+
+    let (mut engine, pc) = mac_controlled_by_windows();
+    assert!(
+        engine
+            .give_up_control()
+            .contains(&Action::Send(pc, Session::Takeover))
+    );
+    assert_eq!(engine.mode(), Mode::Local);
+}
+
+#[test]
+fn a_jump_from_idle_needs_an_edge_where_only_edges_are_reported() {
+    let (mut engine, mac) = windows_with_mac_right();
+    engine.set_jump_order(vec![mac]);
+    engine.set_edge_delay(Duration::ZERO, true);
+    engine.set_layout(HashMap::new());
+    let actions = press(&mut engine, &[0x1D, 0x38, 0x2A, 0x03]);
+    assert!(matches!(actions[..], [Action::Info(_)]), "{actions:?}");
+    assert_eq!(engine.mode(), Mode::Local);
+
+    engine.set_layout(HashMap::from([(Edge::Right, mac)]));
+    press(&mut engine, &[0x03]);
+    assert_eq!(engine.mode(), Mode::Sending(mac));
+}
+
+#[test]
+fn coming_back_cant_carry_straight_on_to_the_computer_on_the_other_side() {
+    let (mut engine, mac) = windows_with_mac_right();
+    let laptop = id("laptop");
+    engine.peer_connected(laptop, peer(Os::Linux));
+    engine.set_layout(HashMap::from([(Edge::Right, mac), (Edge::Left, laptop)]));
+    engine.set_arrival_guard(ARRIVAL_GUARD);
+    cross_right(&mut engine);
+    engine.on_session(mac, Session::Entered);
+    engine.on_session(
+        mac,
+        Session::Exited {
+            edge: Edge::Left,
+            position: 0.5,
+        },
+    );
+    assert_eq!(engine.mode(), Mode::Local);
+    engine.on_local(LocalInput::Motion {
+        x: 0.0,
+        y: 720.0,
+        dx: -5.0,
+        dy: 0.0,
+    });
+    assert_eq!(engine.mode(), Mode::Local, "too soon after arriving");
+}
+
+// ------------------------------------------------ smooth, exact crossings
+
+fn course(visit: u32, x: f64, y: f64) -> Course {
+    Course { visit, x, y }
+}
+
+fn moved_to(actions: &[Action]) -> Option<(f64, f64)> {
+    actions.iter().find_map(|a| match a {
+        Action::Inject(Inject::MoveTo(x, y)) => Some((*x, *y)),
+        _ => None,
+    })
+}
+
+#[test]
+fn the_movement_past_the_edge_carries_on_to_the_next_computer() {
+    let (mut engine, mac) = windows_with_mac_right();
+    // From 2550 the hand moved 30 to the right: 21 of it went past the last pixel.
+    engine.on_local(LocalInput::Motion {
+        x: 2550.0,
+        y: 720.0,
+        dx: 1.0,
+        dy: 0.0,
+    });
+    let actions = engine.on_local(LocalInput::Motion {
+        x: 2559.0,
+        y: 720.0,
+        dx: 30.0,
+        dy: 0.0,
+    });
+    assert_eq!(engine.mode(), Mode::Sending(mac));
+    let carried = actions.iter().find_map(|a| match a {
+        Action::Motion(to, m) if *to == mac => Some(*m),
+        _ => None,
+    });
+    let carried = carried.expect("the rest of the movement goes on");
+    // Less the one the pointer lands inside the edge, at 125% scaling.
+    assert!((carried.dx - 20.0 / 1.25).abs() < 0.01, "dx {}", carried.dx);
+    assert_eq!(engine.course(mac).map(|c| c.x), Some(f64::from(carried.dx)));
+}
+
+#[test]
+fn lost_movement_is_made_up_by_the_next_datagram() {
+    let (mut engine, pc) = mac_controlled_by_windows();
+    let start = engine.status().pointer;
+    let first = engine.on_motion_along(pc, motion(1, 10.0), Some(course(1, 10.0, 0.0)));
+    assert_eq!(moved_to(&first), Some((start.0 + 10.0, start.1)));
+    // Datagrams 2 and 3 were lost. Number 4 says where the course has got to.
+    let fourth = engine.on_motion_along(pc, motion(4, 10.0), Some(course(1, 40.0, 0.0)));
+    assert_eq!(moved_to(&fourth), Some((start.0 + 40.0, start.1)));
+    // A still heartbeat after the last movement was lost still makes up for it.
+    let heartbeat = engine.on_motion_along(pc, motion(5, 0.0), Some(course(1, 45.0, 0.0)));
+    assert_eq!(moved_to(&heartbeat), Some((start.0 + 45.0, start.1)));
+}
+
+#[test]
+fn movement_sent_before_control_arrived_is_not_lost() {
+    let pc = id("pc");
+    let mut engine = Engine::new(Os::Mac, vec![screen(1512.0, 982.0, 2.0)]);
+    engine.peer_connected(pc, peer(Os::Windows));
+    // This datagram overtook the message handing over control, so it can't count.
+    assert!(
+        engine
+            .on_motion_along(pc, motion(1, 15.0), Some(course(1, 15.0, 0.0)))
+            .is_empty()
+    );
+    engine.on_session(
+        pc,
+        Session::Enter {
+            edge: Edge::Left,
+            position: 0.5,
+            held: vec![],
+        },
+    );
+    let start = engine.status().pointer;
+    let next = engine.on_motion_along(pc, motion(2, 5.0), Some(course(1, 20.0, 0.0)));
+    assert_eq!(
+        moved_to(&next),
+        Some((start.0 + 20.0, start.1)),
+        "all of it"
+    );
+}
+
+#[test]
+fn a_late_datagram_from_an_earlier_visit_is_not_followed() {
+    let (mut engine, pc) = mac_controlled_by_windows();
+    engine.on_motion_along(pc, motion(1, 30.0), Some(course(1, 30.0, 0.0)));
+    // Control leaves and comes back: a new visit.
+    engine.on_session(pc, Session::Leave);
+    engine.on_session(
+        pc,
+        Session::Enter {
+            edge: Edge::Left,
+            position: 0.5,
+            held: vec![],
+        },
+    );
+    let start = engine.status().pointer;
+    // A datagram from the first visit, held up on the network, turns up now.
+    // Only its own small movement counts, not the whole first visit.
+    let late = engine.on_motion_along(pc, motion(2, 3.0), Some(course(1, 900.0, 0.0)));
+    assert_eq!(moved_to(&late), Some((start.0 + 3.0, start.1)));
+    let current = engine.on_motion_along(pc, motion(3, 5.0), Some(course(2, 5.0, 0.0)));
+    assert_eq!(moved_to(&current), Some((start.0 + 3.0 + 5.0, start.1)));
+}
+
+#[test]
+fn every_visit_has_its_own_course() {
+    let (mut engine, mac) = windows_with_mac_right();
+    cross_right(&mut engine);
+    engine.on_local(LocalInput::Motion {
+        x: 0.0,
+        y: 0.0,
+        dx: 50.0,
+        dy: 0.0,
+    });
+    let first = engine.course(mac).expect("sending");
+    engine.take_back();
+    assert_eq!(engine.course(mac), None, "not sending");
+    push_on_right(&mut engine);
+    let second = engine.course(mac).expect("sending again");
+    assert!(second.visit > first.visit);
+    assert!(second.x < first.x, "starts again, {second:?}");
+}
+
+#[test]
+fn the_pointer_lands_at_the_edge_but_a_small_reversal_stays() {
+    let (mut engine, pc) = mac_controlled_by_windows();
+    assert_eq!(engine.status().pointer.0, 1.0, "no jump inwards");
+    // A hand settling back a few units doesn't send it back...
+    engine.on_motion(pc, motion(1, -6.0));
+    assert_eq!(engine.mode(), Mode::Receiving(pc));
+    // ...but meaning to go back does.
+    let back = engine.on_motion(pc, motion(2, -15.0));
+    assert!(matches!(sent(&back)[..], [Session::Exited { .. }]));
+}
+
+#[test]
+fn far_from_the_entry_edge_it_is_an_ordinary_edge_again() {
+    let (mut engine, pc) = mac_controlled_by_windows();
+    engine.on_motion(pc, motion(1, 40.0));
+    let back = engine.on_motion(pc, motion(2, -45.0));
+    assert!(
+        matches!(sent(&back)[..], [Session::Exited { .. }]),
+        "no extra push needed: {back:?}"
+    );
+}
+
+#[test]
+fn a_computer_that_goes_quiet_lets_go() {
+    let (mut engine, pc) = mac_controlled_by_windows();
+    engine.on_session(
+        pc,
+        Session::Button {
+            button: Button::Left,
+            pressed: true,
+        },
+    );
+    let actions = engine.controller_silent();
+    assert_eq!(engine.mode(), Mode::Local);
+    assert!(actions.contains(&Action::Inject(Inject::ReleaseAll)));
+    assert!(
+        sent(&actions).is_empty(),
+        "nothing would get through anyway"
+    );
+}
+
+#[test]
+fn the_pointer_comes_home_from_a_computer_that_goes_quiet() {
+    let (mut engine, mac) = windows_with_mac_right();
+    cross_right(&mut engine);
+    engine.on_session(mac, Session::Entered);
+    let actions = engine.target_silent();
+    assert_eq!(engine.mode(), Mode::Local);
+    assert!(actions.contains(&Action::Block(false)));
+    assert_eq!(sent(&actions), [&Session::Leave]);
+    assert!(engine.controller_silent().is_empty(), "nothing else to end");
+}
+
+#[test]
+fn the_computer_beyond_a_nearby_edge_is_woken() {
+    let (mut engine, mac) = windows_with_mac_right();
+    engine.on_local(LocalInput::Motion {
+        x: 1200.0,
+        y: 720.0,
+        dx: 5.0,
+        dy: 0.0,
+    });
+    assert_eq!(engine.approaching(), None, "middle of the screen");
+    engine.on_local(LocalInput::Motion {
+        x: 2450.0,
+        y: 720.0,
+        dx: 5.0,
+        dy: 0.0,
+    });
+    assert_eq!(engine.approaching(), Some(mac));
+    cross_right(&mut engine);
+    assert_eq!(engine.approaching(), None, "already there");
+}

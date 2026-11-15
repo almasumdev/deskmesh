@@ -1,0 +1,11 @@
+name: Idea
+description: Suggest something DeskMesh could do
+labels: [idea]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like?
+      description: Describe the problem it would solve for you, not only the solution.
+    validations:
+      required: true

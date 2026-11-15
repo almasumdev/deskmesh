@@ -1,0 +1,17 @@
+# Internal development docs (local only, never published)
+/docs/
+
+# Local reference clones (study only, never published)
+/references/
+
+# Rust
+/target/
+/dist/
+**/*.rs.bk
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+*.swp
+deskmesh-output.txt

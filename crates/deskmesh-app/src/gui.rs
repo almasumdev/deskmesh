@@ -1235,7 +1235,15 @@ fn restart_when_permitted(shared: Arc<Shared>) {
         let Ok(exe) = std::env::current_exe() else {
             return;
         };
-        loop {
+        // A Mac's permissions can be granted at any time. A Linux desktop that
+        // doesn't offer what's needed a minute after starting never will.
+        let mut checks_left = if cfg!(target_os = "macos") {
+            u32::MAX
+        } else {
+            30
+        };
+        while checks_left > 0 {
+            checks_left -= 1;
             std::thread::sleep(Duration::from_secs(2));
             // The first-run steps restart the app themselves when they finish.
             if shared.state().setup.is_some() {
@@ -1254,6 +1262,42 @@ fn restart_when_permitted(shared: Arc<Shared>) {
             }
         }
     });
+}
+
+/// Sends what the input backends note about the desktop to the log file. They
+/// would otherwise go to standard error, which nobody sees when the app is
+/// started from the menu or at login.
+fn log_platform_notes() {
+    let folder = deskmesh_net::config_dir();
+    let _ = std::fs::create_dir_all(&folder);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(folder.join("deskmesh.log"));
+    let Ok(file) = file else {
+        return;
+    };
+    let file = Mutex::new(file);
+    let started = Instant::now();
+    deskmesh_platform::on_note(move |line| {
+        eprintln!("{line}");
+        let mut file = file.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = writeln!(file, "[{:9.2}s] {line}", started.elapsed().as_secs_f64());
+    });
+}
+
+/// Started at login, DeskMesh can be up before the desktop is ready to say what
+/// screens it has, and sharing can't start without that. This gives it a while.
+fn wait_for_the_desktop() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    for _ in 0..30 {
+        if deskmesh_platform::permissions().all_granted() && deskmesh_platform::screens().is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
 }
 
 /// What to start to open this app: on Windows, the starter next to it if it
@@ -1531,6 +1575,10 @@ pub fn run(hidden: bool) -> Result<()> {
     if single_instance::show_running_copy() {
         return Ok(());
     }
+    log_platform_notes();
+    if hidden {
+        wait_for_the_desktop();
+    }
     let runtime = tokio::runtime::Runtime::new()?;
     let _guard = runtime.enter();
     deskmesh_platform::stay_responsive();
@@ -1542,14 +1590,20 @@ pub fn run(hidden: bool) -> Result<()> {
         Ok(started) => started,
         Err(error) => {
             // Opened twice at once, the other copy has the port but may not be
-            // listening for this request yet.
-            for _ in 0..12 {
+            // listening for this request yet. Started by a copy that is just
+            // closing, to restart, that one still has the port for a moment.
+            let mut started = Err(error);
+            for _ in 0..20 {
                 std::thread::sleep(Duration::from_millis(250));
                 if single_instance::show_running_copy() {
                     return Ok(());
                 }
+                started = Node::start(netcmd::node_config(&options));
+                if started.is_ok() {
+                    break;
+                }
             }
-            return Err(error.into());
+            started?
         }
     };
     let info = netcmd::device_info();
@@ -1618,9 +1672,9 @@ pub fn run(hidden: bool) -> Result<()> {
     });
 
     if shared.kvm.is_none() {
-        if cfg!(target_os = "macos") {
-            restart_when_permitted(Arc::clone(&shared));
-        } else {
+        // On Linux too: started at login, the desktop may only be ready later.
+        restart_when_permitted(Arc::clone(&shared));
+        if !cfg!(target_os = "macos") {
             shared.state().notice = Some(
                 "This Linux desktop doesn't offer what DeskMesh needs to share the keyboard and mouse. It needs an X11 session, or GNOME 45 or KDE Plasma 6.1 or newer.".to_string(),
             );
@@ -1722,16 +1776,41 @@ pub fn run(hidden: bool) -> Result<()> {
             let _ = slint::quit_event_loop();
         }
     });
-    // So does the system asking it to quit, as Linux does before shutting down.
+    // Set once the other computers have been told this one is going.
+    let said_goodbye = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // So does the system asking it to quit, as Linux does before shutting down
+    // or logging out. The goodbye is said right here, because by then the
+    // desktop may be gone and the window's own loop with it.
     #[cfg(unix)]
-    runtime.spawn(async {
-        use tokio::signal::unix::{SignalKind, signal};
-        if let Ok(mut quit) = signal(SignalKind::terminate())
-            && quit.recv().await.is_some()
-        {
+    {
+        let stop = shared.kvm.as_ref().map(|kvm| kvm.stopper());
+        let node = node.clone();
+        let said_goodbye = Arc::clone(&said_goodbye);
+        runtime.spawn(async move {
+            use tokio::signal::unix::{SignalKind, signal};
+            let (Ok(mut quit), Ok(mut hung_up)) = (
+                signal(SignalKind::terminate()),
+                signal(SignalKind::hangup()),
+            ) else {
+                return;
+            };
+            tokio::select! {
+                _ = quit.recv() => {}
+                _ = hung_up.recv() => {}
+            }
+            if !said_goodbye.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                if let Some(stop) = &stop {
+                    stop();
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                node.finish().await;
+            }
             let _ = slint::quit_event_loop();
-        }
-    });
+            // If the window's loop is past answering, end anyway.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            std::process::exit(0);
+        });
+    }
     // Windows ends the process right after saying it's shutting down, so the
     // goodbye has to be said then. Otherwise a computer this one controls stays
     // held until the process is gone.
@@ -1739,7 +1818,11 @@ pub fn run(hidden: bool) -> Result<()> {
         let stop = shared.kvm.as_ref().map(|kvm| kvm.stopper());
         let node = node.clone();
         let handle = runtime.handle().clone();
+        let said_goodbye = Arc::clone(&said_goodbye);
         deskmesh_platform::on_session_end(move || {
+            if said_goodbye.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
             if let Some(stop) = &stop {
                 stop();
             }
@@ -1817,13 +1900,17 @@ pub fn run(hidden: bool) -> Result<()> {
             .window()
             .set_size(slint::LogicalSize::new(WINDOW_SIZE.0, WINDOW_SIZE.1));
     }
-    slint::run_event_loop_until_quit()?;
+    // Whatever ends the loop, the other computers still get their goodbye.
+    let ran = slint::run_event_loop_until_quit();
 
-    if let Some(kvm) = &shared.kvm {
-        kvm.stop();
+    if !said_goodbye.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        if let Some(kvm) = &shared.kvm {
+            kvm.stop();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        runtime.block_on(node.finish());
     }
-    std::thread::sleep(Duration::from_millis(100));
-    runtime.block_on(node.finish());
+    ran?;
     if shared.state().relaunch {
         single_instance::stop_answering();
         std::process::Command::new(app_starter()?).spawn()?;

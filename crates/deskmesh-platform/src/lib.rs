@@ -35,6 +35,25 @@ pub use imp::{Capture, Injector};
 #[cfg(target_os = "macos")]
 pub use mac::double_click_interval;
 
+type NoteSink = Box<dyn Fn(&str) + Send + Sync>;
+static NOTES: std::sync::OnceLock<NoteSink> = std::sync::OnceLock::new();
+
+/// Where the backends' own notes go: trouble with the desktop that the user
+/// never sees, kept for working out later what happened. Until this is set
+/// they go to standard error, which nobody reads when the app starts at login.
+pub fn on_note(sink: impl Fn(&str) + Send + Sync + 'static) {
+    let _ = NOTES.set(Box::new(sink));
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) fn note(message: impl fmt::Display) {
+    let message = message.to_string();
+    match NOTES.get() {
+        Some(sink) => sink(&message),
+        None => eprintln!("{message}"),
+    }
+}
+
 /// The operating system this build targets.
 pub fn os_name() -> &'static str {
     if cfg!(target_os = "macos") {
@@ -200,6 +219,10 @@ pub enum Obstacle {
     /// Windows: a sign-in screen or administrator prompt is showing, which no
     /// program can send input to or read input from.
     SecureScreen,
+    /// Wayland: the desktop isn't taking input from DeskMesh right now. It ends
+    /// that when the screen locks, and it takes a moment to set up after
+    /// starting or unlocking.
+    NotReady,
 }
 
 /// Whether local input is only reported at screen edges and while forwarding.
@@ -237,12 +260,27 @@ pub fn stay_responsive() {
     imp::stay_responsive()
 }
 
-/// Runs `cleanup`, and waits for it, when the computer is about to shut down,
-/// restart or sign out. Then the other computers hear at once that this one is
-/// going, rather than stay held by it until it stops. Windows only: elsewhere
-/// the system asks the app to quit in the usual way.
+/// Runs `cleanup`, and waits for it, when the app is being ended from outside
+/// its own code: Windows shutting down, restarting or signing out, and a Mac
+/// quitting the app or doing any of those. Then the other computers hear at once
+/// that this one is going, rather than stay held by it until it stops. It may
+/// also run when the app ends by itself, so `cleanup` has to cope with having
+/// nothing left to do. Linux asks with a signal, which the app handles.
 pub fn on_session_end(cleanup: impl Fn() + Send + Sync + 'static) {
     imp::on_session_end(cleanup)
+}
+
+/// Whether the system has this key down, by its native code as in
+/// [`RawEvent::Key`]. `None` where the system can't be asked. Only keys whose
+/// presses the system saw itself can be asked about: not ones held back from it
+/// while another computer is being controlled.
+pub fn key_is_down(code: u32) -> Option<bool> {
+    imp::key_is_down(code)
+}
+
+/// Whether the system has any mouse button down. `None` where it can't be asked.
+pub fn any_button_down() -> Option<bool> {
+    imp::any_button_down()
 }
 
 /// Current pointer position in global desktop coordinates.

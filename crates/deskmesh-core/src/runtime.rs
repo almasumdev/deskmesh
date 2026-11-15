@@ -12,7 +12,9 @@ use deskmesh_platform::{
     self as platform, Capture, Clipboard, ClipboardChange, ClipboardContent, Injector, MouseButton,
     Obstacle, Origin, PlatformError, RawEvent,
 };
-use deskmesh_proto::{Button, DeviceInfo, Edge, LayoutPlace, Motion, PeerStatus, Screen, Session};
+use deskmesh_proto::{
+    Button, DeviceInfo, Edge, LayoutPlace, Motion, PeerStatus, Refusal, Screen, Session,
+};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::MissedTickBehavior;
 
@@ -50,6 +52,18 @@ const SCROLL_STEP: Duration = Duration::from_millis(8);
 const SMOOTH_SCROLL: bool = cfg!(target_os = "macos");
 /// How often to check for an admin window or password field blocking input.
 const OBSTACLE_CHECK: Duration = Duration::from_millis(500);
+
+/// A key or button has to have been down this long before the system is asked
+/// whether it still is, so a press the system hasn't taken in yet isn't mistaken
+/// for one that was let go.
+const HELD_CHECK_AFTER: Duration = Duration::from_secs(1);
+
+/// Another computer has to go on sending input for this long after control
+/// ended before it is told again. Movement can arrive a moment before the
+/// message that starts control, and that isn't a mistake.
+const STRAY_INPUT_FOR: Duration = Duration::from_secs(1);
+/// Movement this far apart isn't one run of stray input.
+const STRAY_INPUT_GAP: Duration = Duration::from_millis(500);
 /// How often to check whether the screens have changed.
 const SCREENS_CHECK: Duration = Duration::from_secs(2);
 
@@ -206,6 +220,9 @@ impl Kvm {
             heard_controller: None,
             target_packets: None,
             last_wake: None,
+            stray: None,
+            was_blocked: false,
+            input_lost_checks: 0,
             edges,
             engine,
             node,
@@ -331,6 +348,14 @@ fn obstacle_notice(obstacle: Option<Obstacle>, mode: Mode) -> Option<&'static st
     }
 }
 
+/// Whether this stops another computer from controlling this one at all.
+fn blocks_control(obstacle: Option<Obstacle>) -> bool {
+    matches!(
+        obstacle,
+        Some(Obstacle::SecureScreen | Obstacle::DesktopRefused | Obstacle::NotReady)
+    )
+}
+
 fn current_screens() -> Result<Vec<Screen>, PlatformError> {
     Ok(platform::screens()?
         .into_iter()
@@ -429,6 +454,10 @@ fn inject_loop(commands: std::sync::mpsc::Receiver<Inject>) {
             }
             Some(Inject::Scroll(dx, dy)) => injector.scroll(dx, dy),
             Some(Inject::Key(code, pressed)) => injector.key(code, pressed),
+            Some(Inject::PressTime(millis)) => {
+                injector.press_time(millis);
+                Ok(())
+            }
             Some(Inject::ReleaseAll) => {
                 scroll = ScrollSmoother::default();
                 injector.release_all();
@@ -528,6 +557,13 @@ struct Parts {
     target_packets: Option<(DeviceId, u64, Instant)>,
     /// When the computer beyond a nearby edge was last woken.
     last_wake: Option<Instant>,
+    /// A computer sending input though it isn't in control here: since when,
+    /// when last, and when it was last told.
+    stray: Option<(DeviceId, Instant, Instant, Option<Instant>)>,
+    /// Something stopped this computer from being controlled at the last check.
+    was_blocked: bool,
+    /// How many checks in a row found forwarded input no longer arriving.
+    input_lost_checks: u8,
     /// The edges that lead to another computer.
     edges: Vec<Edge>,
     engine: Engine,
@@ -593,13 +629,7 @@ impl Parts {
                         notice = now;
                         let _ = self.out.send(KvmEvent::Notice(now.map(str::to_string)));
                     }
-                    // Input can't cross it either way, and someone has to be able
-                    // to answer it.
-                    if obstacle == Some(Obstacle::SecureScreen) {
-                        self.engine.give_up_control()
-                    } else {
-                        Vec::new()
-                    }
+                    self.on_obstacle_check(obstacle)
                 }
                 // Each check on Wayland would open a session with the desktop.
                 _ = screens_check.tick(), if !platform::reports_only_edge_arrivals() => {
@@ -722,10 +752,30 @@ impl Parts {
                 });
                 Vec::new()
             }
+            NodeEvent::Session {
+                id,
+                msg: Session::Enter { .. } | Session::Jump { .. },
+            } if blocks_control(platform::input_obstacle()) => {
+                // Accepting would make that computer's pointer vanish into one
+                // that can't show or act on anything.
+                let _ = self.out.send(KvmEvent::Log(
+                    "control refused: this computer can't take input right now".into(),
+                ));
+                self.node.send(
+                    &id,
+                    Session::Refused {
+                        reason: Refusal::NotReady,
+                    },
+                );
+                Vec::new()
+            }
             NodeEvent::Session { id, msg } => self.engine.on_session(id, msg),
             NodeEvent::Motion { id, motion, course } => {
                 if self.engine.mode() == Mode::Receiving(id) {
                     self.heard_controller = Some(Instant::now());
+                    self.stray = None;
+                } else if course.is_some() && self.stray_input_from(id) {
+                    return self.engine.not_controlled_by(id);
                 }
                 self.note_motion_gap();
                 self.engine.on_motion_along(id, motion, course)
@@ -970,6 +1020,92 @@ impl Parts {
                 self.target_packets = Some((peer, count, now));
                 false
             }
+        }
+    }
+
+    /// Movement that says how far the pointer has gone only comes from a
+    /// computer that believes it is in control here. If that goes on while it
+    /// isn't, the two disagree, and it has to be told or its pointer stays
+    /// hidden and its input goes nowhere. Returns true when it's time to tell it.
+    fn stray_input_from(&mut self, id: DeviceId) -> bool {
+        let now = Instant::now();
+        let (since, told) = match self.stray {
+            Some((from, since, last, told))
+                if from == id && now.duration_since(last) < STRAY_INPUT_GAP =>
+            {
+                (since, told)
+            }
+            _ => (now, None),
+        };
+        let due = now.duration_since(since) >= STRAY_INPUT_FOR
+            && told.is_none_or(|at| now.duration_since(at) >= STRAY_INPUT_FOR);
+        self.stray = Some((id, since, now, if due { Some(now) } else { told }));
+        due
+    }
+
+    /// Looks at what stands in the way of sharing right now, and puts right
+    /// what it would leave wrong.
+    fn on_obstacle_check(&mut self, obstacle: Option<Obstacle>) -> Vec<Action> {
+        let mode = self.engine.mode();
+        let blocked = blocks_control(obstacle);
+        let was_blocked = std::mem::replace(&mut self.was_blocked, blocked);
+        let mut actions = Vec::new();
+        if obstacle == Some(Obstacle::SecureScreen) {
+            // Keys let go on a screen like this are never reported, so they would
+            // count as held from here on and be pressed on the next computer the
+            // pointer goes to.
+            self.engine.forget_local_input();
+            self.capture.forget_held();
+            // Input can't cross it either way, and someone has to be able to
+            // answer it.
+            actions = self.engine.give_up_control();
+        } else if blocked && matches!(mode, Mode::Receiving(_)) {
+            actions = self.engine.cannot_be_controlled();
+        } else if was_blocked && !blocked && !matches!(mode, Mode::Receiving(_)) {
+            // A release that couldn't be sent while it was blocked goes now.
+            let _ = self.inject.send(Inject::ReleaseAll);
+        }
+        if mode == Mode::Local {
+            self.forget_what_is_not_held();
+        }
+        if matches!(mode, Mode::Sending(_)) && self.capture.input_lost() {
+            self.input_lost_checks += 1;
+            if self.input_lost_checks >= 2 {
+                self.input_lost_checks = 0;
+                let _ = self.out.send(KvmEvent::Log(
+                    "the desktop took the keyboard and mouse back, so the pointer came home".into(),
+                ));
+                actions = self.engine.take_back();
+            }
+        } else {
+            self.input_lost_checks = 0;
+        }
+        actions
+    }
+
+    /// Asks the system about keys and buttons that have counted as held for a
+    /// while. One it says isn't down had its release missed, behind a lock
+    /// screen or a password field for instance, and is forgotten. Left alone, it
+    /// would be pressed on every computer the pointer went to.
+    fn forget_what_is_not_held(&mut self) {
+        let mut missed = 0;
+        for (hid, code) in self.engine.local_keys_seen(HELD_CHECK_AFTER) {
+            if platform::key_is_down(code) == Some(false) {
+                self.engine.forget_local_key(hid);
+                missed += 1;
+            }
+        }
+        if self.engine.local_button_seen(HELD_CHECK_AFTER)
+            && platform::any_button_down() == Some(false)
+        {
+            self.engine.forget_local_buttons();
+            missed += 1;
+        }
+        if missed > 0 {
+            self.capture.forget_held();
+            let _ = self.out.send(KvmEvent::Log(format!(
+                "{missed} key or button release(s) never arrived here; no longer counted as held"
+            )));
         }
     }
 

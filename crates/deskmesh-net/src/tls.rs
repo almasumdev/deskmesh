@@ -32,6 +32,8 @@ pub const KEEP_ALIVE: Duration = Duration::from_millis(400);
 /// wait this long: a computer that goes quiet while in use gives control back
 /// after a few seconds (`deskmesh_core`'s runtime), with the connection kept.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Room for about a quarter of a second of pointer movement.
+const MOTION_BACKLOG: usize = 2048;
 
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
@@ -45,6 +47,11 @@ fn transport() -> Arc<quinn::TransportConfig> {
     let mut t = quinn::TransportConfig::default();
     t.keep_alive_interval(Some(KEEP_ALIVE));
     t.max_idle_timeout(Some(IDLE_TIMEOUT.try_into().expect("idle timeout fits")));
+    // Pointer movement waiting to go out while the network is stalled. Only the
+    // newest matters, as each carries the whole distance so far, so a small
+    // room means the pointer goes straight to where the hand is when the
+    // network comes back, without first replaying where it has been.
+    t.datagram_send_buffer_size(MOTION_BACKLOG);
     Arc::new(t)
 }
 

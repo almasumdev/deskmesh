@@ -68,6 +68,8 @@ pub enum Inject {
     Button(Button, bool),
     Scroll(f64, f64),
     Key(u32, bool),
+    /// When the controller's next button press was made, on its own clock.
+    PressTime(u32),
     ReleaseAll,
 }
 
@@ -135,6 +137,11 @@ pub struct Engine {
     /// Peers that refused, and when. The pointer doesn't try them again until
     /// it has moved away from the edge or the refusal has run out.
     refused: HashMap<DeviceId, Instant>,
+    /// Keys and buttons whose press this computer's system saw too, and when. The
+    /// system's own idea of what is held can be asked about these, to catch a
+    /// release that never arrived here.
+    local_seen_keys: HashMap<u16, (u32, Instant)>,
+    local_seen_buttons: HashMap<Button, Instant>,
     /// Mouse buttons held on this computer.
     local_buttons: HashSet<Button>,
     /// How long the pointer must push against an edge here before crossing.
@@ -198,6 +205,8 @@ pub struct Engine {
     home_slack: Option<(Edge, f64)>,
     /// The same for the edge the pointer came in through while controlled.
     entry_slack: Option<(Edge, f64)>,
+    /// What button press times sent to other computers are counted from.
+    started: Instant,
 }
 
 /// Movement this small on a computer being controlled is ignored, so a
@@ -260,6 +269,10 @@ fn refusal_text(reason: Refusal) -> String {
         Refusal::NotAllowed => {
             return "That computer doesn't allow control from this one.".to_string();
         }
+        Refusal::NotReady => {
+            return "That computer is locked or still starting up, so the pointer stayed here."
+                .to_string();
+        }
         Refusal::NoPermission {
             accessibility_missing: true,
             input_monitoring_missing: true,
@@ -296,6 +309,8 @@ impl Engine {
             sending_edge: Edge::Right,
             awaiting_answer: false,
             refused: HashMap::new(),
+            local_seen_keys: HashMap::new(),
+            local_seen_buttons: HashMap::new(),
             local_buttons: HashSet::new(),
             local_edge_delay: Duration::ZERO,
             arrivals_only: false,
@@ -326,6 +341,7 @@ impl Engine {
             pointer_parked: false,
             home_slack: None,
             entry_slack: None,
+            started: Instant::now(),
         }
     }
 
@@ -498,14 +514,89 @@ impl Engine {
     /// crashed, lost power or dropped off the network. Everything it held is let
     /// go, so this computer can be used again.
     pub fn controller_silent(&mut self) -> Vec<Action> {
-        if !matches!(self.mode, Mode::Receiving(_)) {
+        let Mode::Receiving(peer) = self.mode else {
             return Vec::new();
-        }
-        let mut actions = vec![Action::Log(
-            "the controlling computer went quiet, so control ended here".into(),
-        )];
+        };
+        // If it's only the network that paused, the controller hears this when it
+        // comes back, and doesn't go on sending input to a computer that stopped
+        // listening.
+        let mut actions = vec![
+            Action::Log("the controlling computer went quiet, so control ended here".into()),
+            Action::Send(peer, Session::Takeover),
+        ];
         actions.extend(self.release_remote());
         actions
+    }
+
+    /// This computer can't act on input any more, as when its screen locks, so
+    /// whoever is controlling it gets the pointer back.
+    pub fn cannot_be_controlled(&mut self) -> Vec<Action> {
+        let Mode::Receiving(peer) = self.mode else {
+            return Vec::new();
+        };
+        let mut actions = vec![
+            Action::Log("this computer can't take input right now, so control ended".into()),
+            Action::Send(peer, Session::Takeover),
+        ];
+        actions.extend(self.release_remote());
+        actions
+    }
+
+    /// `from` keeps sending input as if it were in control here, and it isn't.
+    /// Tells it so, and the pointer goes back to it.
+    pub fn not_controlled_by(&self, from: DeviceId) -> Vec<Action> {
+        if self.mode == Mode::Receiving(from) {
+            return Vec::new();
+        }
+        vec![
+            Action::Log("a computer went on sending input after control ended; told it".into()),
+            Action::Send(from, Session::Takeover),
+        ]
+    }
+
+    /// Forgets every key and button held on this computer's own keyboard and
+    /// mouse. For when their releases can't be seen, as behind a lock screen.
+    pub fn forget_local_input(&mut self) {
+        self.local_held.clear();
+        self.local_native.clear();
+        self.local_buttons.clear();
+        self.local_seen_keys.clear();
+        self.local_seen_buttons.clear();
+        self.last_key_down = None;
+    }
+
+    /// Keys this computer's system saw pressed at least `for_at_least` ago and
+    /// that still count as held: the wire code and this system's own.
+    pub fn local_keys_seen(&self, for_at_least: Duration) -> Vec<(u16, u32)> {
+        self.local_seen_keys
+            .iter()
+            .filter(|(_, (_, at))| at.elapsed() >= for_at_least)
+            .map(|(hid, (code, _))| (*hid, *code))
+            .collect()
+    }
+
+    /// Whether a mouse button the system saw pressed that long ago still counts
+    /// as held.
+    pub fn local_button_seen(&self, for_at_least: Duration) -> bool {
+        self.local_seen_buttons
+            .values()
+            .any(|at| at.elapsed() >= for_at_least)
+    }
+
+    /// The system says this key isn't down, so its release was missed.
+    pub fn forget_local_key(&mut self, hid: u16) {
+        self.local_held.remove(&hid);
+        self.local_native.remove(&hid);
+        self.local_seen_keys.remove(&hid);
+        if self.last_key_down == Some(hid) {
+            self.last_key_down = None;
+        }
+    }
+
+    /// The system says no mouse button is down, so a release was missed.
+    pub fn forget_local_buttons(&mut self) {
+        self.local_buttons.clear();
+        self.local_seen_buttons.clear();
     }
 
     /// Nothing has come back from the computer being controlled for a while, so
@@ -543,11 +634,20 @@ impl Engine {
     }
 
     fn handle_local(&mut self, input: LocalInput, physical: bool) -> Vec<Action> {
+        // While forwarding, this computer's system never sees the input, so it
+        // can't be asked about it later.
+        let system_sees_it = !matches!(self.mode, Mode::Sending(_)) && !self.arrivals_only;
         if let LocalInput::Button { button, pressed } = input {
             if pressed {
                 self.local_buttons.insert(button);
+                if system_sees_it {
+                    self.local_seen_buttons
+                        .entry(button)
+                        .or_insert_with(Instant::now);
+                }
             } else {
                 self.local_buttons.remove(&button);
+                self.local_seen_buttons.remove(&button);
             }
         }
         if let LocalInput::Key { code, pressed } = input
@@ -564,9 +664,15 @@ impl Engine {
             if pressed {
                 self.local_held.insert(hid);
                 self.local_native.insert(hid, code);
+                if system_sees_it {
+                    self.local_seen_keys
+                        .entry(hid)
+                        .or_insert_with(|| (code, Instant::now()));
+                }
             } else {
                 self.local_held.remove(&hid);
                 self.local_native.remove(&hid);
+                self.local_seen_keys.remove(&hid);
             }
         }
         if let LocalInput::Key {
@@ -634,11 +740,7 @@ impl Engine {
         };
 
         let position = self.position_along(edge, (x, y));
-        let held: Vec<u16> = self
-            .local_held
-            .iter()
-            .map(|&u| self.outgoing_key(&info, u))
-            .collect();
+        let held = self.held_modifiers(&info);
         let past = self.overshoot(edge, before, (x, y), (dx, dy));
         self.mode = Mode::Sending(peer);
         self.awaiting_answer = true;
@@ -810,7 +912,19 @@ impl Engine {
                 actions
             }
             LocalInput::Button { button, pressed } => {
-                vec![Action::Send(peer, Session::Button { button, pressed })]
+                let at = Session::ButtonAt {
+                    millis: self.started.elapsed().as_millis() as u32,
+                    seq: self.seq_out,
+                    course: Course {
+                        visit: self.visit,
+                        x: self.course_out.0,
+                        y: self.course_out.1,
+                    },
+                };
+                vec![
+                    Action::Send(peer, at),
+                    Action::Send(peer, Session::Button { button, pressed }),
+                ]
             }
             LocalInput::Scroll { dx, dy } => {
                 let direction = if self.reverse_scroll { -1.0 } else { 1.0 };
@@ -922,6 +1036,18 @@ impl Engine {
                 }
                 vec![Action::Inject(Inject::Key(native, pressed))]
             }
+            Session::ButtonAt {
+                millis,
+                seq,
+                course,
+            } if self.mode == Mode::Receiving(from) => {
+                let mut actions = self.catch_up(from, seq, course);
+                // Catching up can carry the pointer out through an edge.
+                if self.mode == Mode::Receiving(from) {
+                    actions.push(Action::Inject(Inject::PressTime(millis)));
+                }
+                actions
+            }
             Session::Button { button, pressed } if self.mode == Mode::Receiving(from) => {
                 if pressed {
                     self.remote_buttons.insert(button);
@@ -970,6 +1096,33 @@ impl Engine {
         let (dx, dy) = course
             .and_then(|course| self.follow(from, course))
             .unwrap_or((f64::from(motion.dx), f64::from(motion.dy)));
+        self.moved_by_controller(from, dx, dy)
+    }
+
+    /// Brings the pointer to where the controller had it when a button was
+    /// pressed or let go, in case the movement before it was lost or is still
+    /// on its way. Movement that has overtaken this message already says more.
+    fn catch_up(&mut self, from: DeviceId, seq: u32, course: Course) -> Vec<Action> {
+        let at = Motion {
+            seq,
+            dx: 0.0,
+            dy: 0.0,
+        };
+        if self
+            .seq_in
+            .is_some_and(|previous| previous != seq && !at.is_newer_than(previous))
+        {
+            return Vec::new();
+        }
+        self.seq_in = Some(seq);
+        match self.follow(from, course) {
+            Some((dx, dy)) => self.moved_by_controller(from, dx, dy),
+            None => Vec::new(),
+        }
+    }
+
+    /// Moves the pointer for the controller, by logical units.
+    fn moved_by_controller(&mut self, from: DeviceId, dx: f64, dy: f64) -> Vec<Action> {
         if dx == 0.0 && dy == 0.0 {
             return Vec::new();
         }
@@ -1084,11 +1237,7 @@ impl Engine {
         if self.is_refused(&next) {
             return Vec::new();
         }
-        let held: Vec<u16> = self
-            .local_held
-            .iter()
-            .map(|&u| self.outgoing_key(&info, u))
-            .collect();
+        let held = self.held_modifiers(&info);
         self.mode = Mode::Sending(next);
         self.awaiting_answer = true;
         self.begin_visit();
@@ -1224,7 +1373,6 @@ impl Engine {
                 if earlier != from {
                     actions.push(Action::Send(earlier, Session::Takeover));
                 }
-                actions.push(Action::Inject(Inject::ReleaseAll));
             }
             Mode::Local => {}
         }
@@ -1256,7 +1404,12 @@ impl Engine {
         self.pointer_known = true;
         // First, so input capture is out of the way before anything is injected.
         actions.push(Action::ModeChanged(self.mode));
-        for usage in held {
+        // Anything left held from before, by an earlier controller or by a
+        // release that couldn't be sent at the time, is let go before this
+        // controller's own keys go down.
+        actions.push(Action::Inject(Inject::ReleaseAll));
+        // Only modifiers come across held. An older version may list other keys.
+        for usage in held.into_iter().filter(|usage| keys::is_modifier(*usage)) {
             if let Some(native) = self.os.from_hid(usage) {
                 self.remote_held.insert(usage);
                 actions.push(Action::Inject(Inject::Key(native, true)));
@@ -1355,6 +1508,10 @@ impl Engine {
     /// an injected release would look like the real one, and a shortcut in
     /// progress would seem to have been let go.
     fn let_go_of_local_keys(&mut self, actions: &mut Vec<Action>) {
+        // From here on this system's idea of what is held and the keyboard's
+        // differ, so it can't be asked.
+        self.local_seen_keys.clear();
+        self.local_seen_buttons.clear();
         if self.os == Os::Linux {
             self.local_native.clear();
             return;
@@ -1431,6 +1588,21 @@ impl Engine {
             dx: dx as f32,
             dy: dy as f32,
         }
+    }
+
+    /// The modifier keys held here, to hold on the computer the pointer is going
+    /// to, so Shift or Ctrl held across an edge still counts there. Other keys
+    /// stay behind: carried across, a letter would type itself, and with a
+    /// modifier it would set off a shortcut nobody pressed there.
+    fn held_modifiers(&self, peer: &PeerInfo) -> Vec<u16> {
+        let mut held: Vec<u16> = self
+            .local_held
+            .iter()
+            .filter(|&&hid| keys::is_modifier(hid))
+            .map(|&hid| self.outgoing_key(peer, hid))
+            .collect();
+        held.sort_unstable();
+        held
     }
 
     fn outgoing_key(&self, peer: &PeerInfo, hid: u16) -> u16 {

@@ -2,6 +2,21 @@
 
 All notable changes to DeskMesh. Versions follow [semantic versioning](https://semver.org) while in 0.x: a new minor version may need every computer updated, and a patch version never does.
 
+## 0.1.14 (16 November 2026)
+
+No more keys that stay "held", and clicks land exactly.
+
+- **Fixed: keys pressed by themselves on the next computer.** Locking Windows with Win+L hides both keys being let go, and DeskMesh went on counting them as held, then pressed them on the next computer the pointer went to. There, Super+L locked the screen, and a Win key left "held" dragged, minimised and opened things. Now only modifier keys cross an edge, held keys are forgotten on a lock or administrator screen, and they are checked against the system every half second.
+- **A computer that can't take input says so.** A locked Windows PC, or a Linux desktop on Wayland that is locked or still starting, refuses control, and the pointer stays where it is with a message instead of vanishing.
+- **Wayland after a lock.** The laptop is back within a few seconds of unlocking (it could take 30), and the pointer no longer crawls or stretches clicks into drags while the desktop is setting up again.
+- **Clicks land where the hand was.** Every button press carries the pointer's exact place, so a lost movement packet can't shift a click.
+- **No accidental double clicks on a Mac.** Double clicks are counted by when they were pressed, not when they arrived, so two clicks delivered together after a Wi-Fi stall stay two clicks.
+- **A Mac in use stays awake.** macOS is told someone is using the Mac while it's controlled from another computer.
+- **Both sides agree who is in control.** A computer that ends control tells the other one in every case, and a computer that restarts or reconnects is always noticed.
+- **Cleaner goodbyes.** Quitting from the Dock, logging out, and Linux's quit signal all tell the other computers at once.
+- Messages from the Wayland backend now go into the log file.
+- Works alongside 0.1.12 and 0.1.13 (protocol 9, still compatible with 7), so computers can update one at a time. The fix for keys pressed by themselves needs the computer with the keyboard updated.
+
 ## 0.1.13 (15 November 2026)
 
 Smoother edges, and nothing stays stuck.

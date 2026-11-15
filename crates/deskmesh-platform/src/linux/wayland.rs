@@ -63,8 +63,24 @@ const DIGIT_ONE_KEY: u32 = 10;
 const JUMP_SHORTCUTS: u32 = 9;
 
 /// How long to wait before starting a lost session again, doubling each time.
+/// The desktop ends both sessions when the screen locks and refuses new ones
+/// until it's unlocked, so the longest wait is also how long this computer
+/// stays out of reach after unlocking.
 const RESTART_AFTER: Duration = Duration::from_secs(1);
-const RESTART_AT_MOST: Duration = Duration::from_secs(30);
+const RESTART_AT_MOST: Duration = Duration::from_secs(4);
+
+/// How long a desktop that didn't offer what's needed is taken at its word.
+const ASK_AGAIN_AFTER: Duration = Duration::from_secs(10);
+
+/// A "no" that comes back faster than this wasn't a person answering a dialog.
+/// It was the desktop itself, as when the screen is locked, and asking again
+/// later is right.
+const NO_PERSON_ANSWERS_WITHIN: Duration = Duration::from_millis(700);
+
+/// Without exact placing, the pointer is found by pushing it into a corner.
+/// That waits until the desktop has had this long to offer exact placing,
+/// because its devices arrive one by one.
+const PLACING_SETTLES_WITHIN: Duration = Duration::from_millis(500);
 
 /// One scroll notch in libei's units.
 const DISCRETE_PER_NOTCH: f64 = 120.0;
@@ -106,12 +122,14 @@ pub fn refused() -> bool {
     REFUSED.load(Ordering::SeqCst)
 }
 
-/// Remembers if an answer from a portal was the user saying no.
-fn os_or_refusal(error: ashpd::Error) -> PlatformError {
+/// Remembers if an answer from a portal was the user saying no. `asked` is when
+/// the question was put.
+fn os_or_refusal(error: ashpd::Error, asked: Instant) -> PlatformError {
     if matches!(
         error,
         ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled)
-    ) {
+    ) && asked.elapsed() >= NO_PERSON_ANSWERS_WITHIN
+    {
         REFUSED.store(true, Ordering::SeqCst);
     }
     os(error)
@@ -164,17 +182,26 @@ where
         .map_err(|e| os(format!("could not start a Wayland thread: {e}")))
 }
 
+/// Whether the desktop offers what's needed. A yes stands. A no is only kept
+/// for a while: started at login, DeskMesh can be asking before the desktop's
+/// portals are up.
 pub fn available() -> bool {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        say_who_this_is();
-        wait_for(Duration::from_secs(5), async {
-            InputCapture::new().await.map_err(os)?;
-            RemoteDesktop::new().await.map_err(os)?;
-            Ok(())
-        })
-        .is_ok()
+    static KNOWN: Mutex<Option<(bool, Instant)>> = Mutex::new(None);
+    let mut known = lock(&KNOWN);
+    if let Some((available, at)) = *known
+        && (available || at.elapsed() < ASK_AGAIN_AFTER)
+    {
+        return available;
+    }
+    say_who_this_is();
+    let available = wait_for(Duration::from_secs(5), async {
+        InputCapture::new().await.map_err(os)?;
+        RemoteDesktop::new().await.map_err(os)?;
+        Ok(())
     })
+    .is_ok();
+    *known = Some((available, Instant::now()));
+    available
 }
 
 fn region_screens(zones: &Zones) -> Vec<ScreenInfo> {
@@ -233,12 +260,33 @@ fn last_position() -> &'static Mutex<Option<(f64, f64)>> {
 static CAPTURE_BUSY: AtomicUsize = AtomicUsize::new(0);
 /// Whether barriers are up.
 static BARRIERS_UP: AtomicBool = AtomicBool::new(false);
+/// Whether a capture session is up and doing what it's told.
+static CAPTURE_RUNNING: AtomicBool = AtomicBool::new(false);
+/// Whether the desktop has handed this computer's input over right now.
+static INPUT_HELD: AtomicBool = AtomicBool::new(false);
+/// Whether the desktop is taking input from DeskMesh right now.
+static CAN_SEND: AtomicBool = AtomicBool::new(false);
+
+/// Whether input sent now would reach the desktop. Not while the screen is
+/// locked, and not for a moment after starting or unlocking.
+pub fn can_send_input() -> bool {
+    CAN_SEND.load(Ordering::SeqCst)
+}
+
+fn sending_since() -> &'static Mutex<Option<Instant>> {
+    static SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+    &SINCE
+}
 
 /// Waits until capture has done what it was told. Gives up after a moment, so
-/// trouble with capture can't hold up input for long.
+/// trouble with capture can't hold up input for long. With no capture session
+/// there is nothing to wait for: it has no barriers up to get in the way.
 fn wait_for_capture() {
     let started = Instant::now();
-    while CAPTURE_BUSY.load(Ordering::SeqCst) > 0 && started.elapsed() < CAPTURE_SETTLES_WITHIN {
+    while CAPTURE_RUNNING.load(Ordering::SeqCst)
+        && CAPTURE_BUSY.load(Ordering::SeqCst) > 0
+        && started.elapsed() < CAPTURE_SETTLES_WITHIN
+    {
         std::thread::sleep(Duration::from_millis(1));
     }
 }
@@ -271,7 +319,9 @@ impl Capture {
         let (jump_tx, mut jumps) = mpsc::unbounded_channel();
         on_own_thread("deskmesh-shortcuts", move || async move {
             if let Err(e) = run_jump_shortcuts(jump_tx).await {
-                eprintln!("Jump shortcuts aren't available on this desktop: {e}");
+                crate::note(format!(
+                    "Jump shortcuts aren't available on this desktop: {e}"
+                ));
             }
         })?;
         on_own_thread("deskmesh-capture", move || async move {
@@ -287,16 +337,24 @@ impl Capture {
                     &mut edges,
                 )
                 .await;
+                CAPTURE_RUNNING.store(false, Ordering::SeqCst);
                 BARRIERS_UP.store(false, Ordering::SeqCst);
+                INPUT_HELD.store(false, Ordering::SeqCst);
+                CAPTURE_BUSY.store(0, Ordering::SeqCst);
                 let Err(e) = result else { break };
-                eprintln!("Wayland input capture stopped: {e}");
+                crate::note(format!("Wayland input capture stopped: {e}"));
                 if refused() {
                     break;
                 }
                 if started.elapsed() > RESTART_AT_MOST {
                     wait = RESTART_AFTER;
                 }
-                wait = wait_then_double(wait).await;
+                // What it's told meanwhile still counts, above all which edges
+                // to watch: the next session starts from those.
+                if !idle_until_retry(&mut receiver, &mut edges, wait).await {
+                    break;
+                }
+                wait = (wait * 2).min(RESTART_AT_MOST);
             }
             CAPTURE_BUSY.store(0, Ordering::SeqCst);
         })?;
@@ -304,14 +362,26 @@ impl Capture {
     }
 
     /// The desktop is already holding input back from the moment the pointer
-    /// reached a barrier. Turning this off gives it back.
-    pub fn set_swallow(&self, on: bool) {
+    /// reached a barrier. Turning this off gives it back. Returns false if
+    /// there is no session with the desktop to take input through.
+    pub fn set_swallow(&self, on: bool) -> bool {
+        if on && !CAPTURE_RUNNING.load(Ordering::SeqCst) {
+            return false;
+        }
         let was = self.swallow.swap(on, Ordering::SeqCst);
         if was && !on {
             self.tell(CaptureCommand::Release);
         } else if !was && on {
             self.tell(CaptureCommand::TakeInput);
         }
+        true
+    }
+
+    /// Whether input is meant to be coming here for another computer and the
+    /// desktop isn't handing it over: it took the keyboard and mouse back, or
+    /// its session ended.
+    pub fn input_lost(&self) -> bool {
+        self.swallow.load(Ordering::SeqCst) && !INPUT_HELD.load(Ordering::SeqCst)
     }
 
     pub fn set_edges(&self, edges: &[Edge]) {
@@ -336,9 +406,45 @@ impl Drop for Capture {
     }
 }
 
-async fn wait_then_double(wait: Duration) -> Duration {
-    tokio::time::sleep(wait).await;
-    (wait * 2).min(RESTART_AT_MOST)
+/// Waits out the time before a lost capture session is started again, still
+/// taking in what capture is told. Returns false if it was told to stop.
+async fn idle_until_retry(
+    commands: &mut mpsc::UnboundedReceiver<CaptureCommand>,
+    edges: &mut Vec<Edge>,
+    wait: Duration,
+) -> bool {
+    let until = tokio::time::Instant::now() + wait;
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep_until(until) => return true,
+            command = commands.recv() => {
+                match command {
+                    None | Some(CaptureCommand::Stop) => return false,
+                    Some(CaptureCommand::SetEdges(new)) => *edges = new,
+                    // With no session there is no input to give back or take.
+                    Some(CaptureCommand::Release | CaptureCommand::TakeInput) => {}
+                }
+                capture_finished_one();
+            }
+        }
+    }
+}
+
+/// Waits out the time before a lost sending session is started again. What was
+/// asked for meanwhile is out of date by then and is dropped. Returns false if
+/// it was told to stop.
+async fn drop_until_retry(commands: &mut mpsc::UnboundedReceiver<Send_>, wait: Duration) -> bool {
+    let until = tokio::time::Instant::now() + wait;
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep_until(until) => return true,
+            command = commands.recv() => {
+                if matches!(command, None | Some(Send_::Stop)) {
+                    return false;
+                }
+            }
+        }
+    }
 }
 
 /// One thing capture was told is finished. Saturating, since a restart may have
@@ -363,10 +469,11 @@ async fn run_capture(
     edges: &mut Vec<Edge>,
 ) -> Result<()> {
     let portal = InputCapture::new().await.map_err(os)?;
+    let asked = Instant::now();
     let (session, _) = portal
         .create_session(None, capture_session_options())
         .await
-        .map_err(os_or_refusal)?;
+        .map_err(|e| os_or_refusal(e, asked))?;
     let fd = portal
         .connect_to_eis(&session, Default::default())
         .await
@@ -392,7 +499,26 @@ async fn run_capture(
     let mut change_waiting = false;
     let mut repeating: Option<(u32, tokio::time::Instant)> = None;
 
-    if !edges.is_empty() {
+    // Setting up took a moment. What was said meanwhile decides which edges get
+    // a barrier: with another computer in control by now there must be none, as
+    // a barrier would take the input that computer sends.
+    while let Ok(command) = commands.try_recv() {
+        match command {
+            CaptureCommand::Stop => {
+                let _ = session.close().await;
+                return Ok(());
+            }
+            CaptureCommand::SetEdges(new) => *edges = new,
+            CaptureCommand::Release | CaptureCommand::TakeInput => {}
+        }
+        capture_finished_one();
+    }
+    // Forwarding that was under way when the last session ended can't go on.
+    // The rest of DeskMesh notices that input stopped coming and ends it, and
+    // the barriers go up then.
+    if swallow.load(Ordering::SeqCst) {
+        change_waiting = !edges.is_empty();
+    } else if !edges.is_empty() {
         place_barriers(
             &portal,
             &session,
@@ -403,6 +529,7 @@ async fn run_capture(
         )
         .await;
     }
+    CAPTURE_RUNNING.store(true, Ordering::SeqCst);
 
     loop {
         let wait_until = decide_by;
@@ -435,6 +562,7 @@ async fn run_capture(
                         } else {
                             active = None;
                             holding = false;
+                            INPUT_HELD.store(false, Ordering::SeqCst);
                             place_barriers(
                                 &portal, &session, edges, &mut enabled, &mut barrier_edges, &mut bounds,
                             ).await;
@@ -449,6 +577,7 @@ async fn run_capture(
                 } else {
                     active = None;
                     holding = false;
+                    INPUT_HELD.store(false, Ordering::SeqCst);
                     place_barriers(
                         &portal, &session, edges, &mut enabled, &mut barrier_edges, &mut bounds,
                     ).await;
@@ -468,6 +597,7 @@ async fn run_capture(
             Some(event) = activated.next() => {
                 active = event.activation_id();
                 holding = true;
+                INPUT_HELD.store(true, Ordering::SeqCst);
                 let position = event.cursor_position().unwrap_or((0.0, 0.0));
                 let named = event.barrier_id().and_then(|barrier| match barrier {
                     ashpd::desktop::input_capture::ActivatedBarrier::Barrier(id) => {
@@ -483,8 +613,12 @@ async fn run_capture(
                 decide_by = Some(tokio::time::Instant::now() + DECIDE_WITHIN);
             },
             Some(event) = deactivated.next() => {
+                // The desktop took input back by itself, as it does for its own
+                // shortcuts and when the screen locks.
                 if active.is_some() && active == event.activation_id() {
                     active = None;
+                    holding = false;
+                    INPUT_HELD.store(false, Ordering::SeqCst);
                 }
             },
             () = sleep_until_if_any(wait_until) => {
@@ -604,6 +738,7 @@ async fn release(
     active: &mut Option<u32>,
     holding: &mut bool,
 ) {
+    INPUT_HELD.store(false, Ordering::SeqCst);
     if !std::mem::take(holding) {
         return;
     }
@@ -612,7 +747,7 @@ async fn release(
         options = options.set_activation_id(id);
     }
     if let Err(e) = portal.release(session, options).await {
-        eprintln!("Couldn't give input back to the desktop: {e}");
+        crate::note(format!("Couldn't give input back to the desktop: {e}"));
     }
 }
 
@@ -667,7 +802,7 @@ async fn place_barriers(
             *enabled = true;
             BARRIERS_UP.store(true, Ordering::SeqCst);
         }
-        Err(e) => eprintln!("Couldn't set up the screen edges: {e}"),
+        Err(e) => crate::note(format!("Couldn't set up the screen edges: {e}")),
     }
 }
 
@@ -848,21 +983,19 @@ impl Injector {
                 let started = Instant::now();
                 let result = run_injector(&mut receiver, &found_placing).await;
                 found_placing.store(false, Ordering::SeqCst);
+                CAN_SEND.store(false, Ordering::SeqCst);
                 let Err(e) = result else { break };
-                eprintln!("Wayland input sending stopped: {e}");
+                crate::note(format!("Wayland input sending stopped: {e}"));
                 if refused() {
                     break;
                 }
                 if started.elapsed() > RESTART_AT_MOST {
                     wait = RESTART_AFTER;
                 }
-                wait = wait_then_double(wait).await;
-                // What was asked for during the gap is out of date.
-                while let Ok(command) = receiver.try_recv() {
-                    if matches!(command, Send_::Stop) {
-                        return;
-                    }
+                if !drop_until_retry(&mut receiver, wait).await {
+                    break;
                 }
+                wait = (wait * 2).min(RESTART_AT_MOST);
             }
         })?;
         Ok(Self {
@@ -885,8 +1018,21 @@ impl Injector {
     pub fn move_to(&mut self, x: f64, y: f64) -> Result<()> {
         wait_for_capture();
         *lock(last_position()) = Some((x, y));
+        if !can_send_input() {
+            // Nothing sent now would arrive, so where the pointer is isn't
+            // known afterwards either.
+            self.position = None;
+            return Ok(());
+        }
         if self.can_place.load(Ordering::SeqCst) {
             return self.send(Send_::MoveTo(x as f32, y as f32));
+        }
+        // Exact placing may only not have been offered yet. The corner push
+        // would throw the pointer across the screen for nothing.
+        let settled =
+            lock(sending_since()).is_some_and(|since| since.elapsed() >= PLACING_SETTLES_WITHIN);
+        if !settled {
+            return Ok(());
         }
         self.move_without_placing(x, y)
     }
@@ -1008,6 +1154,7 @@ async fn run_injector(
         .await
         .map_err(os)?;
     let token = std::fs::read_to_string(token_file()).ok();
+    let asked = Instant::now();
     let options = SelectDevicesOptions::default()
         .set_devices(DeviceType::Keyboard | DeviceType::Pointer)
         .set_persist_mode(PersistMode::ExplicitlyRevoked)
@@ -1017,14 +1164,14 @@ async fn run_injector(
         .await
         .map_err(os)?
         .response()
-        .map_err(os_or_refusal)?;
+        .map_err(|e| os_or_refusal(e, asked))?;
     // This is where the desktop asks the user, the first time.
     let started = portal
         .start(&session, None, Default::default())
         .await
         .map_err(os)?
         .response()
-        .map_err(os_or_refusal)?;
+        .map_err(|e| os_or_refusal(e, asked))?;
     if let Some(token) = started.restore_token() {
         let file = token_file();
         if let Some(folder) = file.parent() {
@@ -1045,7 +1192,15 @@ async fn run_injector(
 
     let started_at = Instant::now();
     let mut sequence = 0_u32;
-    let mut devices: Vec<reis::event::Device> = Vec::new();
+    // Every device the desktop offers, and whether it takes input right now.
+    let mut devices: Vec<(reis::event::Device, bool)> = Vec::new();
+    // Setting up took a moment, and what was asked for meanwhile is out of date.
+    while let Ok(command) = commands.try_recv() {
+        if matches!(command, Send_::Stop) {
+            let _ = session.close().await;
+            return Ok(());
+        }
+    }
     loop {
         tokio::select! {
             _ = session_closed.next() => {
@@ -1056,7 +1211,8 @@ async fn run_injector(
                 if matches!(command, Send_::Stop) {
                     break;
                 }
-                if let Some(device) = send_input(&command, &devices) {
+                let taking = taking_input(&devices);
+                if let Some(device) = send_input(&command, &taking) {
                     let time = started_at.elapsed().as_micros() as u64;
                     device.device().frame(connection.serial(), time);
                     let _ = context.flush();
@@ -1076,20 +1232,28 @@ async fn run_injector(
                     let _ = context.flush();
                 }
                 Some(Ok(EiEvent::DeviceAdded(added))) => {
-                    devices.push(added.device);
-                    let placing = placing_device(&devices).is_some();
-                    if placing != can_place.swap(placing, Ordering::SeqCst) {
-                        eprintln!("This desktop lets DeskMesh place the pointer exactly.");
-                    }
+                    devices.push((added.device, false));
                 }
                 Some(Ok(EiEvent::DeviceRemoved(removed))) => {
-                    devices.retain(|device| *device != removed.device);
-                    can_place.store(placing_device(&devices).is_some(), Ordering::SeqCst);
+                    devices.retain(|(device, _)| *device != removed.device);
+                    note_what_can_be_sent(&devices, can_place);
                 }
+                // The desktop takes input from a device only between these two.
+                // It pauses them all when the screen locks.
                 Some(Ok(EiEvent::DeviceResumed(resumed))) => {
                     sequence += 1;
                     resumed.device.device().start_emulating(connection.serial(), sequence);
                     let _ = context.flush();
+                    for (device, taking) in &mut devices {
+                        *taking |= *device == resumed.device;
+                    }
+                    note_what_can_be_sent(&devices, can_place);
+                }
+                Some(Ok(EiEvent::DevicePaused(paused))) => {
+                    for (device, taking) in &mut devices {
+                        *taking &= *device != paused.device;
+                    }
+                    note_what_can_be_sent(&devices, can_place);
                 }
                 Some(Ok(_)) => {}
             },
@@ -1097,6 +1261,38 @@ async fn run_injector(
     }
     let _ = session.close().await;
     Ok(())
+}
+
+/// The devices the desktop takes input from right now.
+fn taking_input(devices: &[(reis::event::Device, bool)]) -> Vec<reis::event::Device> {
+    devices
+        .iter()
+        .filter(|(_, taking)| *taking)
+        .map(|(device, _)| device.clone())
+        .collect()
+}
+
+/// Works out again whether input can be sent, and whether the pointer can be
+/// placed exactly, after the devices changed.
+fn note_what_can_be_sent(devices: &[(reis::event::Device, bool)], can_place: &AtomicBool) {
+    let taking = taking_input(devices);
+    let has = |capability| taking.iter().any(|d| d.has_capability(capability));
+    let placing = placing_device(&taking).is_some();
+    if placing && !can_place.swap(placing, Ordering::SeqCst) {
+        crate::note("This desktop lets DeskMesh place the pointer exactly.");
+    }
+    can_place.store(placing, Ordering::SeqCst);
+    let can_send = has(DeviceCapability::Keyboard)
+        && has(DeviceCapability::Button)
+        && (placing || has(DeviceCapability::Pointer));
+    if can_send != CAN_SEND.swap(can_send, Ordering::SeqCst) {
+        *lock(sending_since()) = can_send.then(Instant::now);
+        crate::note(if can_send {
+            "The desktop is taking input from DeskMesh."
+        } else {
+            "The desktop stopped taking input from DeskMesh, as it does when the screen locks."
+        });
+    }
 }
 
 /// A device that can put the pointer at an exact spot, which needs to come with

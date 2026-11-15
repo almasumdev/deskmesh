@@ -45,6 +45,10 @@ const RETRY_DELAYS: [Duration; 4] = [ms(250), ms(500), ms(1000), ms(2000)];
 /// The device with the higher ID waits this long before dialing, so usually
 /// only one side dials and duplicate connections are rare.
 const HIGHER_ID_DELAY: Duration = ms(700);
+/// Two connections this close together are both sides dialing at once. A new
+/// one any later means the other computer lost the old one, by restarting or
+/// by its network dropping, however alive it still looks from here.
+const DIALED_AT_ONCE: Duration = Duration::from_secs(3);
 
 const CLOSE_NORMAL: u32 = 0;
 const CLOSE_DUPLICATE: u32 = 1;
@@ -173,6 +177,8 @@ struct Inner {
 }
 
 struct Live {
+    /// When this connection was recorded.
+    since: Instant,
     conn: quinn::Connection,
     /// Which side opened this connection, for resolving duplicates.
     dialer: DeviceId,
@@ -494,9 +500,17 @@ impl Node {
     /// Sleep shows up as a timer that took far longer than it should have.
     async fn notice_waking_up(self) {
         while !self.inner.shut_down.load(Ordering::SeqCst) {
-            let started = Instant::now();
+            // The wall clock, because on a Mac and on Linux the other one
+            // stands still while the computer sleeps.
+            let started = std::time::SystemTime::now();
             tokio::time::sleep(WAKE_CHECK).await;
-            if started.elapsed() > WAKE_CHECK * 3 {
+            let slept = started.elapsed().unwrap_or_default();
+            if slept > WAKE_CHECK * 3 {
+                // A connection from before the sleep is dead, but can go on
+                // looking alive for as long again as its timeout.
+                for live in lock(&self.inner.live).values() {
+                    live.conn.close(CLOSE_NORMAL.into(), b"woke up");
+                }
                 for notify in lock(&self.inner.keepers).values() {
                     notify.notify_one();
                 }
@@ -709,78 +723,74 @@ impl Node {
         send: quinn::SendStream,
         recv: quinn::RecvStream,
     ) {
-        let (newly_connected, restarted) = {
+        let addr = conn.remote_address();
+        {
             let mut live = lock(&self.inner.live);
-            let mut replaced = false;
-            let mut restarted = false;
-            if let Some(existing) = live.get(&id)
-                && existing.conn.close_reason().is_none()
-            {
-                // Both sides apply the same rule: keep the connection opened
-                // by the device with the lower ID. A new connection from the
-                // same side replaces the old one, which is likely stale.
-                if existing.dialer < dialer {
+            if let Some(existing) = live.get(&id) {
+                let open = existing.conn.close_reason().is_none();
+                // Both sides dialing at once make two connections, and both
+                // apply the same rule: keep the one opened by the device with
+                // the lower ID.
+                if open && existing.since.elapsed() < DIALED_AT_ONCE && existing.dialer < dialer {
                     conn.close(CLOSE_DUPLICATE.into(), b"duplicate");
                     return;
                 }
-                existing.conn.close(CLOSE_DUPLICATE.into(), b"duplicate");
-                replaced = true;
-                restarted = existing.dialer == dialer;
+                if open {
+                    existing.conn.close(CLOSE_DUPLICATE.into(), b"duplicate");
+                }
+                // Whatever was under way on the old connection is lost, and
+                // messages still on their way over it never arrive. Anything
+                // waiting on that computer has to hear, even when it came back
+                // so fast it wasn't missed. Said here, with the list held, so
+                // it can't come after the news of the new connection.
+                self.emit(NodeEvent::Disconnected {
+                    id,
+                    name: existing.device.name.clone(),
+                    reason: "it reconnected".to_string(),
+                });
             }
             let (control, queue) = mpsc::unbounded_channel();
             self.run_session_streams(&conn, id, send, recv, queue);
             live.insert(
                 id,
                 Live {
+                    since: Instant::now(),
                     conn: conn.clone(),
                     dialer,
                     device: device.clone(),
                     control,
                 },
             );
-            (!replaced, restarted)
-        };
-
-        let addr = conn.remote_address();
-        self.update_trust(|t| t.remember_address(&id, addr));
-        // A computer that came back so fast it wasn't missed has still lost
-        // whatever was under way, so anything waiting on it has to hear that.
-        if restarted {
-            self.emit(NodeEvent::Disconnected {
-                id,
-                name: device.name.clone(),
-                reason: "it restarted".to_string(),
-            });
-        }
-        if newly_connected || restarted {
             self.emit(NodeEvent::Connected { id, device, addr });
         }
+        self.update_trust(|t| t.remember_address(&id, addr));
 
         let node = self.clone();
         tokio::spawn(async move {
             let error = conn.closed().await;
             let removed = {
                 let mut live = lock(&node.inner.live);
-                if live
+                let ours = live
                     .get(&id)
-                    .is_some_and(|l| l.conn.stable_id() == conn.stable_id())
-                {
-                    live.remove(&id)
-                } else {
-                    None
+                    .is_some_and(|l| l.conn.stable_id() == conn.stable_id());
+                let removed = if ours { live.remove(&id) } else { None };
+                // Said with the list held, so a new connection's news can't
+                // get in ahead of this.
+                if let Some(gone) = &removed {
+                    node.emit(NodeEvent::Disconnected {
+                        id,
+                        name: gone.device.name.clone(),
+                        reason: describe(&error),
+                    });
                 }
+                removed
             };
-            if let Some(live) = removed {
+            if removed.is_some() {
                 let forgotten = matches!(
                     &error,
                     quinn::ConnectionError::ApplicationClosed(close)
                         if close.error_code == CLOSE_FORGOTTEN.into()
                 );
-                node.emit(NodeEvent::Disconnected {
-                    id,
-                    name: live.device.name,
-                    reason: describe(&error),
-                });
                 if forgotten {
                     node.forgotten_by_peer(id);
                 }
@@ -870,7 +880,10 @@ impl Node {
                 notify.notified().await;
                 continue;
             }
-            if failures == 0 && self.id() > id {
+            // Every time, not only the first: after a dropout both sides try
+            // again on their own clocks, and dialing at once makes a
+            // connection that then has to be dropped.
+            if self.id() > id {
                 tokio::time::sleep(HIGHER_ID_DELAY).await;
                 if self.is_connected(&id) || !self.is_paired(&id) {
                     continue;

@@ -113,6 +113,18 @@ pub enum Session {
         button: Button,
         pressed: bool,
     },
+    /// Controller → target, just before every [`Session::Button`]: where the
+    /// pointer was and when. Movement travels separately and can be lost or
+    /// late, and this makes sure the button acts at the spot the hand was at.
+    /// `millis` is the controller's own clock: double clicks are counted by it,
+    /// so two clicks the network delivers together are still two clicks. `seq`
+    /// is the last [`Motion`] sent before it. A version that doesn't know this
+    /// message skips it.
+    ButtonAt {
+        millis: u32,
+        seq: u32,
+        course: Course,
+    },
     /// Scroll in wheel notches. Positive `dy` scrolls up, positive `dx` right.
     Scroll {
         dx: f32,
@@ -144,6 +156,9 @@ pub enum Refusal {
     UnsupportedDesktop,
     /// This computer isn't allowed to control that one.
     NotAllowed,
+    /// It can't act on input right now: its screen is locked, or its desktop
+    /// hasn't let DeskMesh in yet.
+    NotReady,
 }
 
 /// A copied item travelling to another computer, on a QUIC stream of its own.

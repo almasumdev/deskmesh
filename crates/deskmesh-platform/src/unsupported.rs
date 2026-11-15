@@ -62,6 +62,20 @@ impl Capture {
     pub fn set_pointer_hidden(&self, _on: bool) {}
 
     pub fn set_edges(&self, _edges: &[deskmesh_proto::Edge]) {}
+
+    pub fn forget_held(&self) {}
+
+    pub fn input_lost(&self) -> bool {
+        false
+    }
+}
+
+pub fn key_is_down(_code: u32) -> Option<bool> {
+    None
+}
+
+pub fn any_button_down() -> Option<bool> {
+    None
 }
 
 pub struct Injector;
@@ -96,4 +110,6 @@ impl Injector {
     }
 
     pub fn release_all(&mut self) {}
+
+    pub fn press_time(&mut self, _millis: u32) {}
 }

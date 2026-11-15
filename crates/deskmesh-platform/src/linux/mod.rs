@@ -51,7 +51,34 @@ pub fn reports_only_edge_arrivals() -> bool {
 }
 
 pub fn input_obstacle() -> Option<Obstacle> {
-    (wayland_session() && wayland::refused()).then_some(Obstacle::DesktopRefused)
+    if !wayland_session() {
+        return None;
+    }
+    if wayland::refused() {
+        Some(Obstacle::DesktopRefused)
+    } else if !wayland::can_send_input() {
+        Some(Obstacle::NotReady)
+    } else {
+        None
+    }
+}
+
+/// Whether the system has this key down. Wayland doesn't say.
+pub fn key_is_down(code: u32) -> Option<bool> {
+    if wayland_session() {
+        None
+    } else {
+        x11::key_is_down(code)
+    }
+}
+
+/// Whether the system has any mouse button down. Wayland doesn't say.
+pub fn any_button_down() -> Option<bool> {
+    if wayland_session() {
+        None
+    } else {
+        x11::any_button_down()
+    }
 }
 
 pub fn restore_cursor() {}
@@ -104,10 +131,19 @@ impl Capture {
     pub fn set_swallow(&self, on: bool) -> bool {
         match self {
             Self::X11(capture) => capture.set_swallow(on),
-            Self::Wayland(capture) => {
-                capture.set_swallow(on);
-                true
-            }
+            Self::Wayland(capture) => capture.set_swallow(on),
+        }
+    }
+
+    /// X11 reports every key itself, so nothing kept here can go stale.
+    pub fn forget_held(&self) {}
+
+    /// Whether forwarded input stopped arriving, because the desktop took the
+    /// keyboard and mouse back. Only Wayland can do that.
+    pub fn input_lost(&self) -> bool {
+        match self {
+            Self::X11(_) => false,
+            Self::Wayland(capture) => capture.input_lost(),
         }
     }
 
@@ -188,4 +224,7 @@ impl Injector {
             Self::Wayland(injector) => injector.release_all(),
         }
     }
+
+    /// Linux apps count double clicks themselves.
+    pub fn press_time(&mut self, _millis: u32) {}
 }

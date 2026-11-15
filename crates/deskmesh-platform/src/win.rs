@@ -32,12 +32,13 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSE_EVENT_FLAGS,
-    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
-    MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MAPVK_VSC_TO_VK_EX,
+    MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
+    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
+    MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY,
+    VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetCursorPos, GetMessageW, GetSystemMetrics, HC_ACTION, KBDLLHOOKSTRUCT,
@@ -267,6 +268,36 @@ unsafe fn is_elevated(process: HANDLE) -> Option<bool> {
     }
 }
 
+/// Whether Windows has this virtual key down.
+fn vk_is_down(vk: u16) -> bool {
+    // SAFETY: a plain query of the keyboard and mouse state.
+    let state = unsafe { GetAsyncKeyState(i32::from(vk)) };
+    state < 0
+}
+
+/// Whether Windows has this key down. Keys let go on the lock screen or an
+/// administrator prompt never reach the hooks, and this is how that's noticed.
+pub fn key_is_down(code: u32) -> Option<bool> {
+    let vk = if code & VIRTUAL_ONLY != 0 {
+        code & 0xFFFF
+    } else {
+        let extended = if code & EXTENDED == EXTENDED {
+            0xE000
+        } else {
+            0
+        };
+        // SAFETY: a plain translation with no pointers.
+        unsafe { MapVirtualKeyW(extended | (code & 0xFF), MAPVK_VSC_TO_VK_EX) }
+    };
+    (vk != 0).then(|| vk_is_down(vk as u16))
+}
+
+/// Whether Windows has any mouse button down.
+pub fn any_button_down() -> Option<bool> {
+    let buttons = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2];
+    Some(buttons.iter().any(|button| vk_is_down(button.0)))
+}
+
 pub fn pointer_position() -> Result<(f64, f64)> {
     ensure_dpi_aware();
     let p = cursor_position();
@@ -340,6 +371,8 @@ struct HookState {
     reset_anchor: Arc<AtomicBool>,
     /// Where the cursor is parked while input is blocked.
     park: Arc<ParkPoint>,
+    /// Set when the keys counted as held can't be trusted any more.
+    forget: Arc<AtomicBool>,
     /// Last pointer position Windows applied, for measuring movement while
     /// input is not blocked.
     anchor: Option<POINT>,
@@ -360,6 +393,7 @@ pub struct Capture {
     cursor_hidden: AtomicBool,
     reset_anchor: Arc<AtomicBool>,
     park: Arc<ParkPoint>,
+    forget: Arc<AtomicBool>,
     thread_id: u32,
     thread: Option<JoinHandle<()>>,
 }
@@ -390,12 +424,14 @@ impl Capture {
         let swallow = Arc::new(AtomicBool::new(false));
         let reset_anchor = Arc::new(AtomicBool::new(false));
         let park = Arc::new(ParkPoint::default());
+        let forget = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread = {
-            let (swallow, reset, parked) = (
+            let (swallow, reset, parked, forget) = (
                 Arc::clone(&swallow),
                 Arc::clone(&reset_anchor),
                 Arc::clone(&park),
+                Arc::clone(&forget),
             );
             std::thread::Builder::new()
                 .name("deskmesh-capture".into())
@@ -406,6 +442,7 @@ impl Capture {
                         swallow,
                         reset,
                         parked,
+                        forget,
                         ready_tx,
                     )
                 })
@@ -418,6 +455,7 @@ impl Capture {
                 cursor_hidden: AtomicBool::new(false),
                 reset_anchor,
                 park,
+                forget,
                 thread_id,
                 thread: Some(thread),
             }),
@@ -455,6 +493,17 @@ impl Capture {
         self.update_cursor();
     }
 
+    /// Forgets which keys count as held. Their releases can go unseen, as on
+    /// the lock screen, and a shortcut would then seem half pressed for good.
+    pub fn forget_held(&self) {
+        self.forget.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether forwarded input stopped arriving. The hooks keep reporting it.
+    pub fn input_lost(&self) -> bool {
+        false
+    }
+
     fn update_cursor(&self) {
         let hide =
             self.swallow.load(Ordering::SeqCst) || self.pointer_parked.load(Ordering::SeqCst);
@@ -488,6 +537,7 @@ fn run_hooks(
     swallow: Arc<AtomicBool>,
     reset_anchor: Arc<AtomicBool>,
     park: Arc<ParkPoint>,
+    forget: Arc<AtomicBool>,
     ready: mpsc::Sender<Result<u32>>,
 ) {
     HOOK.with(|h| {
@@ -497,6 +547,7 @@ fn run_hooks(
             swallow,
             reset_anchor,
             park,
+            forget,
             anchor: None,
             keys: HashSet::new(),
             reserved: HashSet::new(),
@@ -699,6 +750,10 @@ fn dispatch_key(info: &KBDLLHOOKSTRUCT, origin: Origin) -> bool {
         let Some(state) = h.as_mut() else {
             return false;
         };
+        if state.forget.swap(false, Ordering::SeqCst) {
+            state.keys.clear();
+            state.reserved.clear();
+        }
         // Windows repeats key-down while a key is held. These are reported
         // too: an injected key doesn't repeat on the receiving computer.
         if pressed {
@@ -966,7 +1021,9 @@ impl Injector {
         Ok(())
     }
 
-    /// Releases every key and button this injector is holding down.
+    /// Releases every key and button this injector is holding down. One that
+    /// Windows won't take now, as on the lock screen, stays on the list for the
+    /// next time.
     pub fn release_all(&mut self) {
         for code in self.keys.clone() {
             let _ = self.key(code, false);
@@ -975,6 +1032,9 @@ impl Injector {
             let _ = self.button(button, false);
         }
     }
+
+    /// Windows apps count double clicks themselves.
+    pub fn press_time(&mut self, _millis: u32) {}
 }
 
 impl Drop for Injector {

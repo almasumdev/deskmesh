@@ -98,6 +98,41 @@ pub fn pointer_position() -> Result<(f64, f64)> {
     Ok((f64::from(pointer.root_x), f64::from(pointer.root_y)))
 }
 
+/// A connection kept for asking what is held, which happens every half second
+/// while something is.
+fn asking<T>(ask: impl Fn(&RustConnection, xproto::Window) -> Option<T>) -> Option<T> {
+    static CONNECTION: Mutex<Option<(RustConnection, xproto::Window)>> = Mutex::new(None);
+    let mut kept = CONNECTION.lock().unwrap_or_else(PoisonError::into_inner);
+    if kept.is_none() {
+        *kept = connect().ok();
+    }
+    let (conn, root) = kept.as_ref()?;
+    let answer = ask(conn, *root);
+    if answer.is_none() {
+        // The connection may have gone with the session. The next one starts over.
+        *kept = None;
+    }
+    answer
+}
+
+/// Whether the X server has this key down.
+pub fn key_is_down(code: u32) -> Option<bool> {
+    let code = usize::try_from(code).ok().filter(|code| *code < 256)?;
+    asking(|conn, _| {
+        let keys = conn.query_keymap().ok()?.reply().ok()?.keys;
+        Some(keys[code / 8] & (1 << (code % 8)) != 0)
+    })
+}
+
+/// Whether the X server has a mouse button down.
+pub fn any_button_down() -> Option<bool> {
+    asking(|conn, root| {
+        let mask = u16::from(conn.query_pointer(root).ok()?.reply().ok()?.mask);
+        // Buttons 1 to 5; the wheel's presses last no time at all.
+        Some(mask & 0x1F00 != 0)
+    })
+}
+
 // ---------------------------------------------------------------- capture
 
 struct CaptureState {
@@ -654,6 +689,9 @@ impl Injector {
             let _ = self.press_or_release(number, false, true);
         }
     }
+
+    /// X11 apps count double clicks themselves.
+    pub fn press_time(&mut self, _millis: u32) {}
 }
 
 impl Drop for Injector {

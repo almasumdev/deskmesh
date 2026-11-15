@@ -14,7 +14,7 @@ pub use session::{
 
 /// Version of the peer-to-peer protocol. Goes up when messages are added, which
 /// older versions skip.
-pub const PROTOCOL_VERSION: u16 = 8;
+pub const PROTOCOL_VERSION: u16 = 9;
 /// The oldest version this one can work with. Only goes up on a change older
 /// versions can't skip. `Hello` and `PairRequest` must never change shape, or
 /// two versions couldn't even tell each other this.

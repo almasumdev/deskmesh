@@ -1669,9 +1669,10 @@ fn a_computer_that_goes_quiet_lets_go() {
     let actions = engine.controller_silent();
     assert_eq!(engine.mode(), Mode::Local);
     assert!(actions.contains(&Action::Inject(Inject::ReleaseAll)));
-    assert!(
-        sent(&actions).is_empty(),
-        "nothing would get through anyway"
+    assert_eq!(
+        sent(&actions),
+        [&Session::Takeover],
+        "if only the network paused, the controller hears when it's back"
     );
 }
 
@@ -1706,4 +1707,261 @@ fn the_computer_beyond_a_nearby_edge_is_woken() {
     assert_eq!(engine.approaching(), Some(mac));
     cross_right(&mut engine);
     assert_eq!(engine.approaching(), None, "already there");
+}
+
+/// A Windows PC with a Linux laptop to its left, the keys of Win+L and Shift.
+const WIN_KEY: u32 = 0xE05B;
+const L_KEY: u32 = 0x26;
+const SHIFT_KEY: u32 = 0x2A;
+
+fn windows_with_laptop_left() -> (Engine, DeviceId) {
+    let laptop = id("laptop");
+    let mut engine = Engine::new(Os::Windows, vec![screen(2560.0, 1440.0, 1.0)]);
+    engine.set_layout(HashMap::from([(Edge::Left, laptop)]));
+    engine.peer_connected(laptop, peer(Os::Linux));
+    (engine, laptop)
+}
+
+fn cross_left(engine: &mut Engine) -> Vec<Action> {
+    engine.on_local(LocalInput::Motion {
+        x: 0.0,
+        y: 720.0,
+        dx: -5.0,
+        dy: 0.0,
+    })
+}
+
+fn held_on_entering(actions: &[Action]) -> Vec<u16> {
+    sent(actions)
+        .into_iter()
+        .find_map(|msg| match msg {
+            Session::Enter { held, .. } => Some(held.clone()),
+            _ => None,
+        })
+        .expect("the pointer crossed")
+}
+
+/// Win+L locks Windows, and the lock screen hides both keys being let go. Left
+/// counted as held, they were pressed on the next computer the pointer went to,
+/// where Super+L locks the screen too.
+#[test]
+fn keys_let_go_behind_the_lock_screen_are_not_pressed_on_the_next_computer() {
+    let (mut engine, _) = windows_with_laptop_left();
+    press(&mut engine, &[WIN_KEY]);
+    press(&mut engine, &[L_KEY]);
+    engine.forget_local_input();
+    assert_eq!(
+        held_on_entering(&cross_left(&mut engine)),
+        Vec::<u16>::new()
+    );
+}
+
+#[test]
+fn only_modifiers_are_held_across_an_edge() {
+    let (mut engine, _) = windows_with_laptop_left();
+    press(&mut engine, &[SHIFT_KEY]);
+    press(&mut engine, &[L_KEY]);
+    assert_eq!(
+        held_on_entering(&cross_left(&mut engine)),
+        [usage::LEFT_SHIFT],
+        "a letter carried across would type itself there"
+    );
+}
+
+#[test]
+fn an_older_controller_cannot_press_a_letter_by_entering() {
+    let pc = id("pc");
+    let mut engine = Engine::new(Os::Linux, vec![screen(1920.0, 1080.0, 1.0)]);
+    engine.peer_connected(pc, peer(Os::Windows));
+    let actions = engine.on_session(
+        pc,
+        Session::Enter {
+            edge: Edge::Right,
+            position: 0.5,
+            held: vec![usage::LEFT_META, usage::L],
+        },
+    );
+    let keys: Vec<u32> = actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Inject(Inject::Key(code, true)) => Some(*code),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(keys, [133], "the Super key and nothing else");
+}
+
+#[test]
+fn whatever_was_left_held_is_let_go_before_a_controller_presses_anything() {
+    let (mut engine, mac) = windows_with_mac_right();
+    let actions = engine.on_session(
+        mac,
+        Session::Enter {
+            edge: Edge::Left,
+            position: 0.5,
+            held: vec![usage::LEFT_SHIFT],
+        },
+    );
+    let released = actions
+        .iter()
+        .position(|a| *a == Action::Inject(Inject::ReleaseAll))
+        .expect("released first");
+    let pressed = actions
+        .iter()
+        .position(|a| matches!(a, Action::Inject(Inject::Key(_, true))))
+        .unwrap();
+    assert!(released < pressed, "{actions:?}");
+}
+
+#[test]
+fn a_key_the_system_says_is_up_stops_counting_as_held() {
+    let (mut engine, _) = windows_with_laptop_left();
+    press(&mut engine, &[WIN_KEY]);
+    assert_eq!(
+        engine.local_keys_seen(Duration::ZERO),
+        [(usage::LEFT_META, WIN_KEY)]
+    );
+    assert!(
+        engine.local_keys_seen(Duration::from_secs(1)).is_empty(),
+        "too soon to ask the system about it"
+    );
+    engine.forget_local_key(usage::LEFT_META);
+    assert!(engine.local_keys_seen(Duration::ZERO).is_empty());
+    assert_eq!(
+        held_on_entering(&cross_left(&mut engine)),
+        Vec::<u16>::new()
+    );
+}
+
+/// While another computer is controlled, this one's system never sees the
+/// keys, so asking it would always say they're up.
+#[test]
+fn keys_pressed_while_controlling_another_computer_are_not_checked() {
+    let (mut engine, laptop) = windows_with_laptop_left();
+    cross_left(&mut engine);
+    engine.on_session(laptop, Session::Entered);
+    press(&mut engine, &[SHIFT_KEY]);
+    assert!(engine.local_keys_seen(Duration::ZERO).is_empty());
+}
+
+#[test]
+fn a_button_the_system_says_is_up_no_longer_stops_crossing() {
+    let (mut engine, _) = windows_with_laptop_left();
+    engine.on_local(LocalInput::Button {
+        button: Button::Left,
+        pressed: true,
+    });
+    assert!(sent(&cross_left(&mut engine)).is_empty(), "held: a drag");
+    assert!(engine.local_button_seen(Duration::ZERO));
+    engine.forget_local_buttons();
+    assert!(!sent(&cross_left(&mut engine)).is_empty(), "free to cross");
+}
+
+#[test]
+fn a_button_goes_with_where_and_when_it_was_pressed() {
+    let (mut engine, laptop) = windows_with_laptop_left();
+    cross_left(&mut engine);
+    engine.on_session(laptop, Session::Entered);
+    engine.on_local(LocalInput::Motion {
+        x: 1280.0,
+        y: 720.0,
+        dx: -30.0,
+        dy: 4.0,
+    });
+    for pressed in [true, false] {
+        let actions = engine.on_local(LocalInput::Button {
+            button: Button::Left,
+            pressed,
+        });
+        let [Session::ButtonAt { course, .. }, Session::Button { .. }] = sent(&actions)[..] else {
+            panic!("{actions:?}");
+        };
+        // The 4 units that carried it past the edge, then the 30 after.
+        assert_eq!((course.x, course.y), (-34.0, 4.0), "all movement so far");
+    }
+}
+
+/// Movement is never resent, so the last of it before a click can be lost. The
+/// click still has to land where the hand was.
+#[test]
+fn a_click_lands_where_the_hand_was_even_if_the_movement_was_lost() {
+    let (mut engine, pc) = mac_controlled_by_windows();
+    let start = engine.status().pointer;
+    let course = Course {
+        visit: 1,
+        x: 40.0,
+        y: 10.0,
+    };
+    let actions = engine.on_session(
+        pc,
+        Session::ButtonAt {
+            millis: 1500,
+            seq: 7,
+            course,
+        },
+    );
+    assert_eq!(
+        actions,
+        [
+            Action::Inject(Inject::MoveTo(start.0 + 40.0, start.1 + 10.0)),
+            Action::Inject(Inject::PressTime(1500)),
+        ]
+    );
+    // The lost movement turning up afterwards changes nothing.
+    let late = Motion {
+        seq: 6,
+        dx: 40.0,
+        dy: 10.0,
+    };
+    assert!(engine.on_motion_along(pc, late, Some(course)).is_empty());
+}
+
+/// A heartbeat sent after the button can arrive before the message about it.
+#[test]
+fn movement_that_overtook_a_button_is_not_undone() {
+    let (mut engine, pc) = mac_controlled_by_windows();
+    let newer = Motion {
+        seq: 9,
+        dx: 0.0,
+        dy: 0.0,
+    };
+    let further = Course {
+        visit: 1,
+        x: 60.0,
+        y: 0.0,
+    };
+    engine.on_motion_along(pc, newer, Some(further));
+    let at = engine.status().pointer;
+    let actions = engine.on_session(
+        pc,
+        Session::ButtonAt {
+            millis: 0,
+            seq: 7,
+            course: Course {
+                visit: 1,
+                x: 40.0,
+                y: 0.0,
+            },
+        },
+    );
+    assert_eq!(actions, [Action::Inject(Inject::PressTime(0))]);
+    assert_eq!(engine.status().pointer, at);
+}
+
+#[test]
+fn a_computer_that_cannot_take_input_gives_the_pointer_back() {
+    let (mut engine, pc) = mac_controlled_by_windows();
+    let actions = engine.cannot_be_controlled();
+    assert_eq!(engine.mode(), Mode::Local);
+    assert_eq!(sent(&actions), [&Session::Takeover]);
+    assert!(actions.contains(&Action::Inject(Inject::ReleaseAll)));
+    assert!(engine.cannot_be_controlled().is_empty(), "nothing to end");
+    // And one that goes on sending input afterwards is told again.
+    assert_eq!(sent(&engine.not_controlled_by(pc)), [&Session::Takeover]);
+}
+
+#[test]
+fn a_controller_in_control_is_not_told_otherwise() {
+    let (engine, pc) = mac_controlled_by_windows();
+    assert!(engine.not_controlled_by(pc).is_empty());
 }

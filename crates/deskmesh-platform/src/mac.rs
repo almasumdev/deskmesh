@@ -82,6 +82,9 @@ unsafe extern "C" {
     safe fn CGPreflightListenEventAccess() -> bool;
     safe fn CGRequestListenEventAccess() -> bool;
     fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
+    fn CGEventTapIsEnabled(tap: CFMachPortRef) -> bool;
+    safe fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
+    safe fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
     /// Private but long-standing. Lets an app hide the cursor while another app
     /// is in front, which DeskMesh nearly always is.
     safe fn CGSMainConnectionID() -> i32;
@@ -96,9 +99,35 @@ unsafe extern "C" {
     safe fn CGSetLocalEventsSuppressionInterval(seconds: f64) -> i32;
 }
 
+#[link(name = "IOKit", kind = "framework")]
+unsafe extern "C" {
+    fn IOPMAssertionDeclareUserActivity(
+        name: CFStringRef,
+        user_type: u32,
+        assertion: *mut u32,
+    ) -> i32;
+}
+
+/// The keyboard and mouse as the hardware reports them.
+const HARDWARE_STATE: i32 = 1;
+
 /// Whether local input is only reported at screen edges and while forwarding.
 pub fn reports_only_edge_arrivals() -> bool {
     false
+}
+
+/// Whether the keyboard has this key down. Key presses are hidden from DeskMesh
+/// while a password field is active, and this is how a release missed then is
+/// noticed.
+pub fn key_is_down(code: u32) -> Option<bool> {
+    let code = u16::try_from(code).ok()?;
+    // Caps Lock is a state here, not a held key.
+    (code != KEY_CAPS_LOCK).then(|| CGEventSourceKeyState(HARDWARE_STATE, code))
+}
+
+/// Whether any mouse button is down.
+pub fn any_button_down() -> Option<bool> {
+    Some((0..5).any(|button| CGEventSourceButtonState(HARDWARE_STATE, button)))
 }
 
 pub fn input_obstacle() -> Option<Obstacle> {
@@ -119,8 +148,28 @@ pub fn stay_responsive() {
     std::mem::forget(activity);
 }
 
-/// macOS asks apps to quit before shutting down, and that path cleans up.
-pub fn on_session_end(_cleanup: impl Fn() + Send + Sync + 'static) {}
+type Cleanup = Box<dyn Fn() + Send + Sync>;
+static AT_EXIT: std::sync::OnceLock<Cleanup> = std::sync::OnceLock::new();
+
+unsafe extern "C" {
+    fn atexit(callback: extern "C" fn()) -> i32;
+}
+
+extern "C" fn run_at_exit() {
+    if let Some(cleanup) = AT_EXIT.get() {
+        cleanup();
+    }
+}
+
+/// Quit from the Dock or the menu bar, and logging out or shutting down, all
+/// end the app from inside macOS without returning to DeskMesh's own code. So
+/// the goodbye to the other computers is said as the process exits.
+pub fn on_session_end(cleanup: impl Fn() + Send + Sync + 'static) {
+    if AT_EXIT.set(Box::new(cleanup)).is_ok() {
+        // SAFETY: registers a plain function that lives as long as the program.
+        unsafe { atexit(run_at_exit) };
+    }
+}
 
 pub fn cursor_guard(_pid: u32) {}
 
@@ -325,15 +374,29 @@ impl Capture {
 
     fn update_cursor(&self) {
         let hide = self.swallow.load(Ordering::SeqCst) || self.parked.load(Ordering::SeqCst);
-        if self.cursor_hidden.swap(hide, Ordering::SeqCst) == hide {
+        if self.cursor_hidden.load(Ordering::SeqCst) == hide {
             return;
         }
         let main = CGDisplay::main();
-        let _ = if hide {
+        let done = if hide {
             main.hide_cursor()
         } else {
             main.show_cursor()
         };
+        // A hide or show that didn't happen is tried again the next time, or
+        // the pointer could stay hidden for good.
+        if done.is_ok() {
+            self.cursor_hidden.store(hide, Ordering::SeqCst);
+        }
+    }
+
+    /// The tap works out held modifiers from every event's flags, so there is
+    /// nothing kept here to forget.
+    pub fn forget_held(&self) {}
+
+    /// Whether forwarded input stopped arriving. The tap keeps reporting it.
+    pub fn input_lost(&self) -> bool {
+        false
     }
 }
 
@@ -394,7 +457,9 @@ fn allow_hiding_cursor_from_background() {
         )
     };
     if result != 0 {
-        eprintln!("Couldn't allow hiding the cursor in the background: error {result}");
+        crate::note(format!(
+            "Couldn't allow hiding the cursor in the background: error {result}"
+        ));
     }
 }
 
@@ -484,6 +549,12 @@ fn run_tap(
             Duration::from_millis(250),
             false,
         );
+        // macOS can turn a tap off without saying so. Left off, nothing would
+        // be captured until DeskMesh was restarted.
+        // SAFETY: the port belongs to the tap created above, alive in this scope.
+        if !unsafe { CGEventTapIsEnabled(tap.mach_port().as_concrete_TypeRef()) } {
+            reenable_tap();
+        }
     }
     TAP_PORT.with(|port| port.set(std::ptr::null_mut()));
 }
@@ -562,9 +633,17 @@ fn translate(
                 return;
             }
             let was_down = modifiers.0.contains(&code);
+            let flagged = event.get_flags().contains(flag);
+            let twin_down = modifiers
+                .0
+                .iter()
+                .any(|&other| other != code && modifier_flag(other) == Some(flag));
             // With both Shift keys held, releasing one keeps the flag set, so
-            // a second event for a key that is already down means release.
-            let pressed = event.get_flags().contains(flag) && !was_down;
+            // a second event for a key that is already down means release. With
+            // the other one up it can't be: the earlier release was hidden, by
+            // a password field for instance, and this is the key going down
+            // again.
+            let pressed = flagged && (!was_down || !twin_down);
             if pressed {
                 modifiers.0.insert(code);
             } else {
@@ -595,6 +674,38 @@ pub struct Injector {
     keys: HashSet<u16>,
     clicks: ClickCounter,
     scroll_left_over: (f64, f64),
+    /// When the displays were last listed.
+    screens_at: Instant,
+    /// Where the pointer was last put, and when. Posted events take a moment to
+    /// show up in what the system reports, so asking it straight after a move
+    /// gives the place before the move.
+    posted: Option<(CGPoint, Instant)>,
+    /// The controller's clock at one button press, and when that arrived here.
+    press_clock: Option<(u32, Instant)>,
+    /// When the controller says its next press was made, on this clock.
+    next_press: Option<Instant>,
+    /// When macOS was last told someone is using this Mac, and its handle.
+    active_at: Option<Instant>,
+    activity: u32,
+}
+
+/// A place the pointer was put this recently is taken over what the system
+/// reports.
+const POSTED_COUNTS_FOR: Duration = Duration::from_millis(100);
+/// The displays are listed again this often, as they can change while running.
+const SCREENS_LAST: Duration = Duration::from_secs(2);
+/// How often macOS is told someone is using this Mac, while they are.
+const ACTIVE_EVERY: Duration = Duration::from_secs(10);
+/// A press time further ahead than this can't be right.
+const PRESS_AHEAD_AT_MOST: Duration = Duration::from_secs(5);
+
+fn display_bounds() -> Option<Vec<CGRect>> {
+    let ids = CGDisplay::active_displays().ok()?;
+    Some(
+        ids.into_iter()
+            .map(|id| CGDisplay::new(id).bounds())
+            .collect(),
+    )
 }
 
 impl Injector {
@@ -611,11 +722,7 @@ impl Injector {
     fn with_mark(mark: i64) -> Result<Self> {
         let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
             .map_err(|()| os("could not create an event source"))?;
-        let screens = CGDisplay::active_displays()
-            .map_err(|e| os(format!("could not list displays (CGError {e})")))?
-            .into_iter()
-            .map(|id| CGDisplay::new(id).bounds())
-            .collect();
+        let screens = display_bounds().ok_or_else(|| os("could not list displays"))?;
         Ok(Self {
             mark,
             source,
@@ -624,19 +731,73 @@ impl Injector {
             keys: HashSet::new(),
             clicks: ClickCounter::default(),
             scroll_left_over: (0.0, 0.0),
+            screens_at: Instant::now(),
+            posted: None,
+            press_clock: None,
+            next_press: None,
+            active_at: None,
+            activity: 0,
         })
     }
 
     pub fn move_to(&mut self, x: f64, y: f64) -> Result<()> {
+        self.someone_is_here();
+        self.refresh_screens();
         let from = self.cursor()?;
         let to = self.clamp_to_screens(CGPoint::new(x, y));
         self.post_motion(to, to.x - from.x, to.y - from.y)
     }
 
     pub fn move_by(&mut self, dx: f64, dy: f64) -> Result<()> {
+        self.someone_is_here();
+        self.refresh_screens();
         let from = self.cursor()?;
         let to = self.clamp_to_screens(CGPoint::new(from.x + dx, from.y + dy));
         self.post_motion(to, dx, dy)
+    }
+
+    /// Tells macOS that someone is using this Mac. Input sent by a program
+    /// doesn't count as that by itself, so without this the display could go to
+    /// sleep, or the screen lock, in the middle of being used from another
+    /// computer. It also wakes a sleeping display.
+    fn someone_is_here(&mut self) {
+        if self.active_at.is_some_and(|at| at.elapsed() < ACTIVE_EVERY) {
+            return;
+        }
+        self.active_at = Some(Instant::now());
+        let name = CFString::new("DeskMesh: in use from another computer");
+        // SAFETY: the name lives through the call, and the handle is this
+        // injector's own, which macOS reuses from one call to the next.
+        unsafe {
+            IOPMAssertionDeclareUserActivity(name.as_concrete_TypeRef(), 0, &mut self.activity);
+        }
+    }
+
+    /// Displays can be switched, unplugged or change size while DeskMesh runs.
+    fn refresh_screens(&mut self) {
+        if self.screens_at.elapsed() < SCREENS_LAST {
+            return;
+        }
+        self.screens_at = Instant::now();
+        if let Some(screens) = display_bounds() {
+            self.screens = screens;
+        }
+    }
+
+    /// When the controller made the button press that comes next. Clicks are
+    /// counted by these times, so two clicks that the network held up and then
+    /// delivered together don't turn into a double click.
+    pub fn press_time(&mut self, millis: u32) {
+        let now = Instant::now();
+        let (base, arrived) = *self.press_clock.get_or_insert((millis, now));
+        let at = arrived + Duration::from_millis(u64::from(millis.wrapping_sub(base)));
+        if at > now + PRESS_AHEAD_AT_MOST {
+            // The controller's clock started again. Count from this press.
+            self.press_clock = Some((millis, now));
+            self.next_press = Some(now);
+        } else {
+            self.next_press = Some(at);
+        }
     }
 
     pub fn button(&mut self, button: MouseButton, pressed: bool) -> Result<()> {
@@ -664,18 +825,18 @@ impl Injector {
             MouseButton::Back => (other(pressed), CGMouseButton::Center, 3),
             MouseButton::Forward => (other(pressed), CGMouseButton::Center, 4),
         };
+        self.someone_is_here();
         let at = self.cursor()?;
+        // Made first: if it can't be, a button being let go stays on the list
+        // and is let go later.
+        let event = self.mouse_event(kind, at, cg_button)?;
         let clicks = if pressed {
-            self.clicks.press(
-                button,
-                (at.x, at.y),
-                Instant::now(),
-                double_click_interval(),
-            )
+            let when = self.next_press.take().unwrap_or_else(Instant::now);
+            self.clicks
+                .press(button, (at.x, at.y), when, double_click_interval())
         } else {
             self.clicks.count_of(button)
         };
-        let event = self.mouse_event(kind, at, cg_button)?;
         event.set_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER, number);
         event.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, clicks);
         if pressed {
@@ -715,14 +876,17 @@ impl Injector {
 
     pub fn key(&mut self, code: u32, pressed: bool) -> Result<()> {
         let code = u16::try_from(code).map_err(|_| os(format!("invalid macOS key code {code}")))?;
+        self.someone_is_here();
+        // Made first: if it can't be, a key being let go stays on the list and
+        // is let go later.
+        let event = CGEvent::new_keyboard_event(self.source.clone(), code, pressed)
+            .map_err(|()| os("could not create a key event"))?;
         let repeat = if pressed {
             !self.keys.insert(code)
         } else {
             self.keys.remove(&code);
             false
         };
-        let event = CGEvent::new_keyboard_event(self.source.clone(), code, pressed)
-            .map_err(|()| os("could not create a key event"))?;
         event.set_flags(self.held_modifier_flags());
         if repeat {
             event.set_integer_value_field(FIELD_KEYBOARD_AUTOREPEAT, 1);
@@ -731,7 +895,9 @@ impl Injector {
         Ok(())
     }
 
-    /// Releases every key and button this injector is holding down.
+    /// Releases every key and button this injector is holding down. Control
+    /// has ended, so the pointer may be moved by someone else from here on, and
+    /// the next controller keeps its own time.
     pub fn release_all(&mut self) {
         for code in self.keys.clone() {
             let _ = self.key(code.into(), false);
@@ -739,6 +905,9 @@ impl Injector {
         for button in self.buttons.clone() {
             let _ = self.button(button, false);
         }
+        self.posted = None;
+        self.press_clock = None;
+        self.next_press = None;
     }
 
     fn post(&self, event: CGEvent) {
@@ -747,6 +916,11 @@ impl Injector {
     }
 
     fn cursor(&self) -> Result<CGPoint> {
+        if let Some((at, when)) = self.posted
+            && when.elapsed() < POSTED_COUNTS_FOR
+        {
+            return Ok(at);
+        }
         CGEvent::new(self.source.clone())
             .map(|e| e.location())
             .map_err(|()| os("could not read the pointer position"))
@@ -762,7 +936,7 @@ impl Injector {
             .map_err(|()| os("could not create a mouse event"))
     }
 
-    fn post_motion(&self, to: CGPoint, dx: f64, dy: f64) -> Result<()> {
+    fn post_motion(&mut self, to: CGPoint, dx: f64, dy: f64) -> Result<()> {
         // Moving with a button held is a drag, which apps tell apart from a move.
         let (kind, button, held) = if self.buttons.contains(&MouseButton::Left) {
             (
@@ -795,6 +969,7 @@ impl Injector {
         event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_X, dx.round() as i64);
         event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y, dy.round() as i64);
         self.post(event);
+        self.posted = Some((to, Instant::now()));
         Ok(())
     }
 

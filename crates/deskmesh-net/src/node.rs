@@ -73,6 +73,9 @@ pub struct NodeConfig {
 pub enum NodeEvent {
     Listening {
         addr: SocketAddr,
+        /// Whether the system agreed to send DeskMesh's packets ahead of bulk
+        /// traffic (macOS only so far).
+        fast_lane: bool,
     },
     Discovered {
         found: Found,
@@ -211,13 +214,18 @@ impl Node {
         let identity = Identity::load_or_create(&config.dir)?;
         let trust_path = TrustStore::path_in(&config.dir);
         let trust = TrustStore::load(&trust_path)?;
-        let mut endpoint = quinn::Endpoint::server(
-            tls::server_config(&identity)?,
-            SocketAddr::from(([0, 0, 0, 0], config.port)),
+        let cannot_listen =
+            |e| NetError::Config(format!("could not listen on UDP port {}: {e}", config.port));
+        let socket = std::net::UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], config.port)))
+            .map_err(cannot_listen)?;
+        let fast_lane = crate::lane::use_fast_lane(&socket);
+        let mut endpoint = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            Some(tls::server_config(&identity)?),
+            socket,
+            Arc::new(quinn::TokioRuntime),
         )
-        .map_err(|e| {
-            NetError::Config(format!("could not listen on UDP port {}: {e}", config.port))
-        })?;
+        .map_err(cannot_listen)?;
         endpoint.set_default_client_config(tls::client_config(&identity)?);
         let addr = endpoint.local_addr()?;
 
@@ -237,7 +245,7 @@ impl Node {
                 shut_down: AtomicBool::new(false),
             }),
         };
-        node.emit(NodeEvent::Listening { addr });
+        node.emit(NodeEvent::Listening { addr, fast_lane });
         tokio::spawn(node.clone().accept_loop());
         tokio::spawn(node.clone().notice_waking_up());
         for peer in node.peers() {

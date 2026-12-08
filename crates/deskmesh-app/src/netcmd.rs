@@ -574,7 +574,7 @@ fn print_event(
     let t = started.elapsed().as_secs_f64();
     match event {
         // Machine-readable so tests can find the port.
-        NodeEvent::Listening { addr } => println!("LISTENING {addr}"),
+        NodeEvent::Listening { addr, .. } => println!("LISTENING {addr}"),
         NodeEvent::Discovered { found, paired } => {
             if seen.insert(found.id) {
                 let state = if paired { "paired" } else { "not paired" };

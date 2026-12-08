@@ -196,6 +196,10 @@ impl AppLog {
                 self.write(text);
             }
             KvmEvent::Mode(mode) => self.write(&format!("mode: {mode:?}")),
+            KvmEvent::Node(NodeEvent::Listening { addr, fast_lane }) => {
+                let lane = if *fast_lane { "on" } else { "off" };
+                self.write(&format!("listening on {addr}, fast Wi-Fi lane {lane}"));
+            }
             KvmEvent::Node(NodeEvent::Connected { device, .. }) => {
                 self.write(&format!("connected: {}", device.name));
             }

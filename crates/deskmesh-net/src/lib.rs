@@ -8,6 +8,7 @@ use deskmesh_proto::RejectReason;
 mod discovery;
 mod files;
 mod identity;
+mod lane;
 mod node;
 mod tls;
 mod trust;

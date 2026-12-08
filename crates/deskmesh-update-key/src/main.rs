@@ -1,8 +1,8 @@
 //! Makes and uses the key that signs the list of files in a release. The app
 //! only trusts what this key has signed.
 //!
-//!   cargo run -p deskmesh-app --example update_key -- new  <key file>
-//!   cargo run -p deskmesh-app --example update_key -- sign <key file> <list file>
+//!   cargo run -p deskmesh-update-key -- new  <key file>
+//!   cargo run -p deskmesh-update-key -- sign <key file> <list file>
 
 use std::error::Error;
 

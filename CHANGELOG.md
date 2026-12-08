@@ -2,6 +2,17 @@
 
 All notable changes to DeskMesh. Versions follow [semantic versioning](https://semver.org) while in 0.x: a new minor version may need every computer updated, and a patch version never does.
 
+## 0.1.17 (8 December 2026)
+
+The screens line up at real size, and the tray icon opens a small panel.
+
+- **The pointer crosses at the same real height.** Each computer now tells the others how big its screen really is, and a crossing lands at the same height on the next screen, as between two screens of one computer. Before, a small screen beside a big one was stretched over its whole edge.
+- **Layout at real size.** The Layout page draws every screen at its real size. Drag a screen up or down to line it up with your desk; it snaps where tops, middles or bottoms line up. Blue marks show where the pointer crosses. Moving a screen to another place starts it level again.
+- **Pick a screen's size.** A computer that doesn't report its screen size, such as a Linux laptop on Wayland, gets a size to pick on the Layout page. The pointer then moves the same distance there as everywhere else.
+- **One click on the tray icon** opens a small panel beside it: sharing on or off, who is using which computer, your computers, an update button when one is ready, and Open and Quit. It closes when you click elsewhere. A right click still shows the short menu.
+- Updates are now signed and published by the release workflow itself.
+- Works with 0.1.14 and newer (protocol 11, compatible with 9). Older versions ignore the new size and slide messages, and crossings with them stretch end to end as before.
+
 ## 0.1.16 (8 December 2026)
 
 No hold at the edge, and nothing lost on the way back.

@@ -48,7 +48,7 @@ entry windows "DeskMesh-$version-windows-setup.exe"
 entry deb-amd64 "deskmesh-$version-linux-amd64.deb"
 entry rpm-x86_64 "deskmesh-$version-linux-x86_64.rpm"
 
-cargo run --quiet -p deskmesh-app --example update_key -- sign "$key" "$list"
+cargo run --quiet -p deskmesh-update-key -- sign "$key" "$list"
 
 gh release create "$tag" --repo "$downloads" --title "DeskMesh $version" --latest \
   --notes "${DESKMESH_NOTES:-DeskMesh $version.}" "$work"/*

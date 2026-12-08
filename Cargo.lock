@@ -1149,7 +1149,7 @@ dependencies = [
 
 [[package]]
 name = "deskmesh-app"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "auto-launch",
  "deskmesh-core",
@@ -1170,7 +1170,7 @@ dependencies = [
 
 [[package]]
 name = "deskmesh-core"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "deskmesh-net",
  "deskmesh-platform",
@@ -1183,7 +1183,7 @@ dependencies = [
 
 [[package]]
 name = "deskmesh-net"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "bytes",
  "deskmesh-proto",
@@ -1201,7 +1201,7 @@ dependencies = [
 
 [[package]]
 name = "deskmesh-platform"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "arboard",
  "ashpd",
@@ -1219,10 +1219,17 @@ dependencies = [
 
 [[package]]
 name = "deskmesh-proto"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "postcard",
  "serde",
+]
+
+[[package]]
+name = "deskmesh-update-key"
+version = "0.1.17"
+dependencies = [
+ "ring",
 ]
 
 [[package]]

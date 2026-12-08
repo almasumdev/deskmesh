@@ -2,10 +2,15 @@ name: Release
 
 # Builds the Windows, Mac and Linux installers and attaches them to a GitHub
 # release. The Mac app is signed with the same identity every time, from the
-# MAC_SIGNING_* secrets, so an update keeps its permissions. Offering the release
-# to installed apps is a separate step, packaging/publish-update.sh, because the
-# key that signs updates never leaves the maintainer's computer.
+# MAC_SIGNING_* secrets, so an update keeps its permissions. Then it offers the
+# release to installed apps: it signs the list of files with the update key and
+# publishes both to the downloads repo.
 # Run it by pushing a tag like v0.1.0, which must match the version in Cargo.toml.
+#
+# The update key and the token for the downloads repo live only in the
+# "updates" environment, which only accepts runs for v* tags. Only the offer
+# job uses that environment, and it runs no third-party actions, so nothing
+# else in this workflow can read the key.
 
 on:
   push:
@@ -127,3 +132,61 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+
+  offer:
+    name: Offer the update to installed apps
+    needs: publish
+    runs-on: ubuntu-latest
+    environment: updates
+    permissions:
+      contents: read
+    env:
+      DOWNLOADS: almasumdev/deskmesh-downloads
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+      - name: Build the signing tool
+        run: cargo build --release --locked -p deskmesh-update-key
+      - name: Fetch the release files
+        run: |
+          mkdir release
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir release
+      - name: Write the list of files
+        run: |
+          version=${TAG#v}
+          list=release/update.txt
+          printf 'version = "%s"\n' "$version" > "$list"
+          entry() {
+            file=release/$2
+            [ -f "$file" ] || { echo "Missing $2 in release $TAG"; exit 1; }
+            sum=$(sha256sum "$file" | cut -d' ' -f1)
+            size=$(wc -c < "$file" | tr -d ' ')
+            printf '\n[[file]]\nkind = "%s"\nurl = "https://github.com/%s/releases/download/%s/%s"\nsha256 = "%s"\nsize = %s\n' \
+              "$1" "$DOWNLOADS" "$TAG" "$2" "$sum" "$size" >> "$list"
+          }
+          entry macos "DeskMesh-$version-macos.zip"
+          entry windows "DeskMesh-$version-windows-setup.exe"
+          entry deb-amd64 "deskmesh-$version-linux-amd64.deb"
+          entry rpm-x86_64 "deskmesh-$version-linux-x86_64.rpm"
+          cat "$list"
+      - name: Sign the list
+        env:
+          UPDATE_KEY: ${{ secrets.DESKMESH_UPDATE_KEY }}
+        run: |
+          [ -n "$UPDATE_KEY" ] || { echo "No DESKMESH_UPDATE_KEY in the updates environment"; exit 1; }
+          umask 077
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$UPDATE_KEY" | base64 -d > "$key"
+          target/release/deskmesh-update-key sign "$key" release/update.txt
+      - name: Publish to the downloads repo
+        env:
+          GH_TOKEN: ${{ secrets.DOWNLOADS_TOKEN }}
+        run: |
+          [ -n "$GH_TOKEN" ] || { echo "No DOWNLOADS_TOKEN in the updates environment"; exit 1; }
+          gh release view "$TAG" --repo "$DOWNLOADS" >/dev/null 2>&1 && \
+            gh release delete "$TAG" --repo "$DOWNLOADS" --yes
+          gh release create "$TAG" --repo "$DOWNLOADS" --title "DeskMesh ${TAG#v}" --latest \
+            --notes "DeskMesh ${TAG#v}." release/*

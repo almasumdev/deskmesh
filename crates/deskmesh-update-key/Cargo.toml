@@ -1,0 +1,15 @@
+[package]
+name = "deskmesh-update-key"
+description = "Makes the key that signs DeskMesh updates, and signs the list of files in a release."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license-file.workspace = true
+repository.workspace = true
+
+[dependencies]
+ring = "0.17.14"
+
+[lints]
+workspace = true

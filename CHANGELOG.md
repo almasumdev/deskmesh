@@ -2,6 +2,13 @@
 
 All notable changes to DeskMesh. Versions follow [semantic versioning](https://semver.org) while in 0.x: a new minor version may need every computer updated, and a patch version never does.
 
+## 0.1.20 (9 December 2026)
+
+No more stuck Control on the Mac.
+
+- **Clicks on the Mac are plain clicks again.** Sometimes macOS kept Control as held after it was let go, so every left click on the Mac opened the context menu, as a Control-click does, until a key was pressed. Clicks, moves and scrolls now carry exactly the keys held on the computer in use. A deliberate Control-click still works, and Caps Lock is left as it is.
+- Works with 0.1.14 and newer (protocol 11, compatible with 9).
+
 ## 0.1.19 (8 December 2026)
 
 Less lag on a busy Mac.

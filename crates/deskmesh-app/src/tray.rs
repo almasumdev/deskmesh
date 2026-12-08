@@ -66,7 +66,10 @@ mod imp {
 
     impl Tray {
         /// Has to run once the event loop is running. None if there is no tray.
-        pub fn start(on_action: impl Fn(TrayAction) + Send + Sync + 'static) -> Option<Self> {
+        pub fn start(
+            on_action: impl Fn(TrayAction) + Send + Sync + 'static,
+            _menu_on_click: bool,
+        ) -> Option<Self> {
             let status = MenuItem::new("DeskMesh", false, None);
             let open = MenuItem::new("Open DeskMesh…", true, None);
             let sharing = CheckMenuItem::new("Share keyboard and mouse", true, true, None);
@@ -131,7 +134,14 @@ mod imp {
             })
         }
 
-        pub fn update(&self, status: String, sharing: bool, update: String) {
+        /// The computers are only listed in the panel here.
+        pub fn update(
+            &self,
+            status: String,
+            sharing: bool,
+            update: String,
+            _computers: Vec<String>,
+        ) {
             self.status.set_text(status);
             self.sharing.set_checked(sharing);
             let wanted = !update.is_empty();
@@ -161,19 +171,30 @@ mod imp {
 
     use super::{TrayAction, icon_pixels};
 
-    struct Item {
+    /// What the menu shows.
+    #[derive(Clone, Default, PartialEq)]
+    struct Shown {
         status: String,
         sharing: bool,
         update: String,
+        computers: Vec<String>,
+    }
+
+    /// The icon. With `MENU` true, one click opens the menu, for when the panel
+    /// can't be shown beside the icon.
+    struct Item<const MENU: bool> {
+        shown: Shown,
         on_action: Arc<dyn Fn(TrayAction) + Send + Sync>,
         icon: Icon,
     }
 
-    fn action(action: TrayAction) -> Box<dyn Fn(&mut Item) + Send + Sync> {
-        Box::new(move |item: &mut Item| (item.on_action)(action))
+    fn action<const MENU: bool>(action: TrayAction) -> Box<dyn Fn(&mut Item<MENU>) + Send + Sync> {
+        Box::new(move |item: &mut Item<MENU>| (item.on_action)(action))
     }
 
-    impl ksni::Tray for Item {
+    impl<const MENU: bool> ksni::Tray for Item<MENU> {
+        const MENU_ON_ACTIVATE: bool = MENU;
+
         fn id(&self) -> String {
             "deskmesh".to_string()
         }
@@ -187,24 +208,42 @@ mod imp {
         }
 
         fn activate(&mut self, x: i32, y: i32) {
-            // Wayland doesn't say where the icon is.
+            // Some desktops don't say where the icon is.
             let spot = (x != 0 || y != 0).then(|| (f64::from(x), f64::from(y), 1.0, 1.0));
             (self.on_action)(TrayAction::Panel(spot));
         }
 
+        /// The panel's contents, as far as a menu can show them: no switch, so
+        /// sharing has a checkmark, and the computers can't be clicked.
         fn menu(&self) -> Vec<MenuItem<Self>> {
+            let shown = &self.shown;
             let mut menu: Vec<MenuItem<Self>> = vec![
                 StandardItem {
-                    label: self.status.clone(),
+                    label: shown.status.clone(),
                     enabled: false,
                     ..StandardItem::default()
                 }
                 .into(),
+                CheckmarkItem {
+                    label: "Share keyboard and mouse".to_string(),
+                    checked: shown.sharing,
+                    activate: action(TrayAction::ToggleSharing),
+                    ..CheckmarkItem::default()
+                }
+                .into(),
             ];
-            if !self.update.is_empty() {
+            menu.extend(shown.computers.iter().map(|computer| {
+                StandardItem {
+                    label: computer.clone(),
+                    enabled: false,
+                    ..StandardItem::default()
+                }
+                .into()
+            }));
+            if !shown.update.is_empty() {
                 menu.push(
                     StandardItem {
-                        label: self.update.clone(),
+                        label: shown.update.clone(),
                         activate: action(TrayAction::Update),
                         ..StandardItem::default()
                     }
@@ -218,13 +257,6 @@ mod imp {
                     ..StandardItem::default()
                 }
                 .into(),
-                CheckmarkItem {
-                    label: "Share keyboard and mouse".to_string(),
-                    checked: self.sharing,
-                    activate: action(TrayAction::ToggleSharing),
-                    ..CheckmarkItem::default()
-                }
-                .into(),
                 StandardItem {
                     label: "Quit".to_string(),
                     activate: action(TrayAction::Quit),
@@ -236,51 +268,121 @@ mod imp {
         }
     }
 
+    enum Running {
+        Panel(Handle<Item<false>>),
+        Menu(Handle<Item<true>>),
+    }
+
     pub struct Tray {
-        handle: Handle<Item>,
-        shown: RefCell<(String, bool, String)>,
+        running: RefCell<Running>,
+        shown: RefCell<Shown>,
+        on_action: Arc<dyn Fn(TrayAction) + Send + Sync>,
+        icon: Icon,
     }
 
     impl Tray {
-        /// None if this desktop has no tray to put an icon in.
-        pub fn start(on_action: impl Fn(TrayAction) + Send + Sync + 'static) -> Option<Self> {
+        /// None if this desktop has no tray to put an icon in. With
+        /// `menu_on_click`, one click opens the menu instead of the panel.
+        pub fn start(
+            on_action: impl Fn(TrayAction) + Send + Sync + 'static,
+            menu_on_click: bool,
+        ) -> Option<Self> {
             let (rgba, size) = icon_pixels();
             // The tray wants ARGB.
             let mut data = rgba;
             for pixel in data.as_chunks_mut::<4>().0 {
                 pixel.rotate_right(1);
             }
-            let item = Item {
+            let icon = Icon {
+                width: size as i32,
+                height: size as i32,
+                data,
+            };
+            let on_action: Arc<dyn Fn(TrayAction) + Send + Sync> = Arc::new(on_action);
+            let shown = Shown {
                 status: "DeskMesh".to_string(),
                 sharing: true,
-                update: String::new(),
-                on_action: Arc::new(on_action),
-                icon: Icon {
-                    width: size as i32,
-                    height: size as i32,
-                    data,
-                },
+                ..Shown::default()
             };
-            let handle = item.spawn().ok()?;
+            let running = spawn(menu_on_click, &shown, &on_action, &icon)?;
             Some(Self {
-                handle,
-                shown: RefCell::default(),
+                running: RefCell::new(running),
+                shown: RefCell::new(shown),
+                on_action,
+                icon,
             })
         }
 
-        pub fn update(&self, status: String, sharing: bool, update: String) {
+        /// From now on one click opens the menu, as the panel can't be shown.
+        pub fn use_menu_on_click(&self) {
+            if matches!(*self.running.borrow(), Running::Menu(_)) {
+                return;
+            }
+            let shown = self.shown.borrow().clone();
+            if let Some(menu) = spawn(true, &shown, &self.on_action, &self.icon) {
+                let old = self.running.replace(menu);
+                if let Running::Panel(handle) = old {
+                    let _ = handle.shutdown();
+                }
+            }
+        }
+
+        pub fn update(
+            &self,
+            status: String,
+            sharing: bool,
+            update: String,
+            computers: Vec<String>,
+        ) {
             // This runs every second, and sending a menu to the desktop isn't free.
-            let next = (status, sharing, update);
+            let next = Shown {
+                status,
+                sharing,
+                update,
+                computers,
+            };
             if *self.shown.borrow() == next {
                 return;
             }
             self.shown.replace(next.clone());
-            self.handle.update(move |item| {
-                item.status = next.0;
-                item.sharing = next.1;
-                item.update = next.2;
-            });
+            match &*self.running.borrow() {
+                Running::Panel(handle) => {
+                    handle.update(move |item| item.shown = next);
+                }
+                Running::Menu(handle) => {
+                    handle.update(move |item| item.shown = next);
+                }
+            }
         }
+    }
+
+    fn spawn(
+        menu_on_click: bool,
+        shown: &Shown,
+        on_action: &Arc<dyn Fn(TrayAction) + Send + Sync>,
+        icon: &Icon,
+    ) -> Option<Running> {
+        Some(if menu_on_click {
+            Running::Menu(
+                Item::<true> {
+                    shown: shown.clone(),
+                    on_action: Arc::clone(on_action),
+                    icon: icon.clone(),
+                }
+                .spawn()
+                .ok()?,
+            )
+        } else {
+            Running::Panel(
+                Item::<false> {
+                    shown: shown.clone(),
+                    on_action: Arc::clone(on_action),
+                    icon: icon.clone(),
+                }
+                .spawn()
+                .ok()?,
+            )
+        })
     }
 }
 

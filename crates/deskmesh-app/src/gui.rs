@@ -2140,8 +2140,17 @@ pub fn run(hidden: bool) -> Result<()> {
                         format!("{} · {}", view.summary, view.mode_text),
                         view.sharing,
                         view.update_tray.clone(),
+                        view.panel_rows
+                            .iter()
+                            .map(|row| format!("{} · {}", row.name, row.state))
+                            .collect(),
                     );
                 }
+                HELPER.with(|slot| {
+                    if let Some(helper) = slot.borrow().as_ref() {
+                        helper.set_state(panel_state(&view));
+                    }
+                });
             }));
         });
     }
@@ -2261,14 +2270,21 @@ pub fn run(hidden: bool) -> Result<()> {
         let tray_slot = Rc::clone(&tray);
         let weak = window.as_weak();
         let shared = Arc::clone(&shared);
+        let shared_for_helper = Arc::clone(&shared);
         let refresh = Arc::clone(&refresh);
         slint::Timer::single_shot(Duration::from_millis(50), move || {
-            *tray_slot.borrow_mut() = Tray::start(move |action| {
-                let weak = weak.clone();
-                let shared = Arc::clone(&shared);
+            let on_tray: OnTray = {
+                let tray = Rc::clone(&tray_slot);
                 let refresh = Arc::clone(&refresh);
-                let _ = slint::invoke_from_event_loop(move || match action {
+                Rc::new(move |action| match action {
                     TrayAction::Panel(spot) => {
+                        let helper = HELPER.with(|slot| slot.borrow().clone());
+                        if let Some(helper) = helper {
+                            if !helper.toggle(spot) {
+                                panel_unavailable(&shared, &tray);
+                            }
+                            return;
+                        }
                         PANEL.with(|slot| {
                             if let Some(panel) = slot.borrow().as_ref() {
                                 panel.toggle(spot);
@@ -2276,6 +2292,7 @@ pub fn run(hidden: bool) -> Result<()> {
                         });
                     }
                     TrayAction::Open => {
+                        HELPER.with(|slot| slot.borrow().as_ref().map(|h| h.hide()));
                         if let Some(window) = weak.upgrade() {
                             show_window(&window);
                         }
@@ -2286,6 +2303,7 @@ pub fn run(hidden: bool) -> Result<()> {
                         schedule_refresh(&refresh);
                     }
                     TrayAction::Update => {
+                        HELPER.with(|slot| slot.borrow().as_ref().map(|h| h.hide()));
                         if let Some(window) = weak.upgrade() {
                             window.set_pane(0);
                             show_window(&window);
@@ -2295,8 +2313,43 @@ pub fn run(hidden: bool) -> Result<()> {
                     TrayAction::Quit => {
                         let _ = slint::quit_event_loop();
                     }
-                });
-            });
+                })
+            };
+            TRAY_ACTION.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&on_tray)));
+            if crate::panel_helper::needed() {
+                let (shared, tray) = (Arc::clone(&shared_for_helper), Rc::clone(&tray_slot));
+                let helper = Rc::new(crate::panel_helper::Helper::new(move |event| {
+                    use crate::panel_helper::HelperEvent;
+                    match event {
+                        HelperEvent::Action(action) => on_tray(action),
+                        HelperEvent::Ready => {
+                            HELPER.with(|slot| slot.borrow().as_ref().map(|h| h.worked()));
+                        }
+                        HelperEvent::Gone => {
+                            let helper = HELPER.with(|slot| slot.borrow().clone());
+                            if let Some(helper) = helper {
+                                helper.ended();
+                                if !helper.usable() {
+                                    panel_unavailable(&shared, &tray);
+                                }
+                            }
+                        }
+                    }
+                }));
+                HELPER.with(|slot| *slot.borrow_mut() = Some(helper));
+            }
+            *tray_slot.borrow_mut() = Tray::start(
+                |action| {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        let on_tray = TRAY_ACTION.with(|slot| slot.borrow().clone());
+                        if let Some(on_tray) = on_tray {
+                            on_tray(action);
+                        }
+                    });
+                },
+                crate::panel_helper::menu_on_click(),
+            );
+            refresh();
         });
     }
 
@@ -2340,7 +2393,16 @@ thread_local! {
     /// The tray panel, which only the main thread may touch.
     static PANEL: std::cell::RefCell<Option<Rc<crate::panel::Panel>>> =
         const { std::cell::RefCell::new(None) };
+    /// On Linux with Wayland, the process that draws the panel instead.
+    static HELPER: std::cell::RefCell<Option<Rc<crate::panel_helper::Helper>>> =
+        const { std::cell::RefCell::new(None) };
+    /// What a tray choice does, on the main thread.
+    static TRAY_ACTION: std::cell::RefCell<Option<OnTray>> =
+        const { std::cell::RefCell::new(None) };
 }
+
+/// What a tray choice does.
+type OnTray = Rc<dyn Fn(TrayAction)>;
 
 /// Fills the tray panel from the view.
 fn apply_panel(panel: &TrayPanel, view: &View, old: &View) {
@@ -2355,12 +2417,45 @@ fn apply_panel(panel: &TrayPanel, view: &View, old: &View) {
         panel.set_rows(model(&view.panel_rows));
     }
     if view.update_tray != old.update_tray {
-        let title = view
-            .update_tray
-            .strip_prefix("Update to version ")
-            .map_or_else(String::new, |version| format!("Version {version} is ready"));
-        panel.set_update_title(title.into());
+        panel.set_update_title(update_title(view).into());
     }
+}
+
+/// The panel's line about an update, empty when there is none.
+fn update_title(view: &View) -> String {
+    view.update_tray
+        .strip_prefix("Update to version ")
+        .map_or_else(String::new, |version| format!("Version {version} is ready"))
+}
+
+/// What the panel drawn by the Linux helper shows.
+fn panel_state(view: &View) -> crate::panel_helper::PanelState {
+    crate::panel_helper::PanelState {
+        scheme: 0,
+        sharing: view.sharing,
+        heading: view.heading.to_string(),
+        detail: view.heading_detail.to_string(),
+        update_title: update_title(view),
+        rows: view
+            .panel_rows
+            .iter()
+            .map(|row| (row.name.to_string(), row.state.to_string()))
+            .collect(),
+    }
+}
+
+/// The panel can't be shown beside the icon here, so a click opens the menu,
+/// which has the same choices.
+fn panel_unavailable(shared: &Shared, tray: &std::cell::RefCell<Option<Tray>>) {
+    #[cfg(target_os = "linux")]
+    if let Some(tray) = tray.borrow().as_ref() {
+        tray.use_menu_on_click();
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = tray;
+    shared
+        .log()
+        .write("the tray panel couldn't be shown, so a click on the icon now opens the menu");
 }
 
 /// Connects the tray panel's buttons.

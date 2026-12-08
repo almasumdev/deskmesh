@@ -114,10 +114,28 @@ impl Panel {
 /// screen, as in the macOS menu bar, and above it otherwise, as on the Windows
 /// taskbar. Always inside the screen the icon is on.
 fn place(panel: &TrayPanel, spot: IconSpot) {
+    let window = panel.window();
+    // Where the desktop doesn't say, the icon is taken to be at the top right
+    // of the main screen, where Linux desktops put the tray.
+    let spot = spot.or_else(|| {
+        window
+            .with_winit_window(|window| {
+                window.primary_monitor().map(|m| {
+                    let (at, size) = (m.position(), m.size());
+                    let bar = 32.0 * m.scale_factor();
+                    (
+                        f64::from(at.x) + f64::from(size.width) - bar,
+                        f64::from(at.y),
+                        bar,
+                        bar,
+                    )
+                })
+            })
+            .flatten()
+    });
     let Some((x, y, width, height)) = spot else {
         return;
     };
-    let window = panel.window();
     let size = window.size();
     let (panel_width, panel_height) = (f64::from(size.width), f64::from(size.height));
     let gap = GAP * f64::from(window.scale_factor());

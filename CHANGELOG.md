@@ -2,6 +2,13 @@
 
 All notable changes to DeskMesh. Versions follow [semantic versioning](https://semver.org) while in 0.x: a new minor version may need every computer updated, and a patch version never does.
 
+## 0.1.21 (9 December 2026)
+
+DeskMesh stays in memory.
+
+- **No waiting on swap.** On a computer short of memory, the system moved most of DeskMesh out of RAM while it rested, and the pointer stalled each time it was fetched back. DeskMesh now keeps the memory it uses in RAM: on macOS it locks its own pages, on Windows it keeps 128 MB set aside and runs above normal priority, and on Linux it locks everything where the system allows it. It needs about 120 MB. The log says what was held.
+- Works with 0.1.14 and newer (protocol 11, compatible with 9).
+
 ## 0.1.20 (9 December 2026)
 
 No more stuck Control on the Mac.

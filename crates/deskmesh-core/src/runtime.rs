@@ -19,7 +19,9 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::MissedTickBehavior;
 
 use crate::clipboard_sync;
-use crate::engine::{Action, Engine, Inject, LocalInput, Mode, Os, PeerInfo};
+use crate::engine::{
+    Action, Engine, Inject, LocalInput, Mode, Os, PeerInfo, units_per_logical_by_size,
+};
 
 /// While forwarding, a heartbeat goes out whenever the pointer has been
 /// still this long, so Wi-Fi radios stay awake and motion stays smooth.
@@ -64,6 +66,10 @@ const HELD_CHECK_AFTER: Duration = Duration::from_secs(1);
 const STRAY_INPUT_FOR: Duration = Duration::from_secs(1);
 /// Movement this far apart isn't one run of stray input.
 const STRAY_INPUT_GAP: Duration = Duration::from_millis(500);
+
+/// A heartbeat tick this long after the one before means this computer itself
+/// was held up: too busy, or waiting for memory.
+const HELD_UP: Duration = Duration::from_millis(60);
 /// How often to check whether the screens have changed.
 const SCREENS_CHECK: Duration = Duration::from_secs(2);
 
@@ -155,11 +161,15 @@ impl Kvm {
         events: mpsc::UnboundedReceiver<NodeEvent>,
         options: KvmOptions,
     ) -> Result<(Self, mpsc::UnboundedReceiver<KvmEvent>), PlatformError> {
-        let mut engine = Engine::new(Os::from_name(platform::os_name()), current_screens()?);
+        let screens = current_screens()?;
+        let about_screens = describe_screens(&screens);
+        let mut engine = Engine::new(Os::from_name(platform::os_name()), screens.0.clone());
+        engine.set_screens_by_size(screens.0, screens.1);
         let edges: Vec<Edge> = options.layout.keys().copied().collect();
         engine.set_layout(options.layout);
         engine.set_edge_delay(options.edge_delay, platform::reports_only_edge_arrivals());
         engine.set_reverse_scroll(options.reverse_scroll);
+        // Only used when a pause at edges is chosen: see the engine.
         engine.set_arrival_guard(options.arrival_guard);
         engine.set_jump_order(node.peers().iter().map(|p| p.id).collect());
 
@@ -187,6 +197,7 @@ impl Kvm {
             .map_err(|e| PlatformError::Os(format!("could not start the input thread: {e}")))?;
 
         let (out, out_rx) = mpsc::unbounded_channel();
+        let _ = out.send(KvmEvent::Log(about_screens));
         let (commands, commands_rx) = mpsc::unbounded_channel();
         let (changes_tx, clip_changes) = mpsc::unbounded_channel();
         let clipboard = if options.clipboard {
@@ -223,6 +234,8 @@ impl Kvm {
             stray: None,
             was_blocked: false,
             input_lost_checks: 0,
+            last_beat: Instant::now(),
+            held_up: None,
             edges,
             engine,
             node,
@@ -356,18 +369,78 @@ fn blocks_control(obstacle: Option<Obstacle>) -> bool {
     )
 }
 
-fn current_screens() -> Result<Vec<Screen>, PlatformError> {
+/// Reports the screens whenever they change. Asking the system can take a
+/// while when it is busy, and everything the pointer does waits on the loop
+/// that would otherwise ask, so a thread of its own asks.
+fn watch_screens() -> mpsc::UnboundedReceiver<Screens> {
+    let (changed, changes) = mpsc::unbounded_channel();
+    // Each check on Wayland would open a session with the desktop.
+    if platform::reports_only_edge_arrivals() {
+        return changes;
+    }
+    let _ = std::thread::Builder::new()
+        .name("deskmesh-screens".into())
+        .spawn(move || {
+            platform::deprioritize_this_thread();
+            let mut known = current_screens().ok();
+            while !changed.is_closed() {
+                std::thread::sleep(SCREENS_CHECK);
+                if let Ok(now) = current_screens()
+                    && known.as_ref() != Some(&now)
+                {
+                    known = Some(now.clone());
+                    let _ = changed.send(now);
+                }
+            }
+        });
+    changes
+}
+
+/// The screens, and how many desktop units make a logical unit on each one
+/// whose real size is known.
+type Screens = (Vec<Screen>, Vec<Option<f64>>);
+
+fn current_screens() -> Result<Screens, PlatformError> {
     Ok(platform::screens()?
         .into_iter()
-        .map(|s| Screen {
-            x: s.x,
-            y: s.y,
-            width: s.width,
-            height: s.height,
-            scale: s.scale,
-            primary: s.primary,
+        .map(|s| {
+            let by_size = s
+                .width_mm
+                .and_then(|mm| units_per_logical_by_size(s.width, mm));
+            let screen = Screen {
+                x: s.x,
+                y: s.y,
+                width: s.width,
+                height: s.height,
+                scale: s.scale,
+                primary: s.primary,
+            };
+            (screen, by_size)
         })
-        .collect())
+        .unzip())
+}
+
+/// A line for the log about how movement is matched on each screen.
+fn describe_screens((screens, by_size): &Screens) -> String {
+    let each: Vec<String> = screens
+        .iter()
+        .zip(by_size)
+        .map(|(screen, by_size)| match by_size {
+            Some(units) => format!(
+                "{:.0}x{:.0} matched by its real size ({:.0} mm wide)",
+                screen.width,
+                screen.height,
+                screen.width / units / 96.0 * 25.4
+            ),
+            None => format!(
+                "{:.0}x{:.0} matched by its scaling ({:.0}%), real size not known",
+                screen.width,
+                screen.height,
+                screen.scale * 100.0
+            ),
+        })
+        .collect();
+    format!("screens: {}", each.join("; "))
 }
 
 fn local_input(raw: RawEvent) -> LocalInput {
@@ -407,6 +480,8 @@ fn to_platform(button: Button) -> MouseButton {
 /// Injection runs on its own thread: the OS handles are not shareable, and
 /// a slow injection must never hold up the network.
 fn inject_loop(commands: std::sync::mpsc::Receiver<Inject>) {
+    // The pointer must keep moving however busy the computer is.
+    platform::prioritize_this_thread();
     let Ok(mut injector) = Injector::new() else {
         return;
     };
@@ -456,6 +531,10 @@ fn inject_loop(commands: std::sync::mpsc::Receiver<Inject>) {
             Some(Inject::Key(code, pressed)) => injector.key(code, pressed),
             Some(Inject::PressTime(millis)) => {
                 injector.press_time(millis);
+                Ok(())
+            }
+            Some(Inject::Warm) => {
+                injector.warm();
                 Ok(())
             }
             Some(Inject::ReleaseAll) => {
@@ -564,6 +643,10 @@ struct Parts {
     was_blocked: bool,
     /// How many checks in a row found forwarded input no longer arriving.
     input_lost_checks: u8,
+    /// When the last heartbeat tick came.
+    last_beat: Instant,
+    /// The last tick that came late: when, and how long after the one before.
+    held_up: Option<(Instant, Duration)>,
     /// The edges that lead to another computer.
     edges: Vec<Edge>,
     engine: Engine,
@@ -592,9 +675,7 @@ impl Parts {
         let mut obstacle_check = tokio::time::interval(OBSTACLE_CHECK);
         obstacle_check.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut notice: Option<&'static str> = None;
-        let mut screens_check = tokio::time::interval(SCREENS_CHECK);
-        screens_check.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        let mut screens = current_screens().ok();
+        let mut screens = watch_screens();
         loop {
             let actions = tokio::select! {
                 Some((input, physical)) = self.input.recv() => {
@@ -631,17 +712,13 @@ impl Parts {
                     }
                     self.on_obstacle_check(obstacle)
                 }
-                // Each check on Wayland would open a session with the desktop.
-                _ = screens_check.tick(), if !platform::reports_only_edge_arrivals() => {
-                    if let Ok(now) = current_screens()
-                        && screens.as_ref() != Some(&now)
-                    {
-                        self.engine.set_screens(now.clone());
-                        screens = Some(now);
-                    }
+                Some(now) = screens.recv() => {
+                    let _ = self.out.send(KvmEvent::Log(describe_screens(&now)));
+                    self.engine.set_screens_by_size(now.0, now.1);
                     Vec::new()
                 }
                 _ = heartbeat.tick() => {
+                    self.note_beat();
                     if answer_due.is_some_and(|due| Instant::now() >= due) {
                         answer_due = None;
                         self.engine.answer_timed_out()
@@ -776,6 +853,11 @@ impl Parts {
                     self.stray = None;
                 } else if course.is_some() && self.stray_input_from(id) {
                     return self.engine.not_controlled_by(id);
+                } else if course.is_none() && self.engine.mode() == Mode::Local {
+                    // A pointer is nearing this computer from that one. After a
+                    // long rest the system has put the input thread's memory
+                    // away, and the first movement would wait for it.
+                    let _ = self.inject.send(Inject::Warm);
                 }
                 self.note_motion_gap();
                 self.engine.on_motion_along(id, motion, course)
@@ -887,6 +969,9 @@ impl Parts {
         let seq = self.clip_seq.fetch_add(1, Ordering::Relaxed);
         let latest = Arc::clone(&self.clip_latest);
         tokio::task::spawn_blocking(move || {
+            // Packing a big image is slow work that must not compete with the
+            // pointer.
+            platform::deprioritize_this_thread();
             let Some(data) = clipboard_sync::encode(&content) else {
                 let _ = out.send(KvmEvent::Log(format!("copy could not be encoded: {kind}")));
                 return;
@@ -960,6 +1045,7 @@ impl Parts {
         let out = self.out.clone();
         let seen = Arc::clone(&self.clip_seen);
         tokio::task::spawn_blocking(move || {
+            platform::deprioritize_this_thread();
             let Some((seq, body)) = clipboard_sync::unframe(&data) else {
                 return;
             };
@@ -1140,9 +1226,56 @@ impl Parts {
             && gap >= NETWORK_STALL
         {
             let _ = self.out.send(KvmEvent::Log(format!(
-                "network stall: no pointer data for {} ms",
-                gap.as_millis()
+                "network stall: no pointer data for {} ms{}",
+                gap.as_millis(),
+                self.why_it_stalled(now)
             )));
+        }
+    }
+
+    /// Notes a heartbeat tick. They come every 20 ms whatever the network does,
+    /// so one that comes late means this computer itself was held up.
+    fn note_beat(&mut self) {
+        let now = Instant::now();
+        let gap = now.duration_since(self.last_beat);
+        self.last_beat = now;
+        if gap >= HELD_UP {
+            self.held_up = Some((now, gap));
+        }
+    }
+
+    /// What can be told about a stall from here: whether this computer was held
+    /// up itself, whether it is short of memory, and how the link is doing.
+    /// A stall with none of these is the network or the other computer.
+    fn why_it_stalled(&self, now: Instant) -> String {
+        let mut found = Vec::new();
+        // The late tick may not have had its turn yet, so both are looked at.
+        let waiting = now.duration_since(self.last_beat);
+        let late = self
+            .held_up
+            .filter(|(at, _)| now.duration_since(*at) < HELD_UP)
+            .map_or(waiting, |(_, gap)| gap.max(waiting));
+        if late >= HELD_UP {
+            found.push(format!(
+                "this computer was held up for {} ms itself",
+                late.as_millis()
+            ));
+        }
+        if let Some(level) = platform::memory_pressure() {
+            found.push(format!("memory is {level}"));
+        }
+        if let Mode::Receiving(peer) = self.engine.mode()
+            && let Some((round_trip, lost)) = self.node.link_quality(&peer)
+        {
+            found.push(format!(
+                "round trip {} ms, {lost} packets lost so far",
+                round_trip.as_millis()
+            ));
+        }
+        if found.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", found.join("; "))
         }
     }
 
@@ -1173,6 +1306,7 @@ impl Parts {
             Action::Block(on) => {
                 self.capture.set_swallow(on);
             }
+            Action::LandAt(x, y) => self.capture.land_at(x, y),
             Action::HidePointer(on) => self.capture.set_pointer_hidden(on),
             Action::ModeChanged(mode) => {
                 // Time spent not being controlled is not a network stall.

@@ -60,6 +60,17 @@ fn cross_right(engine: &mut Engine) -> Vec<Action> {
 
 /// Pushes on into the right edge the way a hand does, a few small movements, as
 /// the edge just come back through takes a little pushing.
+/// A real pointer gets to the edge by moving there, and a report that doesn't
+/// follow from the one before it doesn't cross.
+fn move_near_the_right_edge(engine: &mut Engine, from: f64) {
+    engine.on_local(LocalInput::Motion {
+        x: 2554.0,
+        y: 720.0,
+        dx: 2554.0 - from,
+        dy: 0.0,
+    });
+}
+
 fn push_on_right(engine: &mut Engine) -> Vec<Action> {
     let mut all = Vec::new();
     for _ in 0..4 {
@@ -264,10 +275,13 @@ fn motion_moves_the_pointer_and_leaving_through_the_entry_edge_hands_back() {
     );
     assert!(matches!(
         sent(&back)[..],
-        [Session::Exited {
-            edge: Edge::Left,
-            ..
-        }]
+        [
+            Session::Overshoot { .. },
+            Session::Exited {
+                edge: Edge::Left,
+                ..
+            }
+        ]
     ));
     assert!(back.contains(&Action::Inject(Inject::ReleaseAll)));
     assert_eq!(engine.mode(), Mode::Local);
@@ -613,7 +627,10 @@ fn a_small_reversal_after_crossing_does_not_hand_back() {
         },
     );
     assert_eq!(engine.mode(), Mode::Local);
-    assert!(matches!(sent(&back)[..], [Session::Exited { .. }]));
+    assert!(matches!(
+        sent(&back)[..],
+        [Session::Overshoot { .. }, Session::Exited { .. }]
+    ));
 }
 
 #[test]
@@ -773,9 +790,10 @@ fn a_refusal_gives_the_pointer_back_and_stops_retrying_until_it_moves_away() {
     engine.on_local(LocalInput::Motion {
         x: 1000.0,
         y: 720.0,
-        dx: -5.0,
+        dx: 1000.0 - 2559.0,
         dy: 0.0,
     });
+    move_near_the_right_edge(&mut engine, 1000.0);
     assert!(
         !cross_right(&mut engine).is_empty(),
         "coming back to the edge does"
@@ -919,7 +937,7 @@ fn past_the_far_edge_it_asks_the_controller_to_carry_on() {
     let actions = engine.on_motion(pc, motion(1, 3000.0));
     assert!(matches!(
         sent(&actions)[..],
-        [Session::Onward { to, edge: Edge::Left, .. }] if *to == laptop.to_hex()
+        [Session::Overshoot { .. }, Session::Onward { to, edge: Edge::Left, .. }] if *to == laptop.to_hex()
     ));
     assert_eq!(engine.mode(), Mode::Receiving(pc), "until told to leave");
 
@@ -934,7 +952,10 @@ fn past_the_far_edge_it_asks_the_controller_to_carry_on() {
 fn past_the_edge_towards_the_controller_it_goes_home() {
     let (mut engine, pc, _) = mac_between_pc_and_laptop();
     let actions = engine.on_motion(pc, motion(1, -3000.0));
-    assert!(matches!(sent(&actions)[..], [Session::Exited { .. }]));
+    assert!(matches!(
+        sent(&actions)[..],
+        [Session::Overshoot { .. }, Session::Exited { .. }]
+    ));
     assert_eq!(engine.mode(), Mode::Local);
 }
 
@@ -954,7 +975,7 @@ fn entered_from_one_side_it_can_go_back_to_a_computer_that_is_not_the_controller
     let actions = engine.on_motion(far_away, motion(1, 3000.0));
     assert!(matches!(
         sent(&actions)[..],
-        [Session::Onward { to, .. }] if *to == laptop.to_hex()
+        [Session::Overshoot { .. }, Session::Onward { to, .. }] if *to == laptop.to_hex()
     ));
 }
 
@@ -1044,7 +1065,10 @@ fn dragging_past_an_edge_while_controlled_stays_here() {
         },
     );
     let actions = engine.on_motion(pc, motion(3, -3000.0));
-    assert!(matches!(sent(&actions)[..], [Session::Exited { .. }]));
+    assert!(matches!(
+        sent(&actions)[..],
+        [Session::Overshoot { .. }, Session::Exited { .. }]
+    ));
 }
 
 #[test]
@@ -1483,13 +1507,14 @@ fn a_jump_from_idle_needs_an_edge_where_only_edges_are_reported() {
     assert_eq!(engine.mode(), Mode::Sending(mac));
 }
 
+/// Seen on a real PC: back from the computer on one side, and on the computer on
+/// the other side a moment later, off a report made before the pointer landed.
 #[test]
-fn coming_back_cant_carry_straight_on_to_the_computer_on_the_other_side() {
+fn a_report_from_before_the_pointer_landed_cannot_cross_the_other_edge() {
     let (mut engine, mac) = windows_with_mac_right();
     let laptop = id("laptop");
     engine.peer_connected(laptop, peer(Os::Linux));
     engine.set_layout(HashMap::from([(Edge::Right, mac), (Edge::Left, laptop)]));
-    engine.set_arrival_guard(ARRIVAL_GUARD);
     cross_right(&mut engine);
     engine.on_session(mac, Session::Entered);
     engine.on_session(
@@ -1500,13 +1525,101 @@ fn coming_back_cant_carry_straight_on_to_the_computer_on_the_other_side() {
         },
     );
     assert_eq!(engine.mode(), Mode::Local);
+    // The pointer landed at the right edge. It can't be at the left one.
     engine.on_local(LocalInput::Motion {
         x: 0.0,
         y: 720.0,
         dx: -5.0,
         dy: 0.0,
     });
-    assert_eq!(engine.mode(), Mode::Local, "too soon after arriving");
+    assert_eq!(engine.mode(), Mode::Local, "out of date");
+    // Once it really is there, it crosses.
+    engine.on_local(LocalInput::Motion {
+        x: -4.0,
+        y: 720.0,
+        dx: -4.0,
+        dy: 0.0,
+    });
+    assert_eq!(engine.mode(), Mode::Sending(laptop));
+}
+
+/// With no pause at edges chosen, the screens are one surface: nothing holds the
+/// pointer on the screen it just reached.
+#[test]
+fn the_pointer_can_go_straight_back_with_no_wait() {
+    let (mut engine, pc) = mac_controlled_by_windows();
+    engine.set_arrival_guard(ARRIVAL_GUARD);
+    // In at 1 from the left edge, and straight back by 40.
+    let back = engine.on_motion(pc, motion(1, -40.0));
+    let [Session::Overshoot { past }, Session::Exited { .. }] = sent(&back)[..] else {
+        panic!("{back:?}");
+    };
+    assert_eq!(*past, 39.0, "and all of it is carried over");
+}
+
+/// The push it takes to go straight back holds the pointer at the edge, but none
+/// of it is lost: undone, the pointer hasn't moved, and carried through, it goes
+/// that much further on the other side.
+#[test]
+fn the_push_to_go_back_costs_no_movement() {
+    let (mut engine, pc) = mac_controlled_by_windows();
+    let start = engine.status().pointer;
+    // 8 back against the edge it came through, then 8 forward again.
+    assert_eq!(
+        moved_to(&engine.on_motion(pc, motion(1, -9.0))),
+        Some((0.0, start.1))
+    );
+    let forward = engine.on_motion(pc, motion(2, 8.0));
+    assert_eq!(moved_to(&forward), Some((0.0, start.1)), "still owed");
+    let on = engine.on_motion(pc, motion(3, 5.0));
+    assert_eq!(
+        moved_to(&on),
+        Some((5.0, start.1)),
+        "exactly where the hand is"
+    );
+
+    let (mut engine, pc) = mac_controlled_by_windows();
+    engine.on_motion(pc, motion(1, -9.0));
+    let out = engine.on_motion(pc, motion(2, -9.0));
+    let [Session::Overshoot { past }, Session::Exited { .. }] = sent(&out)[..] else {
+        panic!("{out:?}");
+    };
+    assert_eq!(
+        *past, 17.0,
+        "the 8 it was held for, and the 9 that took it out"
+    );
+}
+
+/// The same on the computer with the mouse: the push needed to cross again right
+/// after coming home goes across with the pointer.
+#[test]
+fn the_push_to_cross_again_is_carried_across() {
+    let (mut engine, mac) = windows_with_mac_right();
+    cross_right(&mut engine);
+    engine.on_session(mac, Session::Entered);
+    engine.on_session(
+        mac,
+        Session::Exited {
+            edge: Edge::Left,
+            position: 0.5,
+        },
+    );
+    let push = |engine: &mut Engine| {
+        engine.on_local(LocalInput::Motion {
+            x: 2565.0,
+            y: 720.0,
+            dx: 6.0,
+            dy: 0.0,
+        })
+    };
+    assert!(push(&mut engine).is_empty(), "6 of the 12 it takes");
+    let across = push(&mut engine);
+    let carried = across.iter().find_map(|a| match a {
+        Action::Motion(_, motion) => Some(motion.dx),
+        _ => None,
+    });
+    // 6 held back and 5 past the edge pixel, at 125%.
+    assert_eq!(carried, Some(11.0 / 1.25), "{across:?}");
 }
 
 // ------------------------------------------------ smooth, exact crossings
@@ -1642,7 +1755,10 @@ fn the_pointer_lands_at_the_edge_but_a_small_reversal_stays() {
     assert_eq!(engine.mode(), Mode::Receiving(pc));
     // ...but meaning to go back does.
     let back = engine.on_motion(pc, motion(2, -15.0));
-    assert!(matches!(sent(&back)[..], [Session::Exited { .. }]));
+    assert!(matches!(
+        sent(&back)[..],
+        [Session::Overshoot { .. }, Session::Exited { .. }]
+    ));
 }
 
 #[test]
@@ -1651,7 +1767,10 @@ fn far_from_the_entry_edge_it_is_an_ordinary_edge_again() {
     engine.on_motion(pc, motion(1, 40.0));
     let back = engine.on_motion(pc, motion(2, -45.0));
     assert!(
-        matches!(sent(&back)[..], [Session::Exited { .. }]),
+        matches!(
+            sent(&back)[..],
+            [Session::Overshoot { .. }, Session::Exited { .. }]
+        ),
         "no extra push needed: {back:?}"
     );
 }
@@ -1705,6 +1824,7 @@ fn the_computer_beyond_a_nearby_edge_is_woken() {
         dy: 0.0,
     });
     assert_eq!(engine.approaching(), Some(mac));
+    move_near_the_right_edge(&mut engine, 2450.0);
     cross_right(&mut engine);
     assert_eq!(engine.approaching(), None, "already there");
 }
@@ -1964,4 +2084,228 @@ fn a_computer_that_cannot_take_input_gives_the_pointer_back() {
 fn a_controller_in_control_is_not_told_otherwise() {
     let (engine, pc) = mac_controlled_by_windows();
     assert!(engine.not_controlled_by(pc).is_empty());
+}
+
+/// Leaving a controlled computer used to drop whatever movement went past its
+/// edge: the pointer always landed right at the edge of the next screen, however
+/// fast the hand was going. On one Mac's log that was 46 units on a typical
+/// crossing.
+#[test]
+fn movement_past_the_edge_is_reported_on_the_way_out() {
+    let (mut engine, pc) = mac_controlled_by_windows();
+    // In at 1 unit from the left edge, then 40 right, then 71 left: 30 past.
+    engine.on_motion(pc, motion(1, 40.0));
+    let out = engine.on_motion(pc, motion(2, -71.0));
+    let [Session::Overshoot { past }, Session::Exited { .. }] = sent(&out)[..] else {
+        panic!("{out:?}");
+    };
+    assert_eq!(*past, 30.0);
+}
+
+#[test]
+fn the_pointer_carries_on_at_home_by_what_went_past_the_other_edge() {
+    let (mut engine, mac) = windows_with_mac_right();
+    cross_right(&mut engine);
+    engine.on_session(mac, Session::Entered);
+    engine.on_session(mac, Session::Overshoot { past: 40.0 });
+    let home = engine.on_session(
+        mac,
+        Session::Exited {
+            edge: Edge::Left,
+            position: 0.5,
+        },
+    );
+    // 40 logical units are 50 of this screen's pixels at 125%, on top of the
+    // 1 it always lands inside the edge.
+    let landed = home.iter().find_map(|a| match a {
+        Action::Inject(Inject::MoveTo(x, _)) => Some(*x),
+        _ => None,
+    });
+    assert_eq!(landed, Some(2559.0 - 1.0 - 50.0), "{home:?}");
+    assert_eq!(engine.status().pointer.0, 2508.0);
+}
+
+#[test]
+fn nothing_is_carried_from_an_earlier_visit() {
+    let (mut engine, mac) = windows_with_mac_right();
+    cross_right(&mut engine);
+    engine.on_session(mac, Session::Entered);
+    engine.on_session(mac, Session::Overshoot { past: 40.0 });
+    // It never left: someone used that computer's own mouse.
+    engine.on_session(mac, Session::Takeover);
+    push_on_right(&mut engine);
+    assert_eq!(engine.mode(), Mode::Sending(mac));
+    engine.on_session(mac, Session::Entered);
+    let home = engine.on_session(
+        mac,
+        Session::Exited {
+            edge: Edge::Left,
+            position: 0.5,
+        },
+    );
+    assert!(
+        home.contains(&Action::Inject(Inject::MoveTo(2558.0, 719.5))),
+        "{home:?}"
+    );
+}
+
+#[test]
+fn a_wild_overshoot_is_kept_within_reason() {
+    let (mut engine, mac) = windows_with_mac_right();
+    cross_right(&mut engine);
+    engine.on_session(mac, Session::Entered);
+    engine.on_session(mac, Session::Overshoot { past: f32::NAN });
+    engine.on_session(mac, Session::Overshoot { past: 1.0e9 });
+    let home = engine.on_session(
+        mac,
+        Session::Exited {
+            edge: Edge::Left,
+            position: 0.5,
+        },
+    );
+    // No further than 400 logical units: 500 pixels here.
+    assert!(
+        home.contains(&Action::Inject(Inject::MoveTo(2058.0, 719.5))),
+        "{home:?}"
+    );
+}
+
+/// The pointer is put where it lands while still hidden, and shown after. The
+/// other way round it showed up in the middle of the screen first.
+#[test]
+fn the_pointer_is_placed_before_it_is_shown_again() {
+    let (mut engine, mac) = windows_with_mac_right();
+    cross_right(&mut engine);
+    engine.on_session(mac, Session::Entered);
+    let home = engine.on_session(
+        mac,
+        Session::Exited {
+            edge: Edge::Left,
+            position: 0.5,
+        },
+    );
+    let placed = home
+        .iter()
+        .position(|a| matches!(a, Action::LandAt(..)))
+        .expect("placed");
+    let shown = home
+        .iter()
+        .position(|a| *a == Action::Block(false))
+        .expect("shown");
+    assert!(placed < shown, "{home:?}");
+    assert!(home.contains(&Action::LandAt(2558.0, 719.5)), "{home:?}");
+}
+
+/// Windows reports where a movement tried to take the pointer, which at an edge
+/// is past it. The place reported before can be past the edge too, and must not
+/// be counted again.
+#[test]
+fn a_push_already_past_the_edge_is_not_counted_twice() {
+    let (mut engine, _) = windows_with_mac_right();
+    // Held back by a drag, with the report 21 past the edge.
+    engine.on_local(LocalInput::Button {
+        button: Button::Left,
+        pressed: true,
+    });
+    engine.on_local(LocalInput::Motion {
+        x: 2580.0,
+        y: 720.0,
+        dx: 30.0,
+        dy: 0.0,
+    });
+    engine.on_local(LocalInput::Button {
+        button: Button::Left,
+        pressed: false,
+    });
+    // Then 5 more: 4 past the edge pixel, which is 3.2 logical units at 125%.
+    let actions = engine.on_local(LocalInput::Motion {
+        x: 2564.0,
+        y: 720.0,
+        dx: 5.0,
+        dy: 0.0,
+    });
+    let carried = actions.iter().find_map(|a| match a {
+        Action::Motion(_, motion) => Some(motion.dx),
+        _ => None,
+    });
+    assert_eq!(carried, Some(3.2), "{actions:?}");
+}
+
+/// A 27 inch screen 2560 across and a 24 inch one 1920 across, side by side.
+/// The same hand movement has to cover the same distance on both, as it would
+/// on one screen. By scaling alone, both at 100%, the pointer went 19% further
+/// across the wider-pixelled one.
+#[test]
+fn movement_covers_the_same_real_distance_on_every_screen() {
+    let pc_units = units_per_logical_by_size(2560.0, 597.0).unwrap();
+    let mac_units = units_per_logical_by_size(1920.0, 531.0).unwrap();
+
+    let mac = id("mac");
+    let pc_screen = screen(2560.0, 1440.0, 1.0);
+    let mut pc = Engine::new(Os::Windows, vec![pc_screen.clone()]);
+    pc.set_screens_by_size(vec![pc_screen], vec![Some(pc_units)]);
+    pc.set_layout(HashMap::from([(Edge::Right, mac)]));
+    pc.peer_connected(mac, peer(Os::Mac));
+    cross_right(&mut pc);
+    pc.on_session(mac, Session::Entered);
+    // 1000 of the PC's pixels: 233 mm of its screen.
+    let sent = pc.on_local(LocalInput::Motion {
+        x: 1280.0,
+        y: 720.0,
+        dx: 1000.0,
+        dy: 0.0,
+    });
+    let logical = sent
+        .iter()
+        .find_map(|a| match a {
+            Action::Motion(_, motion) => Some(f64::from(motion.dx)),
+            _ => None,
+        })
+        .unwrap();
+
+    let pc_id = id("pc");
+    let mac_screen = screen(1920.0, 1080.0, 1.0);
+    let mut controlled = Engine::new(Os::Mac, vec![mac_screen.clone()]);
+    controlled.set_screens_by_size(vec![mac_screen], vec![Some(mac_units)]);
+    controlled.peer_connected(pc_id, peer(Os::Windows));
+    controlled.on_session(
+        pc_id,
+        Session::Enter {
+            edge: Edge::Left,
+            position: 0.5,
+            held: vec![],
+        },
+    );
+    let start = controlled.status().pointer.0;
+    controlled.on_motion(pc_id, motion(1, logical as f32));
+    let moved = controlled.status().pointer.0 - start;
+
+    let mm_on_pc = 1000.0 / 2560.0 * 597.0;
+    let mm_on_mac = moved / 1920.0 * 531.0;
+    assert!(
+        (mm_on_pc - mm_on_mac).abs() < 0.5,
+        "{mm_on_pc:.1} mm on the PC, {mm_on_mac:.1} mm on the Mac"
+    );
+}
+
+#[test]
+fn a_screen_of_unknown_size_is_matched_by_its_scaling() {
+    let (mut engine, mac) = windows_with_mac_right();
+    let screens = vec![screen(2560.0, 1440.0, 1.25)];
+    engine.set_screens_by_size(screens, vec![None]);
+    cross_right(&mut engine);
+    engine.on_session(mac, Session::Entered);
+    let sent = engine.on_local(LocalInput::Motion {
+        x: 1280.0,
+        y: 720.0,
+        dx: 100.0,
+        dy: 0.0,
+    });
+    assert!(
+        sent.iter()
+            .any(|a| matches!(a, Action::Motion(_, motion) if motion.dx == 80.0)),
+        "{sent:?}"
+    );
+    assert_eq!(units_per_logical_by_size(1920.0, 0.0), None, "no size");
+    assert_eq!(units_per_logical_by_size(1920.0, 16.0), None, "nonsense");
 }

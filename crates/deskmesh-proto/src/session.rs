@@ -44,6 +44,9 @@ pub struct LayoutPlace {
     pub row: i32,
 }
 
+// New messages go at the end, and none is ever moved or removed: each travels
+// as its place in this list, so anything else changes what every later message
+// means to a version that doesn't have the change.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Session {
     /// Controller → target: you are now being controlled. The pointer comes
@@ -138,6 +141,14 @@ pub enum Session {
     ClipboardStatusRequest,
     ClipboardStatus {
         summary: String,
+    },
+    /// Target → controller, just before [`Session::Exited`] or
+    /// [`Session::Onward`]: how far past the edge the movement that took the
+    /// pointer out went, in logical units. The pointer carries on by that much
+    /// where it lands, so leaving a computer loses no movement, the same as
+    /// entering one.
+    Overshoot {
+        past: f32,
     },
 }
 
@@ -279,6 +290,47 @@ impl Motion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each message travels as its place in the list. 0.1.14 put a new one in
+    /// the middle, which made scrolling from 0.1.13 mean something else.
+    #[test]
+    fn every_message_keeps_its_place() {
+        let place = |msg: Session| postcard::to_stdvec(&msg).unwrap()[0];
+        let course = Course {
+            visit: 0,
+            x: 0.0,
+            y: 0.0,
+        };
+        assert_eq!(place(Session::Leave), 2);
+        assert_eq!(place(Session::Entered), 4);
+        assert_eq!(place(Session::Takeover), 7);
+        assert_eq!(
+            place(Session::Key {
+                usage: 0,
+                pressed: true
+            }),
+            10
+        );
+        assert_eq!(
+            place(Session::Button {
+                button: Button::Left,
+                pressed: true
+            }),
+            11
+        );
+        assert_eq!(
+            place(Session::ButtonAt {
+                millis: 0,
+                seq: 0,
+                course
+            }),
+            12
+        );
+        assert_eq!(place(Session::Scroll { dx: 0.0, dy: 0.0 }), 13);
+        assert_eq!(place(Session::StatusRequest), 14);
+        assert_eq!(place(Session::ClipboardStatusRequest), 16);
+        assert_eq!(place(Session::Overshoot { past: 0.0 }), 18);
+    }
 
     #[test]
     fn a_version_that_knows_no_formatting_still_gets_the_text() {

@@ -1579,7 +1579,12 @@ pub fn run(hidden: bool) -> Result<()> {
     if hidden {
         wait_for_the_desktop();
     }
-    let runtime = tokio::runtime::Runtime::new()?;
+    // The network and the engine run on these threads, and the pointer and keys
+    // pass through them. Slow jobs put themselves back behind other work.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .on_thread_start(deskmesh_platform::prioritize_this_thread)
+        .build()?;
     let _guard = runtime.enter();
     deskmesh_platform::stay_responsive();
 

@@ -65,12 +65,22 @@ impl Capture {
 
     pub fn forget_held(&self) {}
 
+    pub fn land_at(&self, _x: f64, _y: f64) {}
+
     pub fn input_lost(&self) -> bool {
         false
     }
 }
 
 pub fn key_is_down(_code: u32) -> Option<bool> {
+    None
+}
+
+pub fn prioritize_this_thread() {}
+
+pub fn deprioritize_this_thread() {}
+
+pub fn memory_pressure() -> Option<&'static str> {
     None
 }
 
@@ -112,4 +122,6 @@ impl Injector {
     pub fn release_all(&mut self) {}
 
     pub fn press_time(&mut self, _millis: u32) {}
+
+    pub fn warm(&mut self) {}
 }

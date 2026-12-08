@@ -83,6 +83,15 @@ pub fn any_button_down() -> Option<bool> {
 
 pub fn restore_cursor() {}
 
+/// Linux only lets privileged programs put a thread ahead of others.
+pub fn prioritize_this_thread() {}
+
+pub fn deprioritize_this_thread() {}
+
+pub fn memory_pressure() -> Option<&'static str> {
+    None
+}
+
 pub fn stay_responsive() {}
 
 /// Linux asks apps to quit with a signal before shutting down, which the app
@@ -137,6 +146,14 @@ impl Capture {
 
     /// X11 reports every key itself, so nothing kept here can go stale.
     pub fn forget_held(&self) {}
+
+    /// Puts the hidden pointer where it will be shown next. On Wayland the
+    /// desktop keeps the pointer where it was handed over.
+    pub fn land_at(&self, x: f64, y: f64) {
+        if let Self::X11(capture) = self {
+            capture.land_at(x, y);
+        }
+    }
 
     /// Whether forwarded input stopped arriving, because the desktop took the
     /// keyboard and mouse back. Only Wayland can do that.
@@ -227,4 +244,7 @@ impl Injector {
 
     /// Linux apps count double clicks themselves.
     pub fn press_time(&mut self, _millis: u32) {}
+
+    /// Nothing here needs getting ready.
+    pub fn warm(&mut self) {}
 }

@@ -51,6 +51,16 @@ impl Os {
     }
 }
 
+/// Desktop units per logical unit on a screen whose real width is known, taking
+/// a logical unit as a 96th of an inch of the picture itself. Movement sent in
+/// those covers the same distance on every screen, whatever its size and
+/// sharpness, as it would across one big screen.
+pub fn units_per_logical_by_size(width_units: f64, width_mm: f64) -> Option<f64> {
+    let per_inch = width_units / (width_mm / 25.4);
+    let units = per_inch / 96.0;
+    (units.is_finite() && (0.25..=8.0).contains(&units)).then_some(units)
+}
+
 /// Input from this computer's own keyboard and mouse. Key codes are native.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum LocalInput {
@@ -71,6 +81,8 @@ pub enum Inject {
     /// When the controller's next button press was made, on its own clock.
     PressTime(u32),
     ReleaseAll,
+    /// Nothing to do but be ready: a pointer is nearing this computer.
+    Warm,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -80,6 +92,9 @@ pub enum Action {
     Inject(Inject),
     /// Block (true) or pass (false) this computer's own input.
     Block(bool),
+    /// Where this computer's hidden pointer has to be before it is shown again,
+    /// so it never appears somewhere else first.
+    LandAt(f64, f64),
     /// Hide this computer's pointer, or show it again. For when the pointer has
     /// moved on and left this one sitting at the edge.
     HidePointer(bool),
@@ -116,6 +131,9 @@ pub struct PeerInfo {
 pub struct Engine {
     os: Os,
     screens: Vec<Screen>,
+    /// Desktop units per logical unit for each of `screens` whose real size is
+    /// known, in the same order.
+    by_size: Vec<Option<f64>>,
     layout: HashMap<Edge, DeviceId>,
     peers: HashMap<DeviceId, PeerInfo>,
     mode: Mode,
@@ -129,6 +147,9 @@ pub struct Engine {
     /// control moves away.
     local_native: HashMap<u16, u32>,
     last_local: (f64, f64),
+    /// Whether `last_local` is where the pointer really is. Not before the first
+    /// report, and not after another computer has been moving it.
+    local_known: bool,
     /// Where the pointer was when control moved away; it comes back here.
     return_to: (f64, f64),
     sending_edge: Edge,
@@ -207,6 +228,9 @@ pub struct Engine {
     entry_slack: Option<(Edge, f64)>,
     /// What button press times sent to other computers are counted from.
     started: Instant,
+    /// How far past its edge the controlled computer says the pointer went as it
+    /// left, in logical units. Used by the message that follows it.
+    carried: Option<f64>,
 }
 
 /// Movement this small on a computer being controlled is ignored, so a
@@ -253,6 +277,16 @@ const COMEBACK_SLACK: f64 = 12.0;
 /// from a mouse doesn't go further; a bigger figure comes from a stale position.
 const MOST_OVERSHOOT: f64 = 64.0;
 
+/// A report this far from where the last one and its own movement put the
+/// pointer is out of date. Systems speed movement up differently from how they
+/// report it, which accounts for less than this.
+const OUT_OF_PLACE: f64 = 64.0;
+
+/// The most movement past an edge carried over when the pointer leaves a
+/// controlled computer. That movement can be several reports in one, after the
+/// network made up for a pause, so it can be longer than one report.
+const MOST_CARRIED: f64 = 400.0;
+
 /// How close to an edge leading to another computer the pointer gets before that
 /// computer is woken up. Wi-Fi and the system there doze between uses, and the
 /// first packets after a pause can take a tenth of a second or more to arrive.
@@ -298,6 +332,7 @@ impl Engine {
         Self {
             os,
             screens,
+            by_size: Vec::new(),
             layout: HashMap::new(),
             peers: HashMap::new(),
             mode: Mode::Local,
@@ -305,6 +340,7 @@ impl Engine {
             last_key_down: None,
             local_native: HashMap::new(),
             last_local: (0.0, 0.0),
+            local_known: false,
             return_to: (0.0, 0.0),
             sending_edge: Edge::Right,
             awaiting_answer: false,
@@ -342,6 +378,7 @@ impl Engine {
             home_slack: None,
             entry_slack: None,
             started: Instant::now(),
+            carried: None,
         }
     }
 
@@ -372,8 +409,16 @@ impl Engine {
         self.reverse_scroll = on;
     }
 
-    pub fn set_screens(&mut self, screens: Vec<Screen>) {
+    /// The screens, and for each one whose real size is known, how many
+    /// desktop units make a logical unit there. Without that, the system's own
+    /// scaling stands in for it.
+    pub fn set_screens_by_size(&mut self, screens: Vec<Screen>, by_size: Vec<Option<f64>>) {
         self.screens = screens;
+        self.by_size = by_size;
+    }
+
+    pub fn set_screens(&mut self, screens: Vec<Screen>) {
+        self.set_screens_by_size(screens, Vec::new());
     }
 
     /// Which peer sits beyond each edge of this computer's desktop.
@@ -708,12 +753,25 @@ impl Engine {
             return Vec::new();
         };
         let before = std::mem::replace(&mut self.last_local, (x, y));
-        self.home_slack = self.slack_left(self.home_slack, (x, y));
+        let known = std::mem::replace(&mut self.local_known, true);
+        // A report that doesn't follow from the place before it is out of date,
+        // such as one made before the pointer was put somewhere else. It says
+        // nothing about where the pointer is now.
+        let fits = !known || self.arrivals_only || self.follows_on(before, (x, y), (dx, dy));
+        if fits {
+            self.home_slack = self.slack_left(self.home_slack, (x, y));
+        }
         let Some((edge, peer)) = self.edge_crossed(x, y, dx, dy) else {
             self.refused.clear();
             self.edge_push = None;
             return Vec::new();
         };
+        if !fits {
+            return Vec::new();
+        }
+        // Pushing already done against the edge just come through. It goes
+        // across with the pointer, so the push costs no movement.
+        let mut pushed = 0.0;
         if let Some((slack_edge, left)) = self.home_slack
             && slack_edge == edge
         {
@@ -722,6 +780,7 @@ impl Engine {
                 self.home_slack = Some((edge, left - past));
                 return Vec::new();
             }
+            pushed = COMEBACK_SLACK - left;
             self.home_slack = None;
         }
         if self.is_refused(&peer) {
@@ -741,7 +800,7 @@ impl Engine {
 
         let position = self.position_along(edge, (x, y));
         let held = self.held_modifiers(&info);
-        let past = self.overshoot(edge, before, (x, y), (dx, dy));
+        let past = self.overshoot(edge, before, (x, y), (dx, dy)) + pushed;
         self.mode = Mode::Sending(peer);
         self.awaiting_answer = true;
         self.sending_edge = edge;
@@ -770,7 +829,7 @@ impl Engine {
         actions.push(Action::ModeChanged(self.mode));
         // The rest of the movement that went past the edge carries on there.
         if past > 0.0 {
-            let factor = info.speed / self.os.units_per_logical(self.scale_at(self.return_to));
+            let factor = info.speed / self.units_at(self.return_to);
             let (along_x, along_y) = match edge {
                 Edge::Left => (-past, 0.0),
                 Edge::Right => (past, 0.0),
@@ -783,6 +842,15 @@ impl Engine {
             ));
         }
         actions
+    }
+
+    /// Whether a report of the pointer at `at`, having moved by `moved`, fits it
+    /// having been at `before`.
+    fn follows_on(&self, before: (f64, f64), at: (f64, f64), moved: (f64, f64)) -> bool {
+        let before = self.clamp_to_screens(before);
+        let expected = self.clamp_to_screens((before.0 + moved.0, before.1 + moved.1));
+        let at = self.clamp_to_screens(at);
+        (at.0 - expected.0).abs() <= OUT_OF_PLACE && (at.1 - expected.1).abs() <= OUT_OF_PLACE
     }
 
     /// How far a movement went past `edge`, in this computer's units. Some
@@ -805,6 +873,9 @@ impl Engine {
             return 0.0;
         }
         let (on_x, on_y) = self.clamp_to_screens((x, y));
+        // Where the pointer really was: the place reported before this one may
+        // itself have been past the edge.
+        let before = self.clamp_to_screens(before);
         let past = match edge {
             Edge::Right => x.max(before.0 + dx) - on_x,
             Edge::Left => on_x - x.min(before.0 + dx),
@@ -847,6 +918,7 @@ impl Engine {
     fn begin_visit(&mut self) {
         self.visit = self.visit.wrapping_add(1);
         self.course_out = (0.0, 0.0);
+        self.carried = None;
     }
 
     fn toggle_lock(&mut self) -> Vec<Action> {
@@ -874,7 +946,7 @@ impl Engine {
                 if dx == 0.0 && dy == 0.0 {
                     return Vec::new();
                 }
-                let factor = info.speed / self.os.units_per_logical(self.scale_at(self.return_to));
+                let factor = info.speed / self.units_at(self.return_to);
                 vec![Action::Motion(
                     peer,
                     self.next_motion(dx * factor, dy * factor),
@@ -983,12 +1055,19 @@ impl Engine {
             Session::Jump { facing, held } => self.take_control(from, facing, None, held),
             Session::StatusRequest => vec![Action::Send(from, Session::Status(self.status()))],
             Session::Status(status) => vec![Action::PeerStatus(from, status)],
+            Session::Overshoot { past } if self.mode == Mode::Sending(from) => {
+                let past = f64::from(past);
+                self.carried = past.is_finite().then_some(past.clamp(0.0, MOST_CARRIED));
+                Vec::new()
+            }
             Session::Exited { position, .. } if self.mode == Mode::Sending(from) => {
-                let at = self.inside(
-                    self.point_on_edge(self.sending_edge, position),
-                    self.sending_edge,
-                    self.landing_margin(),
-                );
+                // The movement that took the pointer out of that computer
+                // carries on here, in this computer's own units.
+                let on_edge = self.point_on_edge(self.sending_edge, position);
+                let speed = self.peers.get(&from).map_or(1.0, |peer| peer.speed);
+                let carried =
+                    self.carried.take().unwrap_or(0.0) / speed.max(0.05) * self.units_at(on_edge);
+                let at = self.inside(on_edge, self.sending_edge, self.landing_margin() + carried);
                 let mut actions = vec![Action::Log(format!(
                     "the pointer came back through the {:?} edge, landing at {:.0},{:.0}",
                     self.sending_edge, at.0, at.1
@@ -1131,13 +1210,14 @@ impl Engine {
         }
         let longest = f64::from(LONGEST_MOTION);
         let (dx, dy) = (dx.clamp(-longest, longest), dy.clamp(-longest, longest));
-        let units = self.os.units_per_logical(self.scale_at(self.pointer));
+        let units = self.units_at(self.pointer);
         // A locked pointer has no edges to find, and a game may keep moving the
         // pointer itself, so only the movement is passed on.
         if self.locked_by_controller {
             return vec![Action::Inject(Inject::MoveBy(dx * units, dy * units))];
         }
-        let target = (self.pointer.0 + dx * units, self.pointer.1 + dy * units);
+        let (moved_x, moved_y) = self.less_what_was_owed(dx * units, dy * units);
+        let target = (self.pointer.0 + moved_x, self.pointer.1 + moved_y);
         if let Some(actions) = self.leaving(from, (dx, dy), target) {
             return actions;
         }
@@ -1147,6 +1227,35 @@ impl Engine {
             self.pointer.0,
             self.pointer.1,
         ))]
+    }
+
+    /// The pointer is held at the edge it came in through while it is pushed back
+    /// against it a little, so the small reversal of a hand coming to rest doesn't
+    /// send it back. Moving away again first undoes that push, and only what is
+    /// left moves the pointer. That way it ends up exactly where the hand went.
+    fn less_what_was_owed(&mut self, mut dx: f64, mut dy: f64) -> (f64, f64) {
+        let Some((edge, left)) = self.entry_slack else {
+            return (dx, dy);
+        };
+        let owed = COMEBACK_SLACK - left;
+        let inward = match edge {
+            Edge::Left => dx,
+            Edge::Right => -dx,
+            Edge::Top => dy,
+            Edge::Bottom => -dy,
+        };
+        if owed <= 0.0 || inward <= 0.0 {
+            return (dx, dy);
+        }
+        let paid = owed.min(inward);
+        match edge {
+            Edge::Left => dx -= paid,
+            Edge::Right => dx += paid,
+            Edge::Top => dy -= paid,
+            Edge::Bottom => dy += paid,
+        }
+        self.entry_slack = Some((edge, left + paid));
+        (dx, dy)
     }
 
     /// What to do if the pointer has gone past an edge that leads somewhere:
@@ -1170,15 +1279,23 @@ impl Engine {
             self.edge_push = None;
             return None;
         };
+        // How far past the edge this movement went.
+        let on = self.clamp_to_screens(target);
+        let mut past = match edge {
+            Edge::Left | Edge::Right => (target.0 - on.0).abs(),
+            Edge::Top | Edge::Bottom => (target.1 - on.1).abs(),
+        };
         if let Some((slack_edge, left)) = self.entry_slack
             && slack_edge == edge
         {
-            let on = self.clamp_to_screens(target);
-            let past = (target.0 - on.0).abs() + (target.1 - on.1).abs();
             if past < left {
                 self.entry_slack = Some((edge, left - past));
                 return None;
             }
+            // The pushing already done against this edge counts too: the
+            // pointer was held at the edge for it, and goes that much further
+            // on the other side.
+            past += COMEBACK_SLACK - left;
             self.entry_slack = None;
         }
         // A window being dragged must be able to snap at the edge, and a brief
@@ -1192,6 +1309,12 @@ impl Engine {
             return None;
         }
         let position = self.position_along(edge, target);
+        // Whoever shows the pointer next carries on by what went past the edge,
+        // so no movement is lost on the way out.
+        let past = past / self.units_at(self.pointer);
+        let overshoot = Session::Overshoot {
+            past: past.clamp(0.0, MOST_CARRIED) as f32,
+        };
         if let Some(next) = self.layout.get(&edge).filter(|next| **next != from) {
             let mut actions = Vec::new();
             if !self.asked_onward {
@@ -1199,6 +1322,7 @@ impl Engine {
                 actions.push(Action::Log(
                     "the pointer went on through the edge to the next computer".into(),
                 ));
+                actions.push(Action::Send(from, overshoot));
                 actions.push(Action::Send(
                     from,
                     Session::Onward {
@@ -1217,8 +1341,9 @@ impl Engine {
         }
         let mut actions = vec![
             Action::Log(format!(
-                "the pointer left through the edge, moving {dx:+.0},{dy:+.0}"
+                "the pointer left through the edge, moving {dx:+.0},{dy:+.0}, {past:.0} past it"
             )),
+            Action::Send(from, overshoot),
             Action::Send(from, Session::Exited { edge, position }),
         ];
         actions.extend(self.release_remote());
@@ -1238,6 +1363,7 @@ impl Engine {
             return Vec::new();
         }
         let held = self.held_modifiers(&info);
+        let carried = self.carried.take().unwrap_or(0.0);
         self.mode = Mode::Sending(next);
         self.awaiting_answer = true;
         self.begin_visit();
@@ -1246,7 +1372,7 @@ impl Engine {
         if let Some((facing, _)) = self.layout.iter().find(|(_, peer)| **peer == next) {
             self.sending_edge = *facing;
         }
-        vec![
+        let mut actions = vec![
             Action::Log("the pointer carried on to the next computer".into()),
             Action::Send(from, Session::Leave),
             Action::Send(
@@ -1258,7 +1384,19 @@ impl Engine {
                 },
             ),
             Action::ModeChanged(self.mode),
-        ]
+        ];
+        // The movement that took the pointer out of the last computer carries
+        // on into this one, away from the edge it comes in through.
+        if carried > 0.0 {
+            let (dx, dy) = match edge {
+                Edge::Left => (carried, 0.0),
+                Edge::Right => (-carried, 0.0),
+                Edge::Top => (0.0, carried),
+                Edge::Bottom => (0.0, -carried),
+            };
+            actions.push(Action::Motion(next, self.next_motion(dx, dy)));
+        }
+        actions
     }
 
     /// The pointer went on to another computer, and this one's own pointer would
@@ -1535,10 +1673,15 @@ impl Engine {
         }
         let at = at.unwrap_or(self.return_to);
         self.last_local = at;
+        self.local_known = true;
+        self.carried = None;
         // Landing far from the edge, as after the shortcut, the first movement
         // clears this.
         self.home_slack = self.comeback_slack(self.sending_edge);
         vec![
+            // The pointer was kept somewhere out of the way while hidden. It goes
+            // to where it lands first, and is only shown then.
+            Action::LandAt(at.0, at.1),
             Action::Block(false),
             Action::Inject(Inject::MoveTo(at.0, at.1)),
             Action::ModeChanged(self.mode),
@@ -1548,6 +1691,8 @@ impl Engine {
     /// Stops being controlled and releases everything the controller held.
     fn release_remote(&mut self) -> Vec<Action> {
         self.mode = Mode::Local;
+        // The controller left the pointer wherever it was using it.
+        self.local_known = false;
         self.remote_held.clear();
         self.remote_buttons.clear();
         self.edge_push = None;
@@ -1706,10 +1851,14 @@ impl Engine {
         }
     }
 
-    /// Whether the pointer arrived too recently to leave.
+    /// Whether the pointer arrived too recently to leave. Only when a pause at
+    /// edges was chosen: without one the screens are one surface, and holding the
+    /// pointer back would throw away whatever the hand did meanwhile.
     fn just_arrived(&self) -> bool {
-        self.arrived_at
-            .is_some_and(|at| at.elapsed() < self.arrival_guard)
+        (!self.local_edge_delay.is_zero() || !self.remote_edge_delay.is_zero())
+            && self
+                .arrived_at
+                .is_some_and(|at| at.elapsed() < self.arrival_guard)
     }
 
     fn is_refused(&self, peer: &DeviceId) -> bool {
@@ -1800,8 +1949,17 @@ impl Engine {
             .find(|s| x >= s.x && x < s.x + s.width && y >= s.y && y < s.y + s.height)
     }
 
-    fn scale_at(&self, p: (f64, f64)) -> f64 {
-        self.screen_at(p).map_or(1.0, |s| s.scale)
+    /// Desktop units per logical unit at a point: by the screen's real size if
+    /// that is known, or else by the system's scaling there.
+    fn units_at(&self, (x, y): (f64, f64)) -> f64 {
+        let on = |s: &Screen| x >= s.x && x < s.x + s.width && y >= s.y && y < s.y + s.height;
+        let index = self.screens.iter().position(on);
+        index
+            .and_then(|index| self.by_size.get(index).copied().flatten())
+            .unwrap_or_else(|| {
+                let scale = index.map_or(1.0, |index| self.screens[index].scale);
+                self.os.units_per_logical(scale)
+            })
     }
 
     fn clamp_to_screens(&self, p: (f64, f64)) -> (f64, f64) {

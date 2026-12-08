@@ -2,6 +2,20 @@
 
 All notable changes to DeskMesh. Versions follow [semantic versioning](https://semver.org) while in 0.x: a new minor version may need every computer updated, and a patch version never does.
 
+## 0.1.15 (8 December 2026)
+
+All the screens are one surface: crossing an edge loses no movement, either way.
+
+- **Leaving a computer no longer drops movement.** The movement that took the pointer out through an edge used to be thrown away, so the pointer always landed right at the edge of the next screen, however fast the hand was going. It now carries on by exactly that much, as it already did on the way in.
+- **No more quarter-second hold after crossing.** With no pause at edges chosen in Settings, nothing keeps the pointer on the screen it just reached. Before, it was held there for 250 ms and whatever the hand did in that time was lost.
+- **The push to go straight back costs nothing.** Right after a crossing, a small push back is still held at the edge, so a hand coming to rest doesn't send the pointer back. That push is no longer lost: moving on again undoes it first, and pushing through carries it across.
+- **Windows: correct movement at a screen edge.** Movement against an edge was measured as the change in speed, not the movement: nothing at a steady push, and backwards as the hand slowed down. For a moment after each crossing that went to the other computer.
+- **Windows and Linux (X11): no pointer flash.** The pointer is hidden before it is moved out of the way, and put where it lands before it is shown again.
+- **The same hand movement covers the same distance on every screen.** Movement is now matched by each screen's real size where the display reports it (macOS, Windows, Linux on X11), not only by the system's scaling. A screen that doesn't say, or says something unbelievable, is matched by scaling as before. Pointer speed in Settings still applies on top.
+- **A busy computer keeps the pointer moving.** The threads the pointer and keys pass through now run ahead of ordinary work on macOS and Windows, and slow system calls were moved off them. Windows is asked for 1 ms timers.
+- **Stalls explain themselves.** A "network stall" line in the log now says whether this computer was held up itself, whether a Mac is short of memory, and how the link is doing.
+- Needs 0.1.14 or newer on the other computers (protocol 10, compatible with 9). 0.1.14 moved a message in the list, which broke scrolling and clicking between it and older versions, so those are now asked to update.
+
 ## 0.1.14 (16 November 2026)
 
 No more keys that stay "held", and clicks land exactly.
@@ -15,7 +29,7 @@ No more keys that stay "held", and clicks land exactly.
 - **Both sides agree who is in control.** A computer that ends control tells the other one in every case, and a computer that restarts or reconnects is always noticed.
 - **Cleaner goodbyes.** Quitting from the Dock, logging out, and Linux's quit signal all tell the other computers at once.
 - Messages from the Wayland backend now go into the log file.
-- Works alongside 0.1.12 and 0.1.13 (protocol 9, still compatible with 7), so computers can update one at a time. The fix for keys pressed by themselves needs the computer with the keyboard updated.
+- Protocol 9. Scrolling and clicking don't work between this version and 0.1.13 or older, though this version said they would: update every computer.
 
 ## 0.1.13 (15 November 2026)
 

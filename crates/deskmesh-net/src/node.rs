@@ -404,6 +404,15 @@ impl Node {
             .map(|live| live.conn.stats().udp_rx.datagrams)
     }
 
+    /// How the link to a connected peer is doing: the round trip time, and how
+    /// many packets sent to it were lost so far.
+    pub fn link_quality(&self, id: &DeviceId) -> Option<(Duration, u64)> {
+        lock(&self.inner.live).get(id).map(|live| {
+            let path = live.conn.stats().path;
+            (path.rtt, path.lost_packets)
+        })
+    }
+
     /// Sends a copied item on a stream of its own, at low priority, so it
     /// never holds up keys or control messages.
     pub fn send_clipboard(&self, id: &DeviceId, data: Vec<u8>) -> bool {
@@ -503,13 +512,18 @@ impl Node {
             // The wall clock, because on a Mac and on Linux the other one
             // stands still while the computer sleeps.
             let started = std::time::SystemTime::now();
+            let before = Instant::now();
             tokio::time::sleep(WAKE_CHECK).await;
             let slept = started.elapsed().unwrap_or_default();
             if slept > WAKE_CHECK * 3 {
                 // A connection from before the sleep is dead, but can go on
-                // looking alive for as long again as its timeout.
+                // looking alive for as long again as its timeout. One made
+                // since waking is fine, and closing it would only mean
+                // connecting a second time.
                 for live in lock(&self.inner.live).values() {
-                    live.conn.close(CLOSE_NORMAL.into(), b"woke up");
+                    if live.since < before {
+                        live.conn.close(CLOSE_NORMAL.into(), b"woke up");
+                    }
                 }
                 for notify in lock(&self.inner.keepers).values() {
                     notify.notify_one();

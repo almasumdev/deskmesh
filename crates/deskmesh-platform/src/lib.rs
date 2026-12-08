@@ -82,6 +82,25 @@ pub struct ScreenInfo {
     pub height: f64,
     pub scale: f64,
     pub primary: bool,
+    /// How wide the picture really is, in millimetres, when the display says
+    /// and the answer is believable. With this, the same hand movement can
+    /// cover the same distance on every screen.
+    pub width_mm: Option<f64>,
+}
+
+/// A display's stated width, if it gives a believable sharpness for the number
+/// of pixels across it. Televisions, projectors and virtual machines often
+/// state nothing, or nonsense.
+#[cfg_attr(
+    not(any(target_os = "macos", windows, target_os = "linux")),
+    allow(dead_code)
+)]
+pub(crate) fn believable_width_mm(pixels_across: f64, width_mm: f64) -> Option<f64> {
+    if !(width_mm.is_finite() && width_mm > 0.0 && pixels_across > 0.0) {
+        return None;
+    }
+    let per_inch = pixels_across / (width_mm / 25.4);
+    (50.0..=400.0).contains(&per_inch).then_some(width_mm)
 }
 
 /// OS permissions DeskMesh needs. Always granted on Windows.
@@ -260,6 +279,26 @@ pub fn stay_responsive() {
     imp::stay_responsive()
 }
 
+/// Puts the thread that calls it ahead of ordinary work. For the threads the
+/// pointer and keys pass through: on a computer that is busy or short of memory
+/// they would otherwise wait their turn, and the pointer would lag. Does
+/// nothing on Linux, which only lets privileged programs do this.
+pub fn prioritize_this_thread() {
+    imp::prioritize_this_thread()
+}
+
+/// Puts the thread that calls it behind ordinary work, for slow jobs that must
+/// not compete with the pointer.
+pub fn deprioritize_this_thread() {
+    imp::deprioritize_this_thread()
+}
+
+/// If this computer is short of memory right now, a word for how badly. Only a
+/// Mac says.
+pub fn memory_pressure() -> Option<&'static str> {
+    imp::memory_pressure()
+}
+
 /// Runs `cleanup`, and waits for it, when the app is being ended from outside
 /// its own code: Windows shutting down, restarting or signing out, and a Mac
 /// quitting the app or doing any of those. Then the other computers hear at once
@@ -286,4 +325,22 @@ pub fn any_button_down() -> Option<bool> {
 /// Current pointer position in global desktop coordinates.
 pub fn pointer_position() -> Result<(f64, f64)> {
     imp::pointer_position()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::believable_width_mm;
+
+    #[test]
+    fn a_display_is_only_believed_when_its_size_makes_sense() {
+        // 24 inches, 1920 across: 92 pixels an inch.
+        assert_eq!(believable_width_mm(1920.0, 531.0), Some(531.0));
+        // A laptop at 220 pixels an inch.
+        assert!(believable_width_mm(2880.0, 331.0).is_some());
+        // Nothing stated, and a television saying it is 16 mm wide.
+        assert_eq!(believable_width_mm(1920.0, 0.0), None);
+        assert_eq!(believable_width_mm(1920.0, 16.0), None);
+        // A projector claiming a wall.
+        assert_eq!(believable_width_mm(1920.0, 3000.0), None);
+    }
 }

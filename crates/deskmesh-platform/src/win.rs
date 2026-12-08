@@ -15,6 +15,7 @@ use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW,
     MonitorFromPoint,
 };
+use windows::Win32::Media::timeBeginPeriod;
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -27,8 +28,11 @@ use windows::Win32::System::Threading::{
 use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_HIGHEST,
+};
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI, MDT_RAW_DPI,
     SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -106,7 +110,35 @@ pub fn permissions() -> Permissions {
 
 pub fn request_permissions() {}
 
-pub fn stay_responsive() {}
+/// Windows wakes sleeping programs only every 15.6 ms unless asked for better,
+/// which is coarser than the pace pointer movement is sent at. This asks for
+/// 1 ms, for as long as DeskMesh runs.
+pub fn stay_responsive() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: a plain request with no pointers.
+        unsafe { timeBeginPeriod(1) };
+    });
+}
+
+/// Puts the thread that calls it ahead of ordinary work, for the threads the
+/// pointer and keys pass through. A busy computer must not hold them up.
+pub fn prioritize_this_thread() {
+    // SAFETY: changes only the calling thread.
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+}
+
+/// Puts the thread that calls it behind ordinary work, for slow jobs that must
+/// not compete with the pointer.
+pub fn deprioritize_this_thread() {
+    // SAFETY: changes only the calling thread.
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+}
+
+/// Windows doesn't say in one word whether it is short of memory.
+pub fn memory_pressure() -> Option<&'static str> {
+    None
+}
 
 /// What to do when Windows shuts down, restarts or signs out.
 static SESSION_END: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
@@ -349,8 +381,17 @@ fn describe_monitor(id: u32, monitor: HMONITOR) -> Result<ScreenInfo> {
     // SAFETY: valid monitor handle and out pointers.
     let _ = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
     let r = info.monitorInfo.rcMonitor;
+    // What the display itself says about its sharpness, if it says anything.
+    let (mut raw_x, mut raw_y) = (0, 0);
+    // SAFETY: valid monitor handle and out pointers.
+    let stated = unsafe { GetDpiForMonitor(monitor, MDT_RAW_DPI, &mut raw_x, &mut raw_y) };
+    let pixels = f64::from(r.right - r.left);
+    let width_mm = (stated.is_ok() && raw_x > 0)
+        .then(|| crate::believable_width_mm(pixels, pixels / f64::from(raw_x) * 25.4))
+        .flatten();
     Ok(ScreenInfo {
         id,
+        width_mm,
         x: r.left.into(),
         y: r.top.into(),
         width: (r.right - r.left).into(),
@@ -366,16 +407,10 @@ struct HookState {
     handler: Box<dyn FnMut(RawEvent, Origin)>,
     include_injected: bool,
     swallow: Arc<AtomicBool>,
-    /// Set when the cursor was moved by us, so the next movement is
-    /// measured from where it now is.
-    reset_anchor: Arc<AtomicBool>,
     /// Where the cursor is parked while input is blocked.
     park: Arc<ParkPoint>,
     /// Set when the keys counted as held can't be trusted any more.
     forget: Arc<AtomicBool>,
-    /// Last pointer position Windows applied, for measuring movement while
-    /// input is not blocked.
-    anchor: Option<POINT>,
     keys: HashSet<u32>,
     /// Shortcut keys currently held, blocked from apps until released.
     reserved: HashSet<u32>,
@@ -391,7 +426,6 @@ pub struct Capture {
     pointer_parked: AtomicBool,
     /// Whether the pointer is hidden right now.
     cursor_hidden: AtomicBool,
-    reset_anchor: Arc<AtomicBool>,
     park: Arc<ParkPoint>,
     forget: Arc<AtomicBool>,
     thread_id: u32,
@@ -422,17 +456,12 @@ impl Capture {
         // Undo a hidden cursor left behind if DeskMesh was killed while forwarding.
         restore_cursor();
         let swallow = Arc::new(AtomicBool::new(false));
-        let reset_anchor = Arc::new(AtomicBool::new(false));
         let park = Arc::new(ParkPoint::default());
         let forget = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread = {
-            let (swallow, reset, parked, forget) = (
-                Arc::clone(&swallow),
-                Arc::clone(&reset_anchor),
-                Arc::clone(&park),
-                Arc::clone(&forget),
-            );
+            let (swallow, parked, forget) =
+                (Arc::clone(&swallow), Arc::clone(&park), Arc::clone(&forget));
             std::thread::Builder::new()
                 .name("deskmesh-capture".into())
                 .spawn(move || {
@@ -440,7 +469,6 @@ impl Capture {
                         Box::new(handler),
                         include_injected,
                         swallow,
-                        reset,
                         parked,
                         forget,
                         ready_tx,
@@ -453,7 +481,6 @@ impl Capture {
                 swallow,
                 pointer_parked: AtomicBool::new(false),
                 cursor_hidden: AtomicBool::new(false),
-                reset_anchor,
                 park,
                 forget,
                 thread_id,
@@ -478,12 +505,30 @@ impl Capture {
         if self.swallow.swap(on, Ordering::SeqCst) == on {
             return true;
         }
+        // Hidden before it is parked, so it isn't seen jumping to the middle of
+        // the screen on its way out.
+        self.update_cursor();
         if on && let Some(at) = park_cursor() {
             self.park.set(at);
         }
-        self.update_cursor();
-        self.reset_anchor.store(true, Ordering::SeqCst);
         true
+    }
+
+    /// Puts the hidden pointer where it will be shown next, while input is still
+    /// blocked. Shown first and moved after, it would be seen in the middle of
+    /// the screen for a moment and then jump.
+    pub fn land_at(&self, x: f64, y: f64) {
+        if !self.swallow.load(Ordering::SeqCst) {
+            return;
+        }
+        let at = POINT {
+            x: x.round() as i32,
+            y: y.round() as i32,
+        };
+        // The hook moves a pointer found far from its parking place back there.
+        self.park.set(at);
+        // SAFETY: plain cursor move.
+        let _ = unsafe { SetCursorPos(at.x, at.y) };
     }
 
     /// Keeps the pointer hidden while nothing is blocked, for when it has moved
@@ -535,20 +580,19 @@ fn run_hooks(
     handler: Box<dyn FnMut(RawEvent, Origin)>,
     include_injected: bool,
     swallow: Arc<AtomicBool>,
-    reset_anchor: Arc<AtomicBool>,
     park: Arc<ParkPoint>,
     forget: Arc<AtomicBool>,
     ready: mpsc::Sender<Result<u32>>,
 ) {
+    // Windows drops a hook that answers slowly, and every movement waits here.
+    prioritize_this_thread();
     HOOK.with(|h| {
         *h.borrow_mut() = Some(HookState {
             handler,
             include_injected,
             swallow,
-            reset_anchor,
             park,
             forget,
-            anchor: None,
             keys: HashSet::new(),
             reserved: HashSet::new(),
         });
@@ -783,15 +827,6 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
         // SAFETY: for HC_ACTION, lparam points to an MSLLHOOKSTRUCT.
         let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
         let injected = info.flags & LLMHF_INJECTED != 0;
-        // Moves DeskMesh makes aren't reported, but the next real movement has
-        // to be measured from where they left the pointer.
-        if info.dwExtraInfo == INJECTED_MARK && wparam.0 as u32 == WM_MOUSEMOVE {
-            HOOK.with(|hook| {
-                if let Some(state) = hook.borrow_mut().as_mut() {
-                    state.anchor = Some(info.pt);
-                }
-            });
-        }
         if let Some(origin) = origin_of(info.dwExtraInfo, injected)
             && dispatch_mouse(wparam.0 as u32, info, origin)
         {
@@ -855,18 +890,18 @@ fn dispatch_mouse(message: u32, info: &MSLLHOOKSTRUCT, origin: Origin) -> bool {
                 })
             }
             WM_MOUSEMOVE => {
-                // Blocking may start before the first move, so fall back to
-                // where the cursor really is rather than the attempted point.
-                if state.reset_anchor.swap(false, Ordering::SeqCst) {
-                    state.anchor = Some(cursor_position());
-                }
-                let anchor = *state.anchor.get_or_insert_with(cursor_position);
-                state.anchor = Some(info.pt);
+                // The hook runs before Windows moves the cursor, so the cursor
+                // is still where it was, and `pt` is where this movement tries
+                // to take it. At a screen edge the cursor stays put while `pt`
+                // goes past it, so measuring from the last `pt` would give the
+                // change in speed there, not the movement: nothing at a steady
+                // push, and backwards as the hand slows down.
+                let base = cursor_position();
                 Some(RawEvent::Motion {
                     x: info.pt.x.into(),
                     y: info.pt.y.into(),
-                    dx: (info.pt.x - anchor.x).into(),
-                    dy: (info.pt.y - anchor.y).into(),
+                    dx: (info.pt.x - base.x).into(),
+                    dy: (info.pt.y - base.y).into(),
                 })
             }
             WM_LBUTTONDOWN => button(MouseButton::Left, true),
@@ -1035,6 +1070,9 @@ impl Injector {
 
     /// Windows apps count double clicks themselves.
     pub fn press_time(&mut self, _millis: u32) {}
+
+    /// Nothing here needs getting ready.
+    pub fn warm(&mut self) {}
 }
 
 impl Drop for Injector {

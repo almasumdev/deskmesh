@@ -108,6 +108,57 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+unsafe extern "C" {
+    fn pthread_set_qos_class_self_np(class: u32, relative_priority: i32) -> i32;
+    fn sysctlbyname(
+        name: *const std::ffi::c_char,
+        value: *mut std::ffi::c_void,
+        size: *mut usize,
+        new_value: *mut std::ffi::c_void,
+        new_size: usize,
+    ) -> i32;
+}
+
+/// macOS's classes of work: what someone is doing right now, and what can wait.
+const QOS_USER_INTERACTIVE: u32 = 0x21;
+const QOS_UTILITY: u32 = 0x11;
+
+/// Puts the thread that calls it in the class macOS runs first, the one its own
+/// pointer handling is in. Threads start in a lower one, and on a Mac that is
+/// busy or short of memory they wait behind everything that someone is using.
+pub fn prioritize_this_thread() {
+    // SAFETY: changes only the calling thread.
+    unsafe { pthread_set_qos_class_self_np(QOS_USER_INTERACTIVE, 0) };
+}
+
+/// Puts the thread that calls it in a class that waits for interactive work.
+pub fn deprioritize_this_thread() {
+    // SAFETY: changes only the calling thread.
+    unsafe { pthread_set_qos_class_self_np(QOS_UTILITY, 0) };
+}
+
+/// Whether macOS says it is short of memory right now.
+pub fn memory_pressure() -> Option<&'static str> {
+    let mut level: i32 = 0;
+    let mut size = size_of::<i32>();
+    // SAFETY: the name ends in a zero byte, and `level` is the size it says.
+    let failed = unsafe {
+        sysctlbyname(
+            c"kern.memorystatus_vm_pressure_level".as_ptr(),
+            (&raw mut level).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0;
+    match level {
+        _ if failed => None,
+        2 => Some("getting short"),
+        4 => Some("critically short"),
+        _ => None,
+    }
+}
+
 /// The keyboard and mouse as the hardware reports them.
 const HARDWARE_STATE: i32 = 1;
 
@@ -242,8 +293,16 @@ pub fn screens() -> Result<Vec<ScreenInfo>> {
             let pixels = display
                 .display_mode()
                 .map_or(b.size.width, |m| m.pixel_width() as f64);
+            // With nothing known about a display, macOS makes up a size that
+            // comes to exactly 72 pixels an inch.
+            let stated = display.screen_size().width;
+            let made_up = stated > 0.0 && (pixels / (stated / 25.4) - 72.0).abs() < 0.5;
+            let width_mm = (!made_up)
+                .then(|| crate::believable_width_mm(pixels, stated))
+                .flatten();
             ScreenInfo {
                 id,
+                width_mm,
                 x: b.origin.x,
                 y: b.origin.y,
                 width: b.size.width,
@@ -394,6 +453,18 @@ impl Capture {
     /// nothing kept here to forget.
     pub fn forget_held(&self) {}
 
+    /// Puts the hidden pointer where it will be shown next, while input is still
+    /// blocked, so it isn't seen at the place it left by and then jump.
+    pub fn land_at(&self, x: f64, y: f64) {
+        if !self.swallow.load(Ordering::SeqCst) {
+            return;
+        }
+        let at = CGPoint::new(x, y);
+        // The tap puts a pointer that moves back where it is held.
+        self.anchor.set(at);
+        let _ = CGDisplay::warp_mouse_cursor_position(at);
+    }
+
     /// Whether forwarded input stopped arriving. The tap keeps reporting it.
     pub fn input_lost(&self) -> bool {
         false
@@ -476,6 +547,8 @@ fn run_tap(
     anchor: Arc<Anchor>,
     ready: mpsc::Sender<Result<CFRunLoop>>,
 ) {
+    // macOS turns off a tap that answers slowly, and every movement waits here.
+    prioritize_this_thread();
     let handler = RefCell::new(handler);
     let modifiers = RefCell::new(Modifiers::default());
     let tap = CGEventTap::new(
@@ -669,13 +742,16 @@ fn translate(
 pub struct Injector {
     mark: i64,
     source: CGEventSource,
-    screens: Vec<CGRect>,
+    /// The displays, kept up to date by the helper thread.
+    screens: Arc<std::sync::Mutex<Vec<CGRect>>>,
+    /// Wakes the helper thread. It does what can keep a busy Mac waiting.
+    helper: mpsc::Sender<()>,
+    /// When the helper was last woken.
+    helped_at: Option<Instant>,
     buttons: HashSet<MouseButton>,
     keys: HashSet<u16>,
     clicks: ClickCounter,
     scroll_left_over: (f64, f64),
-    /// When the displays were last listed.
-    screens_at: Instant,
     /// Where the pointer was last put, and when. Posted events take a moment to
     /// show up in what the system reports, so asking it straight after a move
     /// gives the place before the move.
@@ -684,20 +760,40 @@ pub struct Injector {
     press_clock: Option<(u32, Instant)>,
     /// When the controller says its next press was made, on this clock.
     next_press: Option<Instant>,
-    /// When macOS was last told someone is using this Mac, and its handle.
-    active_at: Option<Instant>,
-    activity: u32,
 }
 
 /// A place the pointer was put this recently is taken over what the system
 /// reports.
 const POSTED_COUNTS_FOR: Duration = Duration::from_millis(100);
-/// The displays are listed again this often, as they can change while running.
-const SCREENS_LAST: Duration = Duration::from_secs(2);
-/// How often macOS is told someone is using this Mac, while they are.
-const ACTIVE_EVERY: Duration = Duration::from_secs(10);
+/// While this Mac is being used from another computer, this often: macOS is
+/// told someone is using it, and the displays are listed again, as they can
+/// change while running.
+const HELP_EVERY: Duration = Duration::from_secs(2);
 /// A press time further ahead than this can't be right.
 const PRESS_AHEAD_AT_MOST: Duration = Duration::from_secs(5);
+
+/// Runs on a thread of its own for as long as its injector lives. Each time it
+/// is woken, it tells macOS that someone is using this Mac, and lists the
+/// displays again. Input sent by a program doesn't count as use by itself, so
+/// without the first the display could sleep, or the screen lock, in the middle
+/// of being used from another computer. It also wakes a sleeping display.
+fn help_while_in_use(woken: &mpsc::Receiver<()>, screens: &std::sync::Mutex<Vec<CGRect>>) {
+    deprioritize_this_thread();
+    let name = CFString::new("DeskMesh: in use from another computer");
+    let mut activity = 0_u32;
+    while woken.recv().is_ok() {
+        // SAFETY: the name lives through the call, and the handle is this
+        // thread's own, which macOS reuses from one call to the next.
+        unsafe {
+            IOPMAssertionDeclareUserActivity(name.as_concrete_TypeRef(), 0, &mut activity);
+        }
+        if let Some(now) = display_bounds() {
+            *screens
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = now;
+        }
+    }
+}
 
 fn display_bounds() -> Option<Vec<CGRect>> {
     let ids = CGDisplay::active_displays().ok()?;
@@ -723,26 +819,31 @@ impl Injector {
         let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
             .map_err(|()| os("could not create an event source"))?;
         let screens = display_bounds().ok_or_else(|| os("could not list displays"))?;
+        let screens = Arc::new(std::sync::Mutex::new(screens));
+        let (helper, woken) = mpsc::channel();
+        let kept = Arc::clone(&screens);
+        std::thread::Builder::new()
+            .name("deskmesh-inject-helper".into())
+            .spawn(move || help_while_in_use(&woken, &kept))
+            .map_err(|e| os(format!("could not start the helper thread: {e}")))?;
         Ok(Self {
             mark,
             source,
             screens,
+            helper,
+            helped_at: None,
             buttons: HashSet::new(),
             keys: HashSet::new(),
             clicks: ClickCounter::default(),
             scroll_left_over: (0.0, 0.0),
-            screens_at: Instant::now(),
             posted: None,
             press_clock: None,
             next_press: None,
-            active_at: None,
-            activity: 0,
         })
     }
 
     pub fn move_to(&mut self, x: f64, y: f64) -> Result<()> {
         self.someone_is_here();
-        self.refresh_screens();
         let from = self.cursor()?;
         let to = self.clamp_to_screens(CGPoint::new(x, y));
         self.post_motion(to, to.x - from.x, to.y - from.y)
@@ -750,38 +851,28 @@ impl Injector {
 
     pub fn move_by(&mut self, dx: f64, dy: f64) -> Result<()> {
         self.someone_is_here();
-        self.refresh_screens();
         let from = self.cursor()?;
         let to = self.clamp_to_screens(CGPoint::new(from.x + dx, from.y + dy));
         self.post_motion(to, dx, dy)
     }
 
-    /// Tells macOS that someone is using this Mac. Input sent by a program
-    /// doesn't count as that by itself, so without this the display could go to
-    /// sleep, or the screen lock, in the middle of being used from another
-    /// computer. It also wakes a sleeping display.
+    /// Notes that someone is using this Mac from another computer. The helper
+    /// thread acts on it: asking macOS anything can take a long time when the
+    /// Mac is busy or short of memory, and the pointer must not wait for that.
     fn someone_is_here(&mut self) {
-        if self.active_at.is_some_and(|at| at.elapsed() < ACTIVE_EVERY) {
+        if self.helped_at.is_some_and(|at| at.elapsed() < HELP_EVERY) {
             return;
         }
-        self.active_at = Some(Instant::now());
-        let name = CFString::new("DeskMesh: in use from another computer");
-        // SAFETY: the name lives through the call, and the handle is this
-        // injector's own, which macOS reuses from one call to the next.
-        unsafe {
-            IOPMAssertionDeclareUserActivity(name.as_concrete_TypeRef(), 0, &mut self.activity);
-        }
+        self.helped_at = Some(Instant::now());
+        let _ = self.helper.send(());
     }
 
-    /// Displays can be switched, unplugged or change size while DeskMesh runs.
-    fn refresh_screens(&mut self) {
-        if self.screens_at.elapsed() < SCREENS_LAST {
-            return;
-        }
-        self.screens_at = Instant::now();
-        if let Some(screens) = display_bounds() {
-            self.screens = screens;
-        }
+    /// Gets ready for a pointer that is about to arrive. After a long rest macOS
+    /// has put this thread's memory away, and fetching it takes a moment that
+    /// the first movement would otherwise wait for.
+    pub fn warm(&mut self) {
+        let _ = self.cursor();
+        let _ = self.clamp_to_screens(CGPoint::new(0.0, 0.0));
     }
 
     /// When the controller made the button press that comes next. Clicks are
@@ -982,16 +1073,20 @@ impl Injector {
     }
 
     fn clamp_to_screens(&self, p: CGPoint) -> CGPoint {
+        let screens = self
+            .screens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let inside = |r: &CGRect| {
             p.x >= r.origin.x
                 && p.x < r.origin.x + r.size.width
                 && p.y >= r.origin.y
                 && p.y < r.origin.y + r.size.height
         };
-        if self.screens.is_empty() || self.screens.iter().any(inside) {
+        if screens.is_empty() || screens.iter().any(inside) {
             return p;
         }
-        self.screens
+        screens
             .iter()
             .map(|r| {
                 CGPoint::new(

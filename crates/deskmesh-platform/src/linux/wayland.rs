@@ -217,6 +217,8 @@ fn region_screens(zones: &Zones) -> Vec<ScreenInfo> {
             height: f64::from(region.height()),
             scale: 1.0,
             primary: index == 0,
+            // The desktop doesn't say.
+            width_mm: None,
         })
         .collect()
 }

@@ -14,11 +14,15 @@ pub use session::{
 
 /// Version of the peer-to-peer protocol. Goes up when messages are added, which
 /// older versions skip.
-pub const PROTOCOL_VERSION: u16 = 9;
+pub const PROTOCOL_VERSION: u16 = 10;
 /// The oldest version this one can work with. Only goes up on a change older
 /// versions can't skip. `Hello` and `PairRequest` must never change shape, or
 /// two versions couldn't even tell each other this.
-pub const OLDEST_COMPATIBLE_PROTOCOL: u16 = 7;
+///
+/// 9, because that version (0.1.14) added a message in the middle of the list,
+/// not at the end. To anything older, scrolling and every message after it now
+/// mean something else, so those versions are asked to update.
+pub const OLDEST_COMPATIBLE_PROTOCOL: u16 = 9;
 
 /// Whether this version and another one, as it describes itself, can work
 /// together.

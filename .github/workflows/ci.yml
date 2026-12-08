@@ -48,3 +48,10 @@ jobs:
       - run: cargo build --release -p deskmesh-app
       - if: runner.os == 'Linux'
         run: packaging/linux/test-x11.sh target/release/deskmesh
+      # Injects input and captures it, to check both against each other. It needs
+      # a desktop to work in, which a runner may not give it, so it only reports.
+      - if: runner.os == 'Windows'
+        name: Input self-test on Windows
+        continue-on-error: true
+        timeout-minutes: 3
+        run: target/release/deskmesh.exe selftest input

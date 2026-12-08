@@ -112,6 +112,9 @@ pub async fn run(target: SocketAddr, options: &Options, expect_refusal: bool) ->
                 | KvmEvent::Info(_)
                 | KvmEvent::Log(_)
                 | KvmEvent::PeerArrangement { .. }
+                | KvmEvent::PeerPlacement { .. }
+                | KvmEvent::PeerSize { .. }
+                | KvmEvent::Desk { .. }
                 | KvmEvent::ClipboardStatus(..) => {}
             }
         }

@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use deskmesh_net::DeviceId;
-use deskmesh_proto::{Edge, LayoutPlace};
+use deskmesh_proto::{Edge, LayoutPlace, PlaceDetail};
 use serde::{Deserialize, Serialize};
 
 /// Limits on a map from elsewhere. Far more than any desk needs, and small enough
@@ -16,6 +16,10 @@ const MOST_COMPUTERS: usize = 64;
 const FURTHEST_CELL: u32 = 1_000;
 const HIGHEST_VERSION: u64 = u64::MAX / 2;
 const LONGEST_NAME: usize = 128;
+/// Furthest a screen can be slid, in millimetres, and the sizes a screen can be.
+const FURTHEST_SLIDE: f64 = 5_000.0;
+const SMALLEST_INCHES: f64 = 5.0;
+const LARGEST_INCHES: f64 = 120.0;
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Layout {
@@ -27,14 +31,81 @@ pub struct Layout {
     /// Older versions kept only this computer's neighbors.
     #[serde(default, rename = "neighbor", skip_serializing)]
     neighbors: Vec<OldNeighbor>,
+    /// The map was just taken from another computer, so the details that come
+    /// right after it with the same version are its own, not a rival change.
+    #[serde(skip)]
+    details_due: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Place {
     pub device: DeviceId,
     pub name: String,
     pub col: i32,
     pub row: i32,
+    /// How far the screen's middle sits right of its column's middle, in mm.
+    #[serde(default)]
+    pub x_mm: f64,
+    /// How far the screen's middle sits below its row's middle, in mm.
+    #[serde(default)]
+    pub y_mm: f64,
+    /// The screen's diagonal as someone picked it, for a computer that can't
+    /// tell.
+    #[serde(default)]
+    pub inches: Option<f64>,
+}
+
+impl Place {
+    fn at(device: DeviceId, name: &str, col: i32, row: i32) -> Self {
+        Self {
+            device,
+            name: name.to_string(),
+            col,
+            row,
+            x_mm: 0.0,
+            y_mm: 0.0,
+            inches: None,
+        }
+    }
+
+    fn details_are_sane(&self) -> bool {
+        self.x_mm.abs() <= FURTHEST_SLIDE
+            && self.y_mm.abs() <= FURTHEST_SLIDE
+            && self
+                .inches
+                .is_none_or(|inches| (SMALLEST_INCHES..=LARGEST_INCHES).contains(&inches))
+    }
+}
+
+/// How a spot along one of this computer's edges lines up with the computer
+/// beyond it: the spot there is `scale * position + offset`, both as 0.0..=1.0
+/// along the edge. Worked out from both screens' real sizes and how they are
+/// slid, so the pointer crosses at the same height it left, as it would
+/// between two screens of one computer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Reach {
+    pub scale: f64,
+    pub offset: f64,
+}
+
+impl Reach {
+    /// End to end, as when nothing is known about the sizes.
+    pub const STRETCHED: Self = Self {
+        scale: 1.0,
+        offset: 0.0,
+    };
+
+    /// Where `position` along this edge is on the other computer's edge. A spot
+    /// past the end of that screen goes to its nearest end: the pointer is
+    /// never held at an edge.
+    pub fn across(self, position: f64) -> f64 {
+        let there = self.scale * position + self.offset;
+        if there.is_finite() {
+            there.clamp(0.0, 1.0)
+        } else {
+            position
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,20 +152,10 @@ impl Layout {
             return;
         }
         self.version = old.iter().map(|n| n.changed_at).max().unwrap_or(0);
-        self.places.push(Place {
-            device: me,
-            name: String::new(),
-            col: 0,
-            row: 0,
-        });
+        self.places.push(Place::at(me, "", 0, 0));
         for neighbor in old {
             let (col, row) = next_to((0, 0), neighbor.edge);
-            self.places.push(Place {
-                device: neighbor.peer,
-                name: String::new(),
-                col,
-                row,
-            });
+            self.places.push(Place::at(neighbor.peer, "", col, row));
         }
     }
 
@@ -105,6 +166,7 @@ impl Layout {
                 place.col.unsigned_abs() <= FURTHEST_CELL
                     && place.row.unsigned_abs() <= FURTHEST_CELL
                     && place.name.len() <= LONGEST_NAME
+                    && place.details_are_sane()
             })
     }
 
@@ -128,12 +190,7 @@ impl Layout {
             .map(|p| p.col + 1)
             .max()
             .unwrap_or(0);
-        self.places.push(Place {
-            device,
-            name: name.to_string(),
-            col,
-            row,
-        });
+        self.places.push(Place::at(device, name, col, row));
         self.version += 1;
         true
     }
@@ -146,14 +203,48 @@ impl Layout {
         if from == (col, row) {
             return;
         }
+        // A slide only means something in the row and column it was made in.
         for place in &mut self.places {
             if place.device == device {
                 (place.col, place.row) = (col, row);
+                (place.x_mm, place.y_mm) = (0.0, 0.0);
             } else if (place.col, place.row) == (col, row) {
                 (place.col, place.row) = from;
+                (place.x_mm, place.y_mm) = (0.0, 0.0);
             }
         }
         self.version += 1;
+    }
+
+    /// Slides a computer's screen along its row and column, in mm from the
+    /// middle.
+    pub fn slide(&mut self, device: &DeviceId, x_mm: f64, y_mm: f64) {
+        let (x_mm, y_mm) = (
+            x_mm.clamp(-FURTHEST_SLIDE, FURTHEST_SLIDE),
+            y_mm.clamp(-FURTHEST_SLIDE, FURTHEST_SLIDE),
+        );
+        if !x_mm.is_finite() || !y_mm.is_finite() {
+            return;
+        }
+        let Some(place) = self.places.iter_mut().find(|p| p.device == *device) else {
+            return;
+        };
+        if (place.x_mm, place.y_mm) != (x_mm, y_mm) {
+            (place.x_mm, place.y_mm) = (x_mm, y_mm);
+            self.version += 1;
+        }
+    }
+
+    /// Sets the screen size someone picked for a computer, or clears it.
+    pub fn set_inches(&mut self, device: &DeviceId, inches: Option<f64>) {
+        let inches = inches.filter(|i| (SMALLEST_INCHES..=LARGEST_INCHES).contains(i));
+        let Some(place) = self.places.iter_mut().find(|p| p.device == *device) else {
+            return;
+        };
+        if place.inches != inches {
+            place.inches = inches;
+            self.version += 1;
+        }
     }
 
     /// Moves `peer` right beside `me`.
@@ -182,18 +273,21 @@ impl Layout {
         let incoming: Vec<Place> = places
             .iter()
             .filter_map(|place| {
-                Some(Place {
-                    device: DeviceId::try_from(place.device.clone()).ok()?,
-                    name: place.name.clone(),
-                    col: place.col,
-                    row: place.row,
-                })
+                let device = DeviceId::try_from(place.device.clone()).ok()?;
+                // An older version doesn't send these, so they stay as they were
+                // until the details arrive.
+                let mut new = Place::at(device, &place.name, place.col, place.row);
+                if let Some(old) = self.place_of(&device) {
+                    (new.x_mm, new.y_mm, new.inches) = (old.x_mm, old.y_mm, old.inches);
+                }
+                Some(new)
             })
             .collect();
         let map = Self {
             version,
             places: incoming,
             neighbors: Vec::new(),
+            details_due: true,
         };
         if !map.is_sane()
             || (map.version, sort_key(&map.places)) <= (self.version, sort_key(&self.places))
@@ -202,6 +296,91 @@ impl Layout {
         }
         *self = map;
         true
+    }
+
+    /// The slides and picked sizes, as they go to other computers right after
+    /// the map.
+    pub fn details_to_wire(&self) -> Vec<PlaceDetail> {
+        self.places
+            .iter()
+            .map(|place| PlaceDetail {
+                device: place.device.to_hex(),
+                x_mm: place.x_mm as f32,
+                y_mm: place.y_mm as f32,
+                inches: place.inches.unwrap_or(0.0) as f32,
+            })
+            .collect()
+    }
+
+    /// Takes on the details sent with a map of this version. Right after taking
+    /// that map they are simply its own; otherwise two computers changed
+    /// details at the same moment, and every computer settles on the same one.
+    /// Returns whether anything changed.
+    pub fn adopt_details(&mut self, version: u64, details: &[PlaceDetail]) -> bool {
+        if version != self.version {
+            return false;
+        }
+        let mut changed = self.clone();
+        for place in &mut changed.places {
+            let hex = place.device.to_hex();
+            let detail = details.iter().find(|d| d.device == hex);
+            (place.x_mm, place.y_mm, place.inches) = detail.map_or((0.0, 0.0, None), |d| {
+                let inches = f64::from(d.inches);
+                (
+                    f64::from(d.x_mm),
+                    f64::from(d.y_mm),
+                    (inches > 0.0).then_some(inches),
+                )
+            });
+        }
+        if !changed.is_sane() || changed.places == self.places {
+            self.details_due = false;
+            return false;
+        }
+        if !self.details_due && detail_key(&changed.places) <= detail_key(&self.places) {
+            return false;
+        }
+        changed.details_due = false;
+        *self = changed;
+        true
+    }
+
+    /// For each edge of `me` with a computer beyond it, where the pointer lands
+    /// there. `sizes` is each computer's desktop in mm, width and height; an
+    /// edge to a computer of unknown size stretches end to end, as before.
+    pub fn reaches(
+        &self,
+        me: &DeviceId,
+        edges: &HashMap<Edge, DeviceId>,
+        sizes: &HashMap<DeviceId, (f64, f64)>,
+    ) -> HashMap<Edge, Reach> {
+        let mut reaches = HashMap::new();
+        let (Some(mine), Some(my_size)) = (self.place_of(me), sizes.get(me)) else {
+            return reaches;
+        };
+        for (edge, other) in edges {
+            let (Some(theirs), Some(their_size)) = (self.place_of(other), sizes.get(other)) else {
+                continue;
+            };
+            let ((here, slide_here), (there, slide_there)) = match edge {
+                Edge::Left | Edge::Right => ((my_size.1, mine.y_mm), (their_size.1, theirs.y_mm)),
+                Edge::Top | Edge::Bottom => ((my_size.0, mine.x_mm), (their_size.0, theirs.x_mm)),
+            };
+            if !(here > 0.0 && there > 0.0) {
+                continue;
+            }
+            // Both measured from the middle of the row or column, in mm.
+            let start_here = slide_here - here / 2.0;
+            let start_there = slide_there - there / 2.0;
+            reaches.insert(
+                *edge,
+                Reach {
+                    scale: here / there,
+                    offset: (start_here - start_there) / there,
+                },
+            );
+        }
+        reaches
     }
 
     /// The map as it goes to other computers.
@@ -264,6 +443,23 @@ fn next_to((col, row): (i32, i32), edge: Edge) -> (i32, i32) {
         Edge::Top => (col, row - 1),
         Edge::Bottom => (col, row + 1),
     }
+}
+
+fn detail_key(places: &[Place]) -> Vec<(DeviceId, i64, i64, i64)> {
+    let tenths = |mm: f64| (mm * 10.0).round() as i64;
+    let mut key: Vec<_> = places
+        .iter()
+        .map(|p| {
+            (
+                p.device,
+                tenths(p.x_mm),
+                tenths(p.y_mm),
+                tenths(p.inches.unwrap_or(0.0)),
+            )
+        })
+        .collect();
+    key.sort_unstable();
+    key
 }
 
 fn sort_key(places: &[Place]) -> Vec<(DeviceId, i32, i32)> {
@@ -452,6 +648,105 @@ mod tests {
         assert_eq!(layout.edges(&me)[&Edge::Right], id("pc"));
         assert_eq!(layout.edges(&me)[&Edge::Top], id("mac"));
         assert_eq!(layout.place_of(&me).unwrap().name, "me");
+    }
+
+    #[test]
+    fn screens_of_the_same_size_side_by_side_line_up_exactly() {
+        let layout = row_of_three();
+        let sizes = HashMap::from([
+            (id("laptop"), (300.0, 190.0)),
+            (id("desktop"), (300.0, 190.0)),
+        ]);
+        let reach =
+            layout.reaches(&id("laptop"), &layout.edges(&id("laptop")), &sizes)[&Edge::Right];
+        assert!((reach.across(0.25) - 0.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_small_screen_beside_a_big_one_crosses_at_the_same_height() {
+        let mut layout = row_of_three();
+        // A 14 in laptop (190 mm tall) beside a 27 in screen (336 mm tall),
+        // middles level.
+        let sizes = HashMap::from([
+            (id("laptop"), (310.0, 190.0)),
+            (id("desktop"), (597.0, 336.0)),
+        ]);
+        let edges = layout.edges(&id("laptop"));
+        let out = layout.reaches(&id("laptop"), &edges, &sizes)[&Edge::Right];
+        // The laptop's top is 73 mm below the big screen's top.
+        assert!((out.across(0.0) - 73.0 / 336.0).abs() < 1e-9);
+        assert!((out.across(1.0) - 263.0 / 336.0).abs() < 1e-9);
+        let back =
+            layout.reaches(&id("desktop"), &layout.edges(&id("desktop")), &sizes)[&Edge::Left];
+        assert!(
+            (back.across(out.across(0.4)) - 0.4).abs() < 1e-9,
+            "and back"
+        );
+        assert_eq!(back.across(0.0), 0.0, "above the laptop goes to its top");
+        // Bottoms lined up instead: the laptop slid down by half the difference.
+        layout.slide(&id("laptop"), 0.0, 73.0);
+        let out = layout.reaches(&id("laptop"), &edges, &sizes)[&Edge::Right];
+        assert!((out.across(1.0) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn an_unknown_size_stretches_end_to_end() {
+        let layout = row_of_three();
+        let sizes = HashMap::from([(id("laptop"), (310.0, 190.0))]);
+        assert!(
+            layout
+                .reaches(&id("laptop"), &layout.edges(&id("laptop")), &sizes)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn slides_and_sizes_reach_every_computer() {
+        let mut here = row_of_three();
+        let mut there = row_of_three();
+        here.slide(&id("mac"), 0.0, 40.0);
+        here.set_inches(&id("laptop"), Some(14.0));
+        assert!(there.adopt(here.version, &here.to_wire()));
+        assert!(there.adopt_details(here.version, &here.details_to_wire()));
+        assert_eq!(there.places, here.places);
+        assert!(!there.adopt_details(here.version, &here.details_to_wire()));
+    }
+
+    #[test]
+    fn a_map_from_an_older_version_keeps_the_slides() {
+        let mut here = row_of_three();
+        here.slide(&id("mac"), 0.0, 40.0);
+        let mut older = row_of_three();
+        older.version = here.version + 1;
+        older.move_to(id("mac"), "mac", 0, 1);
+        assert!(here.adopt(older.version, &older.to_wire()));
+        assert_eq!(here.place_of(&id("mac")).unwrap().y_mm, 40.0);
+    }
+
+    #[test]
+    fn two_slides_at_the_same_moment_settle_on_the_same_one() {
+        let mut one = row_of_three();
+        let mut two = row_of_three();
+        one.slide(&id("mac"), 0.0, 10.0);
+        two.slide(&id("mac"), 0.0, -10.0);
+        let (from_one, from_two) = (one.details_to_wire(), two.details_to_wire());
+        let first = one.adopt_details(two.version, &from_two);
+        let second = two.adopt_details(one.version, &from_one);
+        assert_ne!(first, second, "exactly one of them gives way");
+        assert_eq!(one.places, two.places);
+    }
+
+    #[test]
+    fn a_bad_slide_or_size_is_refused() {
+        let mut layout = row_of_three();
+        let mut details = layout.details_to_wire();
+        details[0].inches = 900.0;
+        assert!(!layout.adopt_details(layout.version, &details));
+        let mut details = layout.details_to_wire();
+        details[0].y_mm = f32::NAN;
+        assert!(!layout.adopt_details(layout.version, &details));
+        layout.set_inches(&id("mac"), Some(2.0));
+        assert_eq!(layout.place_of(&id("mac")).unwrap().inches, None);
     }
 
     #[test]

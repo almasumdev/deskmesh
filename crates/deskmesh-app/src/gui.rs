@@ -31,10 +31,12 @@ const WINDOW_SIZE: (f32, f32) = (760.0, 540.0);
 const CANVAS: (f32, f32) = (540.0, 300.0);
 /// Layout tiles are drawn at this many canvas units per logical pixel.
 const TILE_SCALE: f32 = 0.07;
+/// Layout tiles are drawn at this many canvas units per mm of real screen.
+const TILE_PER_MM: f32 = 0.3;
 /// The size of a computer whose screen size isn't known right now.
 const UNKNOWN_TILE: (f32, f32) = (134.0, 75.0);
 /// Space between neighbors on the layout canvas.
-const LAYOUT_GAP: f32 = 2.0;
+const LAYOUT_GAP: f32 = 8.0;
 /// Height kept along the bottom of the canvas for peers without a place.
 const UNPLACED_ROW: f32 = 85.0;
 /// How often to look up this computer's address again.
@@ -57,6 +59,8 @@ struct UiState {
     pair: PairView,
     layout: Layout,
     layout_note: String,
+    /// How big each computer's desktop really is, this one included.
+    desks: HashMap<DeviceId, Desk>,
     sharing: bool,
     rtt: HashMap<DeviceId, VecDeque<f32>>,
     /// Index into `setup_steps()` while the first-run setup is showing.
@@ -244,11 +248,16 @@ struct View {
     update_status: String,
     /// The line in the tray menu, if any.
     update_tray: String,
+    /// The computers as the tray panel lists them.
+    panel_rows: Vec<PanelRow>,
     check_updates: bool,
     notice: String,
     peers: Vec<PeerRow>,
     nearby: Vec<NearbyRow>,
     machines: Vec<MachineBox>,
+    crossings: Vec<CrossingMark>,
+    /// The computer whose screen size can be picked, if any.
+    size_pick: SizePick,
     layout_note: String,
     layout_saved: bool,
     shortcuts: Vec<ShortcutRow>,
@@ -322,6 +331,13 @@ fn apply(window: &AppWindow, new: &View, old: &View) {
     rows!(peers, set_peers);
     rows!(nearby, set_nearby);
     rows!(machines, set_machines);
+    rows!(crossings, set_crossings);
+    if new.size_pick != old.size_pick {
+        b.set_size_pick_id(new.size_pick.id.as_str().into());
+        b.set_size_pick_name(new.size_pick.name.as_str().into());
+        b.set_size_pick_detail(new.size_pick.detail.as_str().into());
+        b.set_size_pick_current(new.size_pick.current);
+    }
     rows!(shortcuts, set_shortcuts);
     rows!(checks, set_checks);
     b.set_update_progress(new.update_progress);
@@ -709,6 +725,31 @@ fn build_view(shared: &Shared) -> View {
             .find(|p| p.id == *id)
             .map_or_else(|| id.to_string(), |p| p.name.clone())
     };
+    // Whose keyboard and mouse are in use, and which computer they control.
+    let (in_use, controlled) = match state.mode {
+        Some(Mode::Sending(id)) => (Some(node.id()), Some(id)),
+        Some(Mode::Receiving(id)) => (Some(id), Some(node.id())),
+        _ => (Some(node.id()), None),
+    };
+    let panel_state = |id: DeviceId, online: bool| {
+        if in_use == Some(id) {
+            "In use"
+        } else if controlled == Some(id) {
+            "Controlled"
+        } else if online {
+            "Connected"
+        } else {
+            "Offline"
+        }
+    };
+    let mut panel_rows = vec![PanelRow {
+        name: format!("{} (this one)", shared.info.name).into(),
+        state: panel_state(node.id(), true).into(),
+    }];
+    panel_rows.extend(peers.iter().map(|p| PanelRow {
+        name: p.name.as_str().into(),
+        state: panel_state(p.id, connections.iter().any(|c| c.id == p.id)).into(),
+    }));
     let peer_rows: Vec<PeerRow> = peers
         .iter()
         .enumerate()
@@ -847,7 +888,17 @@ fn build_view(shared: &Shared) -> View {
         });
     }
 
-    let machines = layout_tiles(shared.node.id(), info, &state.layout, &peers, &connections);
+    let facts = MapFacts {
+        me: shared.node.id(),
+        info,
+        layout: &state.layout,
+        peers: &peers,
+        connections: &connections,
+        desks: &state.desks,
+    };
+    let machines = layout_tiles(&facts);
+    let crossings = crossing_marks(&facts, &machines);
+    let size_pick = size_pick(&facts);
     let (checks, needs_permissions) = permission_checks();
     let granted = deskmesh_platform::permissions();
     let this_address = {
@@ -890,6 +941,7 @@ fn build_view(shared: &Shared) -> View {
         update_has_notes: matches!(update_stage, "available" | "done"),
         update_ready: state.update.is_some() && state.update_stage == UpdateStage::Idle,
         update_status: state.update_status.clone(),
+        panel_rows,
         update_tray: if state.update_stage == UpdateStage::Idle {
             state.update.as_ref().map_or_else(String::new, |update| {
                 format!("Update to version {}", update.version)
@@ -912,6 +964,8 @@ fn build_view(shared: &Shared) -> View {
         peers: peer_rows,
         nearby: nearby_rows,
         machines,
+        crossings,
+        size_pick,
         layout_note: state.layout_note.clone(),
         layout_saved: !state.layout_note.starts_with("Could not"),
         shortcuts,
@@ -946,9 +1000,129 @@ fn build_view(shared: &Shared) -> View {
     }
 }
 
+/// How big a desktop really is, in mm, as the computer itself says.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Desk {
+    width_mm: f64,
+    height_mm: f64,
+    /// False when it's a guess from the system's scaling.
+    measured: bool,
+}
+
+/// Screen sizes someone can pick for a computer that doesn't say, in inches.
+const SIZE_CHOICES: [(f64, &str); 7] = [
+    (13.3, "13 in"),
+    (14.0, "14 in"),
+    (15.6, "15.6 in"),
+    (16.0, "16 in"),
+    (17.3, "17 in"),
+    (24.0, "24 in"),
+    (27.0, "27 in"),
+];
+
+/// How close, in mm, a slide has to come to lining up with a neighbor to snap
+/// to it.
+const SNAP_MM: f64 = 12.0;
+
+/// Everything the layout page draws from.
+struct MapFacts<'a> {
+    me: DeviceId,
+    info: &'a DeviceInfo,
+    layout: &'a Layout,
+    peers: &'a [deskmesh_net::Peer],
+    connections: &'a [deskmesh_net::Connection],
+    desks: &'a HashMap<DeviceId, Desk>,
+}
+
+impl MapFacts<'_> {
+    fn device_info(&self, device: &DeviceId) -> Option<&DeviceInfo> {
+        if *device == self.me {
+            return Some(self.info);
+        }
+        self.connections
+            .iter()
+            .find(|c| c.id == *device)
+            .map(|c| &c.device)
+    }
+
+    /// A computer's desktop in mm: as it says, or else a guess from its
+    /// pixels at the usual 96 to the inch.
+    fn size_mm(&self, device: &DeviceId) -> Option<(f64, f64)> {
+        if let Some(desk) = self.desks.get(device) {
+            return Some((desk.width_mm, desk.height_mm));
+        }
+        self.device_info(device).map(|info| {
+            let (w, h) = logical_size(info);
+            (f64::from(w) / 96.0 * 25.4, f64::from(h) / 96.0 * 25.4)
+        })
+    }
+
+    fn sizes(&self) -> Vec<(f32, f32)> {
+        self.layout
+            .places
+            .iter()
+            .map(|place| {
+                self.size_mm(&place.device).map_or(UNKNOWN_TILE, |(w, h)| {
+                    (
+                        (w as f32 * TILE_PER_MM).max(40.0),
+                        (h as f32 * TILE_PER_MM).max(26.0),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    fn slides(&self) -> Vec<(f32, f32)> {
+        self.layout
+            .places
+            .iter()
+            .map(|place| {
+                (
+                    place.x_mm as f32 * TILE_PER_MM,
+                    place.y_mm as f32 * TILE_PER_MM,
+                )
+            })
+            .collect()
+    }
+
+    fn grid(&self) -> LayoutGrid {
+        let has_unplaced = self
+            .peers
+            .iter()
+            .any(|p| self.layout.place_of(&p.id).is_none());
+        LayoutGrid::new(self.layout, &self.sizes(), &self.slides(), has_unplaced)
+    }
+
+    /// The screen's size in words, like "27 in" or "14 in · set by you".
+    fn size_words(&self, device: &DeviceId) -> Option<String> {
+        if let Some(inches) = self.layout.place_of(device).and_then(|p| p.inches) {
+            return Some(format!("{} · set by you", inches_words(inches)));
+        }
+        let desk = self.desks.get(device).filter(|d| d.measured)?;
+        // A desktop over several screens has no one size.
+        if self
+            .device_info(device)
+            .is_some_and(|i| i.screens.len() > 1)
+        {
+            return None;
+        }
+        let inches = desk.width_mm.hypot(desk.height_mm) / 25.4;
+        Some(inches_words((inches * 2.0).round() / 2.0))
+    }
+}
+
+fn inches_words(inches: f64) -> String {
+    if (inches - inches.round()).abs() < 0.05 {
+        format!("{inches:.0} in")
+    } else {
+        format!("{inches:.1} in")
+    }
+}
+
 /// How the shared map fits on the canvas. Each column is as wide as its widest
-/// computer and each row as tall as its tallest, so neighbors touch. All of it
-/// shrinks if it is too big, and it is centered.
+/// computer and each row as tall as its tallest, with room for how far they
+/// are slid, so neighbors touch. All of it shrinks if it is too big, and it is
+/// centered.
 struct LayoutGrid {
     origin: (f32, f32),
     /// Width of each column and height of each row, already shrunk.
@@ -959,7 +1133,12 @@ struct LayoutGrid {
 }
 
 impl LayoutGrid {
-    fn new(layout: &Layout, sizes: &[(f32, f32)], has_unplaced: bool) -> Self {
+    fn new(
+        layout: &Layout,
+        sizes: &[(f32, f32)],
+        slides: &[(f32, f32)],
+        has_unplaced: bool,
+    ) -> Self {
         let span = |values: Vec<i32>| {
             let first = values.iter().copied().min().unwrap_or(0);
             let last = values.iter().copied().max().unwrap_or(0);
@@ -969,13 +1148,13 @@ impl LayoutGrid {
         let (first_row, rows) = span(layout.places.iter().map(|p| p.row).collect());
         let mut columns = vec![0.0_f32; cols];
         let mut heights = vec![0.0_f32; rows];
-        for (place, (w, h)) in layout.places.iter().zip(sizes) {
+        for ((place, (w, h)), (dx, dy)) in layout.places.iter().zip(sizes).zip(slides) {
             let (col, row) = (
                 (place.col - first_col) as usize,
                 (place.row - first_row) as usize,
             );
-            columns[col] = columns[col].max(w + LAYOUT_GAP);
-            heights[row] = heights[row].max(h + LAYOUT_GAP);
+            columns[col] = columns[col].max(w + 2.0 * dx.abs() + LAYOUT_GAP);
+            heights[row] = heights[row].max(h + 2.0 * dy.abs() + LAYOUT_GAP);
         }
         // A gap in the map still gets room, so something can be dropped there.
         for width in &mut columns {
@@ -995,7 +1174,7 @@ impl LayoutGrid {
         let height = CANVAS.1 - if has_unplaced { UNPLACED_ROW } else { 0.0 };
         let scale = ((CANVAS.0 - 24.0) / columns.iter().sum::<f32>())
             .min((height - 24.0) / heights.iter().sum::<f32>())
-            .min(1.0);
+            .min(1.6);
         for size in columns.iter_mut().chain(&mut heights) {
             *size *= scale;
         }
@@ -1011,19 +1190,33 @@ impl LayoutGrid {
         }
     }
 
-    /// Where a computer of this size is drawn, in the middle of its cell: left,
-    /// top, width and height.
-    fn tile(&self, col: i32, row: i32, (w, h): (f32, f32)) -> (f32, f32, f32, f32) {
-        let (col, row) = ((col - self.first.0) as usize, (row - self.first.1) as usize);
+    /// Where a computer of this size is drawn: in the middle of its cell, moved
+    /// by its slide. Left, top, width and height.
+    fn tile(
+        &self,
+        col: i32,
+        row: i32,
+        (w, h): (f32, f32),
+        (dx, dy): (f32, f32),
+    ) -> (f32, f32, f32, f32) {
+        let (mid_x, mid_y) = self.cell_middle(col, row);
         let (w, h) = (w * self.scale, h * self.scale);
-        let left = self.origin.0 + self.columns[..col].iter().sum::<f32>();
-        let top = self.origin.1 + self.rows[..row].iter().sum::<f32>();
         (
-            left + (self.columns[col] - w) / 2.0,
-            top + (self.rows[row] - h) / 2.0,
+            mid_x - w / 2.0 + dx * self.scale,
+            mid_y - h / 2.0 + dy * self.scale,
             w,
             h,
         )
+    }
+
+    fn cell_middle(&self, col: i32, row: i32) -> (f32, f32) {
+        let (left, top, width, height) = self.cell(col, row);
+        (left + width / 2.0, top + height / 2.0)
+    }
+
+    /// Canvas units per mm.
+    fn per_mm(&self) -> f32 {
+        TILE_PER_MM * self.scale
     }
 
     /// Where a cell is, including a new one beside the map: left, top, width and
@@ -1075,60 +1268,68 @@ impl LayoutGrid {
     }
 }
 
-/// How big each computer on the map is drawn, in the order of the map.
-fn tile_sizes(
-    me: DeviceId,
-    info: &DeviceInfo,
-    layout: &Layout,
-    connections: &[deskmesh_net::Connection],
-) -> Vec<(f32, f32)> {
-    layout
+/// Where a screen dropped this far from the middle of its row and column ends
+/// up, in mm: lined up with a neighbor when it is close to that, and never
+/// slid so far that it stops touching its row.
+fn settle_slide(facts: &MapFacts, device: &DeviceId, x_mm: f64, y_mm: f64) -> (f64, f64) {
+    let Some(mine) = facts.layout.place_of(device) else {
+        return (0.0, 0.0);
+    };
+    let Some((my_w, my_h)) = facts.size_mm(device) else {
+        return (0.0, 0.0);
+    };
+    let settle = |wanted: f64, mine_len: f64, others: Vec<(f64, f64)>| {
+        if others.is_empty() {
+            return 0.0;
+        }
+        let longest = others.iter().map(|o| o.1).fold(mine_len, f64::max);
+        let wanted = wanted.clamp(-longest / 2.0, longest / 2.0);
+        let mut lines = vec![0.0];
+        for (slide, len) in others {
+            lines.extend([
+                slide,
+                slide - len / 2.0 + mine_len / 2.0,
+                slide + len / 2.0 - mine_len / 2.0,
+            ]);
+        }
+        lines
+            .into_iter()
+            .filter(|line| (line - wanted).abs() <= SNAP_MM)
+            .min_by(|a, b| (a - wanted).abs().total_cmp(&(b - wanted).abs()))
+            .unwrap_or(wanted)
+    };
+    let others: Vec<_> = facts
+        .layout
         .places
         .iter()
-        .map(|place| {
-            if place.device == me {
-                return tile_size(logical_size(info));
-            }
-            connections
-                .iter()
-                .find(|c| c.id == place.device)
-                .map_or(UNKNOWN_TILE, |c| tile_size(logical_size(&c.device)))
-        })
-        .collect()
-}
-
-fn layout_grid(
-    me: DeviceId,
-    info: &DeviceInfo,
-    layout: &Layout,
-    peers: &[deskmesh_net::Peer],
-    connections: &[deskmesh_net::Connection],
-) -> LayoutGrid {
-    let has_unplaced = peers.iter().any(|p| layout.place_of(&p.id).is_none());
-    LayoutGrid::new(
-        layout,
-        &tile_sizes(me, info, layout, connections),
-        has_unplaced,
-    )
+        .filter(|p| p.device != *device)
+        .filter_map(|p| facts.size_mm(&p.device).map(|size| (p, size)))
+        .collect();
+    let in_row = others
+        .iter()
+        .filter(|(p, _)| p.row == mine.row)
+        .map(|(p, (_, h))| (p.y_mm, *h))
+        .collect();
+    let in_column = others
+        .iter()
+        .filter(|(p, _)| p.col == mine.col)
+        .map(|(p, (w, _))| (p.x_mm, *w))
+        .collect();
+    (settle(x_mm, my_w, in_column), settle(y_mm, my_h, in_row))
 }
 
 /// Every computer where it sits on the shared map, the same on all of them, and
 /// peers without a place along the bottom.
-fn layout_tiles(
-    me: DeviceId,
-    info: &DeviceInfo,
-    layout: &Layout,
-    peers: &[deskmesh_net::Peer],
-    connections: &[deskmesh_net::Connection],
-) -> Vec<MachineBox> {
-    let grid = layout_grid(me, info, layout, peers, connections);
-    let sizes = tile_sizes(me, info, layout, connections);
-    let edges = layout.edges(&me);
+fn layout_tiles(facts: &MapFacts) -> Vec<MachineBox> {
+    let grid = facts.grid();
+    let sizes = facts.sizes();
+    let slides = facts.slides();
+    let edges = facts.layout.edges(&facts.me);
     let mut tiles = Vec::new();
-    for (place, size) in layout.places.iter().zip(sizes) {
-        let is_self = place.device == me;
-        let paired = peers.iter().find(|p| p.id == place.device);
-        let online = is_self || connections.iter().any(|c| c.id == place.device);
+    for ((place, drawn), slide) in facts.layout.places.iter().zip(sizes).zip(slides) {
+        let is_self = place.device == facts.me;
+        let paired = facts.peers.iter().find(|p| p.id == place.device);
+        let online = is_self || facts.connections.iter().any(|c| c.id == place.device);
         let edge = edges
             .iter()
             .find(|(_, id)| **id == place.device)
@@ -1140,8 +1341,12 @@ fn layout_tiles(
             Some(Edge::Bottom) => "Below",
             None => "Not next to this one",
         };
+        let size = facts.size_words(&place.device);
         let detail = if is_self {
-            "This computer".to_string()
+            match &size {
+                Some(size) => format!("This computer · {size}"),
+                None => "This computer".to_string(),
+            }
         } else if paired.is_none() {
             "Not connected to this one".to_string()
         } else if online {
@@ -1150,18 +1355,23 @@ fn layout_tiles(
             format!("{where_it_is} · offline")
         };
         let name = paired.map_or(place.name.as_str(), |p| p.name.as_str());
-        let (x, y, width, height) = grid.tile(place.col, place.row, size);
-        let screens = if is_self {
-            describe_screens(info)
-        } else {
-            connections
-                .iter()
-                .find(|c| c.id == place.device)
-                .map_or_else(String::new, |c| describe_screens(&c.device))
-        };
+        let (x, y, width, height) = grid.tile(place.col, place.row, drawn, slide);
+        let screens = facts
+            .device_info(&place.device)
+            .filter(|_| !is_self)
+            .map(|info| match &size {
+                Some(size) => format!("{size} · {}", describe_screens(info)),
+                None => describe_screens(info),
+            })
+            .unwrap_or_default();
         tiles.push(MachineBox {
             id: place.device.to_hex().into(),
-            name: if is_self { info.name.as_str() } else { name }.into(),
+            name: if is_self {
+                facts.info.name.as_str()
+            } else {
+                name
+            }
+            .into(),
             detail: detail.into(),
             screens: screens.into(),
             x,
@@ -1174,11 +1384,11 @@ fn layout_tiles(
         });
     }
     let mut unplaced_x = 12.0;
-    for peer in peers {
-        if layout.place_of(&peer.id).is_some() {
+    for peer in facts.peers {
+        if facts.layout.place_of(&peer.id).is_some() {
             continue;
         }
-        let live = connections.iter().find(|c| c.id == peer.id);
+        let live = facts.connections.iter().find(|c| c.id == peer.id);
         let (w, h) = live.map_or(UNKNOWN_TILE, |c| tile_size(logical_size(&c.device)));
         let h = h.min(UNPLACED_ROW - 10.0);
         tiles.push(MachineBox {
@@ -1204,6 +1414,104 @@ fn layout_tiles(
         unplaced_x += w + 8.0;
     }
     tiles
+}
+
+/// A computer whose desktop doesn't say how big its screen is, so someone can
+/// pick it.
+#[derive(Default, Clone, PartialEq)]
+struct SizePick {
+    /// Empty when there is none.
+    id: String,
+    name: String,
+    detail: String,
+    /// Index into `SIZE_CHOICES`, or -1.
+    current: i32,
+}
+
+fn size_pick(facts: &MapFacts) -> SizePick {
+    let pickable = facts.layout.places.iter().find(|place| {
+        let unknown = facts.desks.get(&place.device).is_some_and(|d| !d.measured);
+        (unknown || place.inches.is_some()) && facts.device_info(&place.device).is_some()
+    });
+    let Some(place) = pickable else {
+        return SizePick::default();
+    };
+    let Some(info) = facts.device_info(&place.device) else {
+        return SizePick::default();
+    };
+    let current = place
+        .inches
+        .and_then(|inches| {
+            SIZE_CHOICES
+                .iter()
+                .position(|(choice, _)| (choice - inches).abs() < 0.05)
+        })
+        .map_or(-1, |i| i as i32);
+    let whose = if place.device == facts.me {
+        "This computer's desktop"
+    } else {
+        "Its desktop"
+    };
+    SizePick {
+        id: place.device.to_hex(),
+        name: if place.device == facts.me {
+            facts.info.name.clone()
+        } else {
+            place.name.clone()
+        },
+        detail: format!(
+            "{} · {}. {whose} doesn't report the screen's size, so pick it, and the pointer \
+             moves the same distance here as everywhere else.",
+            info.os,
+            describe_screens(info)
+        ),
+        current,
+    }
+}
+
+/// Where the pointer crosses between neighbors on the map: the stretch of the
+/// edge they share.
+fn crossing_marks(facts: &MapFacts, tiles: &[MachineBox]) -> Vec<CrossingMark> {
+    let tile = |device: &DeviceId| {
+        let hex = device.to_hex();
+        tiles.iter().find(|t| t.placed && t.id.as_str() == hex)
+    };
+    let mut marks = Vec::new();
+    for place in &facts.layout.places {
+        let Some(here) = tile(&place.device) else {
+            continue;
+        };
+        let edges = facts.layout.edges(&place.device);
+        if let Some(there) = edges.get(&Edge::Right).and_then(&tile) {
+            let (top, bottom) = (
+                here.y.max(there.y),
+                (here.y + here.height).min(there.y + there.height),
+            );
+            if bottom - top > 4.0 {
+                marks.push(CrossingMark {
+                    x: (here.x + here.width + there.x) / 2.0 - 1.5,
+                    y: top + 2.0,
+                    width: 3.0,
+                    height: bottom - top - 4.0,
+                });
+            }
+        }
+        if let Some(there) = edges.get(&Edge::Bottom).and_then(&tile) {
+            let (left, right) = (
+                here.x.max(there.x),
+                (here.x + here.width).min(there.x + there.width),
+            );
+            if right - left > 4.0 {
+                marks.push(CrossingMark {
+                    x: left + 2.0,
+                    y: (here.y + here.height + there.y) / 2.0 - 1.5,
+                    width: right - left - 4.0,
+                    height: 3.0,
+                });
+            }
+        }
+    }
+    marks
 }
 
 fn device_id(hex: &str) -> Option<DeviceId> {
@@ -1430,6 +1738,13 @@ fn on_event(shared: &Shared, event: KvmEvent) {
             {
                 state.notice = None;
             }
+            if let Some(desk) = state.desks.get(&shared.node.id()) {
+                netcmd::send_size(
+                    &shared.node,
+                    &id,
+                    (desk.width_mm, desk.height_mm, desk.measured),
+                );
+            }
             if state.layout.include(id, &device.name) {
                 layout_changed(shared, &mut state);
                 netcmd::share_layout(&shared.node, &state.layout);
@@ -1441,6 +1756,51 @@ fn on_event(shared: &Shared, event: KvmEvent) {
         KvmEvent::Node(NodeEvent::Disconnected { id, reason, .. }) => {
             state.lost_because.insert(id, reason);
             update_neighbors(shared, &state);
+        }
+        KvmEvent::Desk {
+            width_mm,
+            height_mm,
+            measured,
+        } => {
+            let desk = Desk {
+                width_mm,
+                height_mm,
+                measured,
+            };
+            let me = shared.node.id();
+            if state.desks.insert(me, desk) != Some(desk) {
+                for connection in shared.node.connections() {
+                    netcmd::send_size(
+                        &shared.node,
+                        &connection.id,
+                        (width_mm, height_mm, measured),
+                    );
+                }
+                update_neighbors(shared, &state);
+            }
+        }
+        KvmEvent::PeerSize {
+            id,
+            width_mm,
+            height_mm,
+            measured,
+        } => {
+            let desk = Desk {
+                width_mm,
+                height_mm,
+                measured,
+            };
+            if state.desks.insert(id, desk) != Some(desk) {
+                update_neighbors(shared, &state);
+            }
+        }
+        KvmEvent::PeerPlacement {
+            version, places, ..
+        } => {
+            if state.layout.adopt_details(version, &places) {
+                layout_changed(shared, &mut state);
+                netcmd::share_layout(&shared.node, &state.layout);
+            }
         }
         KvmEvent::PeerArrangement {
             version, places, ..
@@ -1517,11 +1877,27 @@ fn reach_sentence(layout: &Layout, me: &DeviceId) -> String {
     }
 }
 
-/// Tells sharing which computers the pointer can reach from here right now.
+/// Tells sharing which computers the pointer can reach from here right now,
+/// and how their screens line up with this one at real size.
 fn update_neighbors(shared: &Shared, state: &UiState) {
     if let Some(kvm) = &shared.kvm {
+        let me = shared.node.id();
         let connected: Vec<DeviceId> = shared.node.connections().iter().map(|c| c.id).collect();
-        kvm.set_layout(state.layout.edges_among(&shared.node.id(), &connected));
+        let edges = state.layout.edges_among(&me, &connected);
+        let sizes: HashMap<DeviceId, (f64, f64)> = state
+            .desks
+            .iter()
+            .map(|(id, desk)| (*id, (desk.width_mm, desk.height_mm)))
+            .collect();
+        let reach = state
+            .layout
+            .reaches(&me, &edges, &sizes)
+            .into_iter()
+            .filter_map(|(edge, reach)| edges.get(&edge).map(|to| (edge, (*to, reach))))
+            .collect();
+        kvm.set_layout(edges);
+        kvm.set_reach(reach);
+        kvm.set_screen_inches(state.layout.place_of(&me).and_then(|p| p.inches));
     }
 }
 
@@ -1703,6 +2079,7 @@ pub fn run(hidden: bool) -> Result<()> {
     }
     let last_view = Rc::new(std::cell::RefCell::new(View::default()));
     let tray: Rc<std::cell::RefCell<Option<Tray>>> = Rc::default();
+    let panel = Rc::new(crate::panel::Panel::new()?);
 
     // Closing the window leaves DeskMesh running, tray or not. Opening the app
     // again shows this copy, and Settings has a way to quit.
@@ -1730,6 +2107,7 @@ pub fn run(hidden: bool) -> Result<()> {
         let weak = window.as_weak();
         let last_view = Rc::clone(&last_view);
         let tray = Rc::clone(&tray);
+        let panel = Rc::clone(&panel);
         REFRESH.with(|f| {
             *f.borrow_mut() = Some(Box::new(move |shared: &Shared| {
                 let view = build_view(shared);
@@ -1737,6 +2115,7 @@ pub fn run(hidden: bool) -> Result<()> {
                 let mut last = last_view.borrow_mut();
                 if view != *last {
                     apply(&window, &view, &last);
+                    apply_panel(panel.window(), &view, &last);
                     *last = view.clone();
                 }
                 if let Some(tray) = tray.borrow().as_ref() {
@@ -1751,6 +2130,8 @@ pub fn run(hidden: bool) -> Result<()> {
     }
 
     connect_callbacks(&window, &shared, &refresh);
+    connect_panel(&panel, &window, &shared, &refresh);
+    PANEL.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&panel)));
 
     {
         let weak = window.as_weak();
@@ -1862,6 +2243,13 @@ pub fn run(hidden: bool) -> Result<()> {
                 let shared = Arc::clone(&shared);
                 let refresh = Arc::clone(&refresh);
                 let _ = slint::invoke_from_event_loop(move || match action {
+                    TrayAction::Panel(spot) => {
+                        PANEL.with(|slot| {
+                            if let Some(panel) = slot.borrow().as_ref() {
+                                panel.toggle(spot);
+                            }
+                        });
+                    }
                     TrayAction::Open => {
                         if let Some(window) = weak.upgrade() {
                             show_window(&window);
@@ -1924,6 +2312,75 @@ type RefreshFn = Box<dyn Fn(&Shared)>;
 thread_local! {
     /// The window-side refresh, which only the main thread may run.
     static REFRESH: std::cell::RefCell<Option<RefreshFn>> = const { std::cell::RefCell::new(None) };
+    /// The tray panel, which only the main thread may touch.
+    static PANEL: std::cell::RefCell<Option<Rc<crate::panel::Panel>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Fills the tray panel from the view.
+fn apply_panel(panel: &TrayPanel, view: &View, old: &View) {
+    panel.set_sharing(view.sharing);
+    if view.heading != old.heading {
+        panel.set_heading(view.heading.as_str().into());
+    }
+    if view.heading_detail != old.heading_detail {
+        panel.set_heading_detail(view.heading_detail.as_str().into());
+    }
+    if view.panel_rows != old.panel_rows {
+        panel.set_rows(model(&view.panel_rows));
+    }
+    if view.update_tray != old.update_tray {
+        let title = view
+            .update_tray
+            .strip_prefix("Update to version ")
+            .map_or_else(String::new, |version| format!("Version {version} is ready"));
+        panel.set_update_title(title.into());
+    }
+}
+
+/// Connects the tray panel's buttons.
+fn connect_panel(
+    panel: &Rc<crate::panel::Panel>,
+    window: &AppWindow,
+    shared: &Arc<Shared>,
+    refresh: &Arc<dyn Fn() + Send + Sync>,
+) {
+    let p = panel.window();
+    {
+        let (shared, refresh) = (Arc::clone(shared), Arc::clone(refresh));
+        p.on_toggle_sharing(move |on| {
+            set_sharing(&shared, on);
+            refresh();
+        });
+    }
+    {
+        let (panel, weak) = (Rc::downgrade(panel), window.as_weak());
+        p.on_open_app(move || {
+            if let Some(panel) = panel.upgrade() {
+                panel.hide();
+            }
+            if let Some(window) = weak.upgrade() {
+                show_window(&window);
+            }
+        });
+    }
+    {
+        let (panel, weak) = (Rc::downgrade(panel), window.as_weak());
+        let (shared, refresh) = (Arc::clone(shared), Arc::clone(refresh));
+        p.on_get_update(move || {
+            if let Some(panel) = panel.upgrade() {
+                panel.hide();
+            }
+            if let Some(window) = weak.upgrade() {
+                window.set_pane(0);
+                show_window(&window);
+            }
+            start_update(&shared, &refresh);
+        });
+    }
+    p.on_quit_app(|| {
+        let _ = slint::quit_event_loop();
+    });
 }
 
 fn connect_callbacks(
@@ -2130,13 +2587,16 @@ fn connect_callbacks(
                 return;
             };
             let state = shared.state();
-            let grid = layout_grid(
-                shared.node.id(),
-                &shared.info,
-                &state.layout,
-                &shared.node.peers(),
-                &shared.node.connections(),
-            );
+            let (peers, connections) = (shared.node.peers(), shared.node.connections());
+            let grid = MapFacts {
+                me: shared.node.id(),
+                info: &shared.info,
+                layout: &state.layout,
+                peers: &peers,
+                connections: &connections,
+                desks: &state.desks,
+            }
+            .grid();
             let (col, row) = grid.cell_at(x, y);
             let (left, top, width, height) = grid.cell(col, row);
             let backend = window.global::<Backend>();
@@ -2269,15 +2729,36 @@ fn connect_callbacks(
             let Some(id) = device_id(&hex) else { return };
             let me = shared.node.id();
             let peers = shared.node.peers();
+            let connections = shared.node.connections();
             let mut state = shared.state();
-            let grid = layout_grid(
+            let facts = MapFacts {
                 me,
-                &shared.info,
-                &state.layout,
-                &peers,
-                &shared.node.connections(),
-            );
+                info: &shared.info,
+                layout: &state.layout,
+                peers: &peers,
+                connections: &connections,
+                desks: &state.desks,
+            };
+            let grid = facts.grid();
             let (col, row) = grid.cell_at(x, y);
+            // Dropped in its own place: slid up, down or sideways to line up
+            // with the desk.
+            if let Some(place) = state.layout.place_of(&id)
+                && (place.col, place.row) == (col, row)
+            {
+                let (mid_x, mid_y) = grid.cell_middle(col, row);
+                let (x_mm, y_mm) = (
+                    f64::from((x - mid_x) / grid.per_mm()),
+                    f64::from((y - mid_y) / grid.per_mm()),
+                );
+                let (x_mm, y_mm) = settle_slide(&facts, &id, x_mm, y_mm);
+                state.layout.slide(&id, x_mm, y_mm);
+                layout_changed(&shared, &mut state);
+                netcmd::share_layout(&shared.node, &state.layout);
+                drop(state);
+                refresh();
+                return;
+            }
             let name = if id == me {
                 shared.info.name.clone()
             } else {
@@ -2289,6 +2770,22 @@ fn connect_callbacks(
                     .unwrap_or_default()
             };
             state.layout.move_to(id, &name, col, row);
+            layout_changed(&shared, &mut state);
+            netcmd::share_layout(&shared.node, &state.layout);
+            drop(state);
+            refresh();
+        });
+    }
+    {
+        let (shared, refresh) = (Arc::clone(shared), Arc::clone(refresh));
+        b.on_pick_screen_size(move |hex, index| {
+            let Some(id) = device_id(&hex) else { return };
+            let inches = usize::try_from(index)
+                .ok()
+                .and_then(|i| SIZE_CHOICES.get(i))
+                .map(|(inches, _)| *inches);
+            let mut state = shared.state();
+            state.layout.set_inches(&id, inches);
             layout_changed(&shared, &mut state);
             netcmd::share_layout(&shared.node, &state.layout);
             drop(state);
@@ -2532,10 +3029,16 @@ fn sample_view() -> View {
         online,
         placed: true,
     };
-    let (w, h) = UNKNOWN_TILE;
-    let start = (CANVAS.0 - 3.0 * (w + LAYOUT_GAP)) / 2.0;
-    let col = |n: i32| start + n as f32 * (w + LAYOUT_GAP);
-    let top = (CANVAS.1 - h) / 2.0;
+    // At real size: a 14 in laptop, a 27 in screen and a 21.5 in Mac, the
+    // laptop slid down so the bottoms line up.
+    let sizes = [(310.0, 174.0), (597.0, 336.0), (476.0, 268.0)]
+        .map(|(w, h): (f32, f32)| (w * TILE_PER_MM * 1.25, h * TILE_PER_MM * 1.25));
+    let (w, h) = sizes[1];
+    let start = (CANVAS.0 - sizes.iter().map(|s| s.0 + LAYOUT_GAP).sum::<f32>()) / 2.0;
+    let col = |n: usize| start + sizes[..n].iter().map(|s| s.0 + LAYOUT_GAP).sum::<f32>();
+    let middle = CANVAS.1 / 2.0;
+    let top = |n: usize| middle - sizes[n].1 / 2.0;
+    let laptop_top = middle + h / 2.0 - sizes[0].1;
     View {
         this_name: info.name.clone(),
         this_detail: format!("{} · {}", info.os, describe_screens(&info)),
@@ -2569,16 +3072,56 @@ fn sample_view() -> View {
             me(
                 "Dev Box",
                 col(0),
-                top,
-                w,
-                h,
+                laptop_top,
+                sizes[0].0,
+                sizes[0].1,
                 false,
                 true,
                 "Not next to this one",
             ),
-            me("Office PC", col(1), top, w, h, false, true, "To the left"),
-            me("Studio Mac", col(2), top, w, h, true, true, "This computer"),
+            me(
+                "Office PC",
+                col(1),
+                top(1),
+                w,
+                h,
+                false,
+                true,
+                "To the left",
+            ),
+            me(
+                "Studio Mac",
+                col(2),
+                top(2),
+                sizes[2].0,
+                sizes[2].1,
+                true,
+                true,
+                "This computer · 21.5 in",
+            ),
         ],
+        crossings: vec![
+            CrossingMark {
+                x: col(1) - LAYOUT_GAP / 2.0 - 1.5,
+                y: laptop_top + 2.0,
+                width: 3.0,
+                height: sizes[0].1 - 4.0,
+            },
+            CrossingMark {
+                x: col(2) - LAYOUT_GAP / 2.0 - 1.5,
+                y: top(2) + 2.0,
+                width: 3.0,
+                height: sizes[2].1 - 4.0,
+            },
+        ],
+        size_pick: SizePick {
+            id: "dev-box".into(),
+            name: "Dev Box".into(),
+            detail: "Linux · 1920×1080. Its desktop doesn't report the screen's size, so pick \
+                     it, and the pointer moves the same distance here as everywhere else."
+                .into(),
+            current: 1,
+        },
         layout_note: "Saved on your computers. Move the pointer left to reach Office PC.".into(),
         layout_saved: true,
         shortcuts: vec![
@@ -2629,6 +3172,7 @@ fn sample_view() -> View {
         update_ready: false,
         update_status: "Up to date".into(),
         update_tray: String::new(),
+        panel_rows: Vec::new(),
         check_updates: true,
         this_address: "192.168.1.12".into(),
         port: "47031".into(),
@@ -2887,7 +3431,50 @@ pub fn snapshot(dir: &str) -> Result<()> {
             )?;
         }
     }
-    println!("Wrote {} images to {dir}", screens.len() * 2);
+    // The tray panel, on the same surface once the window is gone.
+    let _ = window.hide();
+    let panel = TrayPanel::new()?;
+    let (width, height) = ((300.0 * scale) as u32, (330.0 * scale) as u32);
+    surface.set_size(slint::PhysicalSize::new(width, height));
+    panel.show()?;
+    let sample = View {
+        update_tray: "Update to version 0.1.17".into(),
+        panel_rows: vec![
+            PanelRow {
+                name: "Office PC".into(),
+                state: "In use".into(),
+            },
+            PanelRow {
+                name: "Studio Mac (this one)".into(),
+                state: "Controlled".into(),
+            },
+            PanelRow {
+                name: "Dev Box".into(),
+                state: "Connected".into(),
+            },
+        ],
+        ..base.clone()
+    };
+    apply_panel(&panel, &sample, &View::default());
+    for (scheme, scheme_name) in [(1, "light"), (2, "dark")] {
+        panel.set_scheme(scheme);
+        let mut pixels = vec![slint::Rgb8Pixel::default(); (width * height) as usize];
+        for _ in 0..3 {
+            slint::platform::update_timers_and_animations();
+            surface.request_redraw();
+            surface.draw_if_needed(|renderer| {
+                renderer.render(&mut pixels, width as usize);
+            });
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        write_png(
+            &format!("{dir}/tray-panel-{scheme_name}.png"),
+            &pixels,
+            width,
+            height,
+        )?;
+    }
+    println!("Wrote {} images to {dir}", screens.len() * 2 + 2);
     Ok(())
 }
 
@@ -2913,15 +3500,15 @@ mod tests {
         layout.include(id("c"), "c");
         layout.move_to(id("c"), "c", 1, 1);
         let sizes = [(96.0, 60.0), (180.0, 110.0), (134.0, 75.0)];
-        let grid = LayoutGrid::new(&layout, &sizes, false);
+        let grid = LayoutGrid::new(&layout, &sizes, &[(0.0, 0.0); 12], false);
         for (place, size) in layout.places.iter().zip(sizes) {
-            let (x, y, w, h) = grid.tile(place.col, place.row, size);
+            let (x, y, w, h) = grid.tile(place.col, place.row, size, (0.0, 0.0));
             let middle = (x + w / 2.0, y + h / 2.0);
             assert_eq!(grid.cell_at(middle.0, middle.1), (place.col, place.row));
         }
-        let (left, top, ..) = grid.tile(0, 0, sizes[0]);
+        let (left, top, ..) = grid.tile(0, 0, sizes[0], (0.0, 0.0));
         assert_eq!(
-            grid.cell_at(left - 5.0, top + 5.0),
+            grid.cell_at(left - LAYOUT_GAP * grid.scale, top + 5.0),
             (-1, 0),
             "beside the map"
         );
@@ -2934,11 +3521,17 @@ mod tests {
         layout.include(id("a"), "a");
         layout.include(id("b"), "b");
         let sizes = [(96.0, 60.0), (180.0, 100.0)];
-        let grid = LayoutGrid::new(&layout, &sizes, false);
-        let (x1, _, w1, h1) = grid.tile(0, 0, sizes[0]);
-        let (x2, _, w2, h2) = grid.tile(1, 0, sizes[1]);
-        assert!((x1 + w1 + LAYOUT_GAP - x2).abs() < 0.01, "they touch");
-        assert!((w1, h1) == sizes[0] && (w2, h2) == sizes[1], "real sizes");
+        let grid = LayoutGrid::new(&layout, &sizes, &[(0.0, 0.0); 12], false);
+        let (x1, _, w1, h1) = grid.tile(0, 0, sizes[0], (0.0, 0.0));
+        let (x2, _, w2, h2) = grid.tile(1, 0, sizes[1], (0.0, 0.0));
+        assert!(
+            (x1 + w1 + LAYOUT_GAP * grid.scale - x2).abs() < 0.01,
+            "only the gap between them"
+        );
+        let same_scale = |(w, h): (f32, f32), (dw, dh): (f32, f32)| {
+            (w - dw * grid.scale).abs() < 0.01 && (h - dh * grid.scale).abs() < 0.01
+        };
+        assert!(same_scale((w1, h1), sizes[0]) && same_scale((w2, h2), sizes[1]));
     }
 
     #[test]
@@ -2948,10 +3541,26 @@ mod tests {
             layout.include(DeviceId::of_certificate(&[n]), "x");
         }
         let sizes = [(180.0, 110.0); 12];
-        let grid = LayoutGrid::new(&layout, &sizes, false);
+        let grid = LayoutGrid::new(&layout, &sizes, &[(0.0, 0.0); 12], false);
         assert!(grid.origin.0 >= 0.0);
-        let (x, _, w, _) = grid.tile(11, 0, sizes[11]);
+        let (x, _, w, _) = grid.tile(11, 0, sizes[11], (0.0, 0.0));
         assert!(x + w <= CANVAS.0);
+    }
+
+    #[test]
+    fn a_slid_screen_is_drawn_lower_and_its_row_makes_room() {
+        let mut layout = Layout::default();
+        let id = |name: &str| DeviceId::of_certificate(name.as_bytes());
+        layout.include(id("a"), "a");
+        layout.include(id("b"), "b");
+        let sizes = [(90.0, 57.0), (180.0, 100.0)];
+        let slides = [(0.0, 20.0), (0.0, 0.0)];
+        let grid = LayoutGrid::new(&layout, &sizes, &slides, false);
+        let (_, level, ..) = grid.tile(0, 0, sizes[0], (0.0, 0.0));
+        let (_, slid, _, h) = grid.tile(0, 0, sizes[0], slides[0]);
+        assert!((slid - level - 20.0 * grid.scale).abs() < 0.01);
+        let (_, top, _, height) = grid.cell(0, 0);
+        assert!(slid + h <= top + height, "still inside its row");
     }
 
     use super::*;

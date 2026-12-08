@@ -158,6 +158,37 @@ pub enum Session {
     HandedBack {
         course: Course,
     },
+    /// Both ways: how big this computer's desktop really is, in millimetres,
+    /// so every computer can draw and cross the screens at real size. Sent on
+    /// connecting and whenever the screens change. `measured` is false when
+    /// nobody knows and the size is a guess from the system's scaling.
+    Size {
+        width_mm: f32,
+        height_mm: f32,
+        measured: bool,
+    },
+    /// Both ways, right after [`Session::Arrangement`] of the same `version`:
+    /// how each screen is slid along its row or column, and the screen sizes
+    /// people picked for computers that don't report theirs.
+    Placement {
+        version: u64,
+        places: Vec<PlaceDetail>,
+    },
+}
+
+/// The part of a computer's place that older versions don't know.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlaceDetail {
+    /// Its device ID in hex.
+    pub device: String,
+    /// How far its screen's middle sits right of its column's middle, in
+    /// millimetres. Matters for the computers above and below it.
+    pub x_mm: f32,
+    /// How far its screen's middle sits below its row's middle, in
+    /// millimetres. Matters for the computers left and right of it.
+    pub y_mm: f32,
+    /// The screen's diagonal in inches as someone picked it, or 0.
+    pub inches: f32,
 }
 
 /// Why a computer won't be controlled.
@@ -339,6 +370,21 @@ mod tests {
         assert_eq!(place(Session::ClipboardStatusRequest), 16);
         assert_eq!(place(Session::Overshoot { past: 0.0 }), 18);
         assert_eq!(place(Session::HandedBack { course }), 19);
+        assert_eq!(
+            place(Session::Size {
+                width_mm: 0.0,
+                height_mm: 0.0,
+                measured: false
+            }),
+            20
+        );
+        assert_eq!(
+            place(Session::Placement {
+                version: 0,
+                places: Vec::new()
+            }),
+            21
+        );
     }
 
     #[test]

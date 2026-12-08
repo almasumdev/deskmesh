@@ -20,7 +20,9 @@ deskmesh-core.workspace = true
 deskmesh-platform.workspace = true
 deskmesh-net.workspace = true
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "signal", "sync"] }
-slint = { version = "1.16.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-femtovg", "software-renderer-systemfonts"] }
+# The winit accessor places and watches the tray panel; it may change between
+# minor versions, so this stays on 1.16.
+slint = { version = "~1.16.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-femtovg", "software-renderer-systemfonts", "unstable-winit-030"] }
 png = "0.18.1"
 auto-launch = "0.6.0"
 serde = { version = "1.0.229", features = ["derive"] }

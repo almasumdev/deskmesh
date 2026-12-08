@@ -335,6 +335,15 @@ async fn stay_online(options: &Options, pair_with: Option<SocketAddr>) -> Result
                         println!("[{:7.2}s] layout updated by the other computer", started.elapsed().as_secs_f64());
                     }
                 }
+                Some(KvmEvent::PeerPlacement { version, places, .. }) => {
+                    let mut layout = Layout::load(&layout_path, node.id(), &my_name)?;
+                    if layout.adopt_details(version, &places) {
+                        layout.save(&layout_path)?;
+                        share_layout(&node, &layout);
+                    }
+                }
+                // Only the window draws and lines up screens at real size.
+                Some(KvmEvent::Desk { .. } | KvmEvent::PeerSize { .. }) => {}
                 Some(KvmEvent::Mode(mode)) => print_mode(&node, mode, started),
                 Some(KvmEvent::PeerStatus(id, status)) => println!("status of {id}: {status:?}"),
                 Some(KvmEvent::Notice(Some(text))) => println!("[{:7.2}s] NOTICE {text}", started.elapsed().as_secs_f64()),
@@ -441,6 +450,29 @@ pub fn send_layout(node: &Node, id: &deskmesh_net::DeviceId, layout: &Layout) {
         Session::Arrangement {
             version: layout.version,
             places: layout.to_wire(),
+        },
+    );
+    node.send(
+        id,
+        Session::Placement {
+            version: layout.version,
+            places: layout.details_to_wire(),
+        },
+    );
+}
+
+/// Tells one peer how big this computer's desktop really is.
+pub fn send_size(
+    node: &Node,
+    id: &deskmesh_net::DeviceId,
+    (width_mm, height_mm, measured): (f64, f64, bool),
+) {
+    node.send(
+        id,
+        Session::Size {
+            width_mm: width_mm as f32,
+            height_mm: height_mm as f32,
+            measured,
         },
     );
 }

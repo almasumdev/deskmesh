@@ -1,8 +1,15 @@
-//! The tray icon and its menu.
+//! The tray icon and its menu. One click opens the tray panel; the menu, on a
+//! right click, is a fallback with the same choices.
+
+/// Where the tray icon is on the screen, in physical pixels: left, top, width
+/// and height. Unknown where the desktop doesn't say.
+pub type IconSpot = Option<(f64, f64, f64, f64)>;
 
 /// What someone chose from the tray.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TrayAction {
+    /// The icon was clicked: show the panel beside it, or hide it.
+    Panel(IconSpot),
     Open,
     ToggleSharing,
     Update,
@@ -39,9 +46,12 @@ fn icon_pixels() -> (Vec<u8>, u32) {
 #[cfg(not(target_os = "linux"))]
 mod imp {
     use std::cell::Cell;
+    use std::sync::Arc;
 
     use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem};
-    use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+    use tray_icon::{
+        Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
+    };
 
     use super::{TrayAction, icon_pixels};
 
@@ -68,6 +78,7 @@ mod imp {
             let image = Icon::from_rgba(rgba, size, size).ok()?;
             let builder = TrayIconBuilder::new()
                 .with_menu(Box::new(menu.clone()))
+                .with_menu_on_left_click(false)
                 .with_tooltip("DeskMesh");
             // macOS tints a template icon to match the menu bar.
             #[cfg(target_os = "macos")]
@@ -81,6 +92,24 @@ mod imp {
                 update.id().clone(),
                 quit.id().clone(),
             );
+            let on_action: Arc<dyn Fn(TrayAction) + Send + Sync> = Arc::new(on_action);
+            let on_click = Arc::clone(&on_action);
+            TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+                if let TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    rect,
+                    ..
+                } = event
+                {
+                    on_click(TrayAction::Panel(Some((
+                        rect.position.x,
+                        rect.position.y,
+                        f64::from(rect.size.width),
+                        f64::from(rect.size.height),
+                    ))));
+                }
+            }));
             MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
                 if event.id == open {
                     on_action(TrayAction::Open);
@@ -157,8 +186,10 @@ mod imp {
             vec![self.icon.clone()]
         }
 
-        fn activate(&mut self, _x: i32, _y: i32) {
-            (self.on_action)(TrayAction::Open);
+        fn activate(&mut self, x: i32, y: i32) {
+            // Wayland doesn't say where the icon is.
+            let spot = (x != 0 || y != 0).then(|| (f64::from(x), f64::from(y), 1.0, 1.0));
+            (self.on_action)(TrayAction::Panel(spot));
         }
 
         fn menu(&self) -> Vec<MenuItem<Self>> {

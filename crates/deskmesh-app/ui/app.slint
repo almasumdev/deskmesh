@@ -47,6 +47,14 @@ export struct MachineBox {
     placed: bool,
 }
 
+// Where the pointer crosses between two screens on the map.
+export struct CrossingMark {
+    x: float,
+    y: float,
+    width: float,
+    height: float,
+}
+
 export struct CheckRow {
     title: string,
     detail: string,
@@ -125,6 +133,12 @@ export global Backend {
     in-out property <bool> adding-address;
     // Layout.
     in property <[MachineBox]> machines;
+    in property <[CrossingMark]> crossings;
+    // A computer whose screen size can be picked; no id means none.
+    in property <string> size-pick-id;
+    in property <string> size-pick-name;
+    in property <string> size-pick-detail;
+    in property <int> size-pick-current: -1;
     in property <string> layout-note;
     in property <bool> layout-saved: true;
     // Settings.
@@ -206,6 +220,7 @@ export global Backend {
     callback update-check();
     callback set-check-updates(bool);
     callback machine-dragged(float /* x */, float /* y */);
+    callback pick-screen-size(string /* id */, int /* index into the sizes */);
     callback set-clipboard-permission(string /* id */, bool /* send */, bool /* receive */);
     callback set-start-at-login(bool);
     callback set-name(string);
@@ -1367,6 +1382,14 @@ component DeskMap inherits Card {
             for machine in Backend.machines: MachineTile {
                 machine: machine;
             }
+            for mark in Backend.crossings: Rectangle {
+                x: mark.x * 1px;
+                y: mark.y * 1px;
+                width: mark.width * 1px;
+                height: mark.height * 1px;
+                border-radius: 1.5px;
+                background: Theme.accent;
+            }
         }
     }
 }
@@ -1384,7 +1407,7 @@ component LayoutPane {
             }
 
             Text {
-                text: "Drag the screens into the same order as on your real desk.";
+                text: "Drawn at real size. Drag the screens into the same order as on your desk, and up or down to line them up.";
                 color: Theme.muted;
                 font-size: 13px;
                 wrap: word-wrap;
@@ -1393,6 +1416,43 @@ component LayoutPane {
 
         DeskMap {
             vertical-stretch: 1;
+        }
+
+        if Backend.size-pick-id != "": Card {
+            HorizontalLayout {
+                padding: 14px;
+                spacing: 14px;
+                VerticalLayout {
+                    spacing: 2px;
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    Name {
+                        text: Backend.size-pick-name;
+                    }
+
+                    Muted {
+                        text: Backend.size-pick-detail;
+                        wrap: word-wrap;
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 4px;
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    Label {
+                        text: "Screen size";
+                    }
+
+                    Pick {
+                        options: ["13 in", "14 in", "15.6 in", "16 in", "17 in", "24 in", "27 in"];
+                        current: Backend.size-pick-current;
+                        picked(i) => {
+                            Backend.pick-screen-size(Backend.size-pick-id, i);
+                        }
+                    }
+                }
+            }
         }
 
         HorizontalLayout {
@@ -2521,5 +2581,175 @@ export component AppWindow inherits Window {
     if Backend.pair-stage != "": PairingDialog {
         width: root.width;
         height: root.height;
+    }
+}
+
+export struct PanelRow {
+    name: string,
+    state: string, // "In use", "Controlled", "Connected", "Offline"
+}
+
+// What one click on the tray icon opens: a small panel beside the icon.
+export component TrayPanel inherits Window {
+    in property <bool> sharing: true;
+    in property <string> heading;
+    in property <string> heading-detail;
+    in property <[PanelRow]> rows;
+    // Empty when there is no update.
+    in property <string> update-title;
+    callback toggle-sharing(bool);
+    callback open-app();
+    callback get-update();
+    callback quit-app();
+    // For rendering sample images: 0 follows the system, 1 light, 2 dark.
+    in property <int> scheme: 0;
+    changed scheme => {
+        Palette.color-scheme = scheme == 2 ? ColorScheme.dark : scheme == 1 ? ColorScheme.light : ColorScheme.unknown;
+    }
+    title: "DeskMesh";
+    no-frame: true;
+    always-on-top: true;
+    // Not see-through: not every desktop draws a see-through window's corners.
+    background: Theme.card;
+    width: 300px;
+    default-font-family: "Figtree";
+    Rectangle {
+        background: Theme.card;
+        border-width: 1px;
+        border-color: Theme.dark ? #2C3650 : #DDE2EC;
+        VerticalLayout {
+            padding: 16px;
+            padding-top: 14px;
+            spacing: 14px;
+            HorizontalLayout {
+                spacing: 10px;
+                Text {
+                    text: "DeskMesh";
+                    color: Theme.fg;
+                    font-size: 14px;
+                    font-weight: 800;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+
+                Text {
+                    text: "Sharing";
+                    color: Theme.muted;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    Switch {
+                        on: root.sharing;
+                        toggled(on) => {
+                            root.toggle-sharing(on);
+                        }
+                    }
+                }
+            }
+
+            VerticalLayout {
+                spacing: 2px;
+                Text {
+                    text: root.heading;
+                    color: Theme.fg;
+                    font-size: 15px;
+                    font-weight: 700;
+                    wrap: word-wrap;
+                }
+
+                Text {
+                    text: root.heading-detail;
+                    color: Theme.muted;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+            }
+
+            if root.rows.length > 0: VerticalLayout {
+                spacing: 8px;
+                Text {
+                    text: "Computers";
+                    color: Theme.muted;
+                    font-size: 11.5px;
+                    font-weight: 700;
+                }
+
+                for row in root.rows: HorizontalLayout {
+                    spacing: 9px;
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 8px;
+                            height: 8px;
+                            border-radius: 4px;
+                            background: row.state == "In use" || row.state == "Controlled" ? Theme.accent-line : row.state == "Offline" ? Theme.dot-off : Theme.ok-dot;
+                        }
+                    }
+
+                    Text {
+                        text: row.name;
+                        color: Theme.fg;
+                        font-size: 13px;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+
+                    Text {
+                        text: row.state;
+                        color: row.state == "In use" ? Theme.accent-text : Theme.muted;
+                        font-size: 12px;
+                        font-weight: row.state == "In use" ? 700 : 400;
+                    }
+                }
+            }
+
+            if root.update-title != "": Rectangle {
+                background: Theme.accent-soft;
+                border-radius: 9px;
+                HorizontalLayout {
+                    padding: 8px;
+                    padding-left: 12px;
+                    spacing: 8px;
+                    Text {
+                        text: root.update-title;
+                        color: Theme.fg;
+                        font-size: 12.5px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+
+                    Btn {
+                        text: "Update";
+                        kind: "primary";
+                        clicked => {
+                            root.get-update();
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                Btn {
+                    text: "Open DeskMesh";
+                    horizontal-stretch: 1;
+                    clicked => {
+                        root.open-app();
+                    }
+                }
+
+                Btn {
+                    text: "Quit";
+                    kind: "ghost";
+                    clicked => {
+                        root.quit-app();
+                    }
+                }
+            }
+        }
     }
 }

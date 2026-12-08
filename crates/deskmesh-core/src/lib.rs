@@ -10,5 +10,5 @@ pub mod layout;
 pub mod runtime;
 
 pub use engine::{ARRIVAL_GUARD, Action, Engine, Inject, LocalInput, Mode, Os, PeerInfo};
-pub use layout::Layout;
+pub use layout::{Layout, Reach};
 pub use runtime::{Kvm, KvmEvent, KvmOptions, KvmStatus};

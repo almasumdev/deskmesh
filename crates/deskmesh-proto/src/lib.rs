@@ -9,12 +9,13 @@ pub mod keys;
 mod session;
 
 pub use session::{
-    Button, ClipboardData, Course, Edge, LayoutPlace, Motion, PeerStatus, Refusal, Session,
+    Button, ClipboardData, Course, Edge, LayoutPlace, Motion, PeerStatus, PlaceDetail, Refusal,
+    Session,
 };
 
 /// Version of the peer-to-peer protocol. Goes up when messages are added, which
 /// older versions skip.
-pub const PROTOCOL_VERSION: u16 = 10;
+pub const PROTOCOL_VERSION: u16 = 11;
 /// The oldest version this one can work with. Only goes up on a change older
 /// versions can't skip. `Hello` and `PairRequest` must never change shape, or
 /// two versions couldn't even tell each other this.

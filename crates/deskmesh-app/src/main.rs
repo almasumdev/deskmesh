@@ -6,6 +6,7 @@ mod gui;
 mod kvmtest;
 mod netcmd;
 mod nettest;
+mod panel;
 mod recorder;
 mod report;
 mod selftest;

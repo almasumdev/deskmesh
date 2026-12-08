@@ -13,7 +13,8 @@ use deskmesh_platform::{
     Obstacle, Origin, PlatformError, RawEvent,
 };
 use deskmesh_proto::{
-    Button, DeviceInfo, Edge, LayoutPlace, Motion, PeerStatus, Refusal, Screen, Session,
+    Button, DeviceInfo, Edge, LayoutPlace, Motion, PeerStatus, PlaceDetail, Refusal, Screen,
+    Session,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::MissedTickBehavior;
@@ -22,6 +23,7 @@ use crate::clipboard_sync;
 use crate::engine::{
     Action, Engine, Inject, LocalInput, Mode, Os, PeerInfo, units_per_logical_by_size,
 };
+use crate::layout::Reach;
 
 /// While forwarding, a heartbeat goes out whenever the pointer has been
 /// still this long, so Wi-Fi radios stay awake and motion stays smooth.
@@ -112,6 +114,26 @@ pub enum KvmEvent {
         version: u64,
         places: Vec<LayoutPlace>,
     },
+    /// The slides and picked screen sizes that go with a peer's map.
+    PeerPlacement {
+        id: DeviceId,
+        version: u64,
+        places: Vec<PlaceDetail>,
+    },
+    /// How big a peer's desktop really is, in mm.
+    PeerSize {
+        id: DeviceId,
+        width_mm: f64,
+        height_mm: f64,
+        measured: bool,
+    },
+    /// How big this computer's desktop really is, in mm, now and whenever it
+    /// changes. Not `measured` when it is a guess from the system's scaling.
+    Desk {
+        width_mm: f64,
+        height_mm: f64,
+        measured: bool,
+    },
     /// A peer's answer to [`Kvm::request_clipboard_status`].
     ClipboardStatus(DeviceId, String),
     /// Something blocks sharing right now (`Some`, with what to tell the
@@ -123,6 +145,8 @@ enum Command {
     RequestStatus(DeviceId),
     Status(oneshot::Sender<KvmStatus>),
     SetLayout(HashMap<Edge, DeviceId>),
+    SetReach(HashMap<Edge, (DeviceId, Reach)>),
+    SetInches(Option<f64>),
     SetPaused(bool),
     SetMayControl(DeviceId, bool),
     SetClipboard { enabled: bool, max_bytes: usize },
@@ -162,9 +186,10 @@ impl Kvm {
         options: KvmOptions,
     ) -> Result<(Self, mpsc::UnboundedReceiver<KvmEvent>), PlatformError> {
         let screens = current_screens()?;
+        let raw_screens = screens.clone();
         let about_screens = describe_screens(&screens);
         let mut engine = Engine::new(Os::from_name(platform::os_name()), screens.0.clone());
-        engine.set_screens_by_size(screens.0, screens.1);
+        engine.set_screens_by_size(screens.0.clone(), screens.1.clone());
         let edges: Vec<Edge> = options.layout.keys().copied().collect();
         engine.set_layout(options.layout);
         engine.set_edge_delay(options.edge_delay, platform::reports_only_edge_arrivals());
@@ -200,6 +225,7 @@ impl Kvm {
 
         let (out, out_rx) = mpsc::unbounded_channel();
         let _ = out.send(KvmEvent::Log(about_screens));
+        let _ = out.send(desk_event(&screens));
         let (commands, commands_rx) = mpsc::unbounded_channel();
         let (changes_tx, clip_changes) = mpsc::unbounded_channel();
         let clipboard = if options.clipboard {
@@ -240,6 +266,8 @@ impl Kvm {
             last_beat: Instant::now(),
             held_up: None,
             edges,
+            raw_screens,
+            inches: None,
             engine,
             node,
             events,
@@ -340,6 +368,17 @@ impl Kvm {
     pub fn set_layout(&self, layout: HashMap<Edge, DeviceId>) {
         let _ = self.commands.send(Command::SetLayout(layout));
     }
+
+    /// Where the pointer lands beyond each edge, at real size.
+    pub fn set_reach(&self, reach: HashMap<Edge, (DeviceId, Reach)>) {
+        let _ = self.commands.send(Command::SetReach(reach));
+    }
+
+    /// The size of this computer's screen as someone picked it, for when the
+    /// system doesn't say.
+    pub fn set_screen_inches(&self, inches: Option<f64>) {
+        let _ = self.commands.send(Command::SetInches(inches));
+    }
 }
 
 /// What to tell the user about an obstacle, when it matters in this mode.
@@ -422,6 +461,56 @@ fn current_screens() -> Result<Screens, PlatformError> {
             (screen, by_size)
         })
         .unzip())
+}
+
+/// Fills in the real size of the screen someone picked a size for: the only
+/// screen, or the main one. A display that states its own size keeps it.
+fn with_picked_size((screens, by_size): &Screens, inches: Option<f64>) -> Screens {
+    let mut by_size = by_size.clone();
+    by_size.resize(screens.len(), None);
+    if let Some(inches) = inches {
+        let picked = if screens.len() == 1 {
+            Some(0)
+        } else {
+            screens.iter().position(|s| s.primary)
+        };
+        if let Some(index) = picked
+            && by_size[index].is_none()
+        {
+            let s = &screens[index];
+            let width_mm = inches * 25.4 * s.width / s.width.hypot(s.height);
+            by_size[index] = units_per_logical_by_size(s.width, width_mm);
+        }
+    }
+    (screens.clone(), by_size)
+}
+
+/// How big the whole desktop really is, in mm, judged by its main screen.
+fn desk_event((screens, by_size): &Screens) -> KvmEvent {
+    let main = screens
+        .iter()
+        .position(|s| s.primary)
+        .unwrap_or(0)
+        .min(screens.len().saturating_sub(1));
+    let measured = by_size.get(main).copied().flatten();
+    let units = measured.unwrap_or_else(|| {
+        let scale = screens.get(main).map_or(1.0, |s| s.scale);
+        Os::from_name(platform::os_name()).units_per_logical(scale)
+    });
+    let extent = |start: fn(&Screen) -> f64, size: fn(&Screen) -> f64| {
+        let low = screens.iter().map(start).fold(f64::INFINITY, f64::min);
+        let high = screens
+            .iter()
+            .map(|s| start(s) + size(s))
+            .fold(f64::NEG_INFINITY, f64::max);
+        if high > low { high - low } else { 0.0 }
+    };
+    let mm = |extent: f64| extent / units / 96.0 * 25.4;
+    KvmEvent::Desk {
+        width_mm: mm(extent(|s| s.x, |s| s.width)),
+        height_mm: mm(extent(|s| s.y, |s| s.height)),
+        measured: measured.is_some(),
+    }
 }
 
 /// A line for the log about how movement is matched on each screen.
@@ -670,6 +759,10 @@ struct Parts {
     held_up: Option<(Instant, Duration)>,
     /// The edges that lead to another computer.
     edges: Vec<Edge>,
+    /// The screens as the system last described them, before any picked size.
+    raw_screens: Screens,
+    /// The screen size someone picked for this computer, if any.
+    inches: Option<f64>,
     engine: Engine,
     node: Node,
     events: mpsc::UnboundedReceiver<NodeEvent>,
@@ -683,6 +776,14 @@ struct Parts {
 }
 
 impl Parts {
+    /// Starts using the screens as last reported, with any picked size.
+    fn use_screens(&mut self) {
+        let screens = with_picked_size(&self.raw_screens, self.inches);
+        let _ = self.out.send(KvmEvent::Log(describe_screens(&screens)));
+        let _ = self.out.send(desk_event(&screens));
+        self.engine.set_screens_by_size(screens.0, screens.1);
+    }
+
     async fn run(mut self) {
         let mut heartbeat = tokio::time::interval(HEARTBEAT);
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -734,8 +835,8 @@ impl Parts {
                     self.on_obstacle_check(obstacle)
                 }
                 Some(now) = screens.recv() => {
-                    let _ = self.out.send(KvmEvent::Log(describe_screens(&now)));
-                    self.engine.set_screens_by_size(now.0, now.1);
+                    self.raw_screens = now;
+                    self.use_screens();
                     Vec::new()
                 }
                 _ = heartbeat.tick() => {
@@ -841,6 +942,37 @@ impl Parts {
             }
             NodeEvent::Session {
                 id,
+                msg: Session::Placement { version, places },
+            } => {
+                let _ = self.out.send(KvmEvent::PeerPlacement {
+                    id,
+                    version,
+                    places,
+                });
+                Vec::new()
+            }
+            NodeEvent::Session {
+                id,
+                msg:
+                    Session::Size {
+                        width_mm,
+                        height_mm,
+                        measured,
+                    },
+            } => {
+                let believable = |mm: f32| mm.is_finite() && (20.0..=20_000.0).contains(&mm);
+                if believable(width_mm) && believable(height_mm) {
+                    let _ = self.out.send(KvmEvent::PeerSize {
+                        id,
+                        width_mm: f64::from(width_mm),
+                        height_mm: f64::from(height_mm),
+                        measured,
+                    });
+                }
+                Vec::new()
+            }
+            NodeEvent::Session {
+                id,
                 msg: Session::Arrangement { version, places },
             } => {
                 let _ = self.out.send(KvmEvent::PeerArrangement {
@@ -921,6 +1053,13 @@ impl Parts {
                     motions_sent: self.engine.motions_sent(),
                     device_events: self.device_events.load(Ordering::Relaxed),
                 });
+            }
+            Command::SetReach(reach) => self.engine.set_reach(reach),
+            Command::SetInches(inches) => {
+                if self.inches != inches {
+                    self.inches = inches;
+                    self.use_screens();
+                }
             }
             Command::SetLayout(layout) => {
                 self.edges = layout.keys().copied().collect();

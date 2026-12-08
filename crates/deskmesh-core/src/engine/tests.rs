@@ -115,6 +115,71 @@ fn crossing_an_edge_with_a_neighbor_starts_sending() {
 }
 
 #[test]
+fn a_crossing_lands_at_the_same_real_height() {
+    let (mut engine, mac) = windows_with_mac_right();
+    // The Mac's screen covers the lower part of the PC's right edge.
+    let reach = Reach {
+        scale: 2.0,
+        offset: -1.0,
+    };
+    engine.set_reach(HashMap::from([(Edge::Right, (mac, reach))]));
+    // 1080 of 1440 is three quarters down here, which is the middle there.
+    let actions = engine.on_local(LocalInput::Motion {
+        x: 2559.0,
+        y: 1080.0,
+        dx: 5.0,
+        dy: 0.0,
+    });
+    match sent(&actions)[..] {
+        [Session::Enter { position, .. }] => {
+            assert!((position - 0.5).abs() < 0.01, "position {position}");
+        }
+        ref other => panic!("expected one Enter, got {other:?}"),
+    }
+    // A reach for another computer on that edge is not used.
+    let (mut engine, _) = windows_with_mac_right();
+    engine.set_reach(HashMap::from([(Edge::Right, (id("other"), reach))]));
+    match sent(&cross_right(&mut engine))[..] {
+        [Session::Enter { position, .. }] => assert!((position - 0.5).abs() < 0.01),
+        ref other => panic!("expected one Enter, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_controlled_computer_says_where_the_pointer_lands_at_real_size() {
+    let (mut engine, pc) = mac_controlled_by_windows();
+    engine.set_layout(HashMap::from([(Edge::Left, pc)]));
+    engine.set_reach(HashMap::from([(
+        Edge::Left,
+        (
+            pc,
+            Reach {
+                scale: 0.5,
+                offset: 0.25,
+            },
+        ),
+    )]));
+    let mut actions = Vec::new();
+    for seq in 1..40 {
+        actions.extend(engine.on_motion(pc, motion(seq, -100.0)));
+        if actions
+            .iter()
+            .any(|a| matches!(a, Action::Send(_, Session::Exited { .. })))
+        {
+            break;
+        }
+    }
+    let exited = sent(&actions)
+        .into_iter()
+        .find_map(|msg| match msg {
+            Session::Exited { position, .. } => Some(*position),
+            _ => None,
+        })
+        .expect("the pointer left");
+    assert!((exited - 0.5).abs() < 0.01, "middle there: {exited}");
+}
+
+#[test]
 fn no_crossing_without_a_connected_neighbor() {
     let (mut engine, mac) = windows_with_mac_right();
     // Left edge has no neighbor.

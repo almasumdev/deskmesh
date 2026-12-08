@@ -9,6 +9,8 @@ use deskmesh_net::DeviceId;
 use deskmesh_proto::keys::{self, usage};
 use deskmesh_proto::{Button, Course, Edge, Motion, PeerStatus, Refusal, Screen, Session};
 
+use crate::layout::Reach;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Os {
     Mac,
@@ -43,7 +45,7 @@ impl Os {
 
     /// Desktop units per logical unit at a screen's scale. macOS already
     /// works in logical points; Windows works in physical pixels.
-    fn units_per_logical(self, scale: f64) -> f64 {
+    pub(crate) fn units_per_logical(self, scale: f64) -> f64 {
         match self {
             Self::Windows => scale.max(0.5),
             _ => 1.0,
@@ -135,6 +137,8 @@ pub struct Engine {
     /// known, in the same order.
     by_size: Vec<Option<f64>>,
     layout: HashMap<Edge, DeviceId>,
+    /// Where a spot on each edge lands on the computer beyond it, at real size.
+    reach: HashMap<Edge, (DeviceId, Reach)>,
     peers: HashMap<DeviceId, PeerInfo>,
     mode: Mode,
     /// Keys held on this keyboard (HID), for the release shortcut and for
@@ -338,6 +342,7 @@ impl Engine {
             screens,
             by_size: Vec::new(),
             layout: HashMap::new(),
+            reach: HashMap::new(),
             peers: HashMap::new(),
             mode: Mode::Local,
             local_held: HashSet::new(),
@@ -450,6 +455,21 @@ impl Engine {
 
     pub fn set_layout(&mut self, layout: HashMap<Edge, DeviceId>) {
         self.layout = layout;
+    }
+
+    /// How the screens line up at real size, for each edge with a computer
+    /// beyond it. An edge left out stretches end to end.
+    pub fn set_reach(&mut self, reach: HashMap<Edge, (DeviceId, Reach)>) {
+        self.reach = reach;
+    }
+
+    /// Where `position` along this computer's `edge` is on `to`, the computer
+    /// beyond it.
+    fn across(&self, edge: Edge, to: DeviceId, position: f64) -> f64 {
+        match self.reach.get(&edge) {
+            Some((device, reach)) if *device == to => reach.across(position),
+            _ => position,
+        }
     }
 
     pub fn status(&self) -> PeerStatus {
@@ -827,7 +847,7 @@ impl Engine {
             peer,
             Session::Enter {
                 edge: edge.opposite(),
-                position,
+                position: self.across(edge, peer, position),
                 held,
             },
         ));
@@ -1377,7 +1397,7 @@ impl Engine {
                     Session::Onward {
                         to: next.to_hex(),
                         edge: edge.opposite(),
-                        position,
+                        position: self.across(edge, *next, position),
                     },
                 ));
             }
@@ -1394,7 +1414,13 @@ impl Engine {
         actions.extend(handed_back.map(|msg| Action::Send(from, msg)));
         actions.extend([
             Action::Send(from, overshoot),
-            Action::Send(from, Session::Exited { edge, position }),
+            Action::Send(
+                from,
+                Session::Exited {
+                    edge,
+                    position: self.across(edge, from, position),
+                },
+            ),
         ]);
         actions.extend(self.release_remote());
         actions.extend(self.park_pointer());

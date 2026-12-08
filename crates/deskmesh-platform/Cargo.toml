@@ -16,12 +16,14 @@ workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10.1"
 core-graphics = { version = "0.25.0", features = ["highsierra"] }
+libc = "0.2.191"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSEvent", "NSPasteboard", "NSApplication", "NSResponder"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSString", "NSProcessInfo"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.13.13", default-features = false, features = ["tokio", "input_capture", "global_shortcuts", "remote_desktop", "screencast"] }
 futures-util = "0.3"
+libc = "0.2.191"
 reis = { version = "0.7.1", features = ["tokio"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "time", "sync", "macros"] }
 x11rb = { version = "0.13.2", default-features = false, features = ["randr", "xfixes", "xinput", "xtest"] }

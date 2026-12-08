@@ -9,7 +9,9 @@ use std::fmt;
 #[cfg(any(target_os = "macos", test))]
 mod clicks;
 mod clipboard;
+mod hold;
 pub use clipboard::{Clipboard, ClipboardChange, ClipboardContent};
+pub use hold::keep_in_memory;
 
 #[cfg(target_os = "macos")]
 mod mac;

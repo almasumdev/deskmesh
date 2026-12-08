@@ -1978,6 +1978,9 @@ pub fn run(hidden: bool) -> Result<()> {
         .build()?;
     let _guard = runtime.enter();
     deskmesh_platform::stay_responsive();
+    // On a computer short of memory, the system would otherwise put DeskMesh
+    // into swap while it rests, and the pointer would wait to get it back.
+    deskmesh_platform::keep_in_memory();
 
     let dir = deskmesh_net::config_dir();
     let options = Options::defaults();

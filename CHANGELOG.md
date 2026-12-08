@@ -2,6 +2,14 @@
 
 All notable changes to DeskMesh. Versions follow [semantic versioning](https://semver.org) while in 0.x: a new minor version may need every computer updated, and a patch version never does.
 
+## 0.1.18 (8 December 2026)
+
+Two fixes to 0.1.17.
+
+- **The tray panel fits its content.** On macOS the panel opened much taller than its content, with everything spread apart. It is now exactly as tall as what it shows.
+- **Update now shows again after an update.** If a newer version was found while the "Updated to version …" note was still showing, the About page only offered Check now. It now offers Update now.
+- Works with 0.1.14 and newer (protocol 11, compatible with 9).
+
 ## 0.1.17 (8 December 2026)
 
 The screens line up at real size, and the tray icon opens a small panel.

@@ -2,6 +2,13 @@
 
 All notable changes to DeskMesh. Versions follow [semantic versioning](https://semver.org) while in 0.x: a new minor version may need every computer updated, and a patch version never does.
 
+## 0.1.19 (8 December 2026)
+
+Less lag on a busy Mac.
+
+- **DeskMesh skips the Mac's Wi-Fi queue.** While another app on the Mac uploaded, DeskMesh's packets waited behind it, up to more than a second, and the pointer lagged. DeskMesh now asks macOS to send them in its low-delay lane, the one calls use; on the same Wi-Fi they took 3 ms instead of 200. The log notes "fast Wi-Fi lane on" at start.
+- Works with 0.1.14 and newer (protocol 11, compatible with 9).
+
 ## 0.1.18 (8 December 2026)
 
 Two fixes to 0.1.17.

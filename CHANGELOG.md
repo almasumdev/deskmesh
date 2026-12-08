@@ -2,6 +2,14 @@
 
 All notable changes to DeskMesh. Versions follow [semantic versioning](https://semver.org) while in 0.x: a new minor version may need every computer updated, and a patch version never does.
 
+## 0.1.22 (9 December 2026)
+
+The tray panel on Linux.
+
+- **Linux: the panel opens under the tray icon.** On Wayland no app may place its own window, so the panel landed wherever the desktop put it. Where the desktop can run X11 apps, as GNOME and KDE do, DeskMesh now draws the panel that way, under the icon and on top. Please tell us whether it closes when you click elsewhere on your desktop.
+- **Linux: the menu has the panel's contents.** Where the panel can't be shown, one click opens the tray menu instead, and it now lists sharing, each computer and what it is doing, any update, Open and Quit. A right click opens it everywhere.
+- Works with 0.1.14 and newer (protocol 11, compatible with 9).
+
 ## 0.1.21 (9 December 2026)
 
 DeskMesh stays in memory.

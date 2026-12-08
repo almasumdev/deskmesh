@@ -41,6 +41,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>12.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>LSAppNapIsDisabled</key><true/>
+  <key>LSUIElement</key><true/>
 </dict>
 </plist>
 PLIST

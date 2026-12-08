@@ -273,28 +273,28 @@ impl Capture {
                 let _ = conn.flush();
                 return false;
             }
+            // Hidden first, so it isn't seen jumping to the middle on its way.
+            state.swallow.store(true, Ordering::SeqCst);
+            self.update_cursor();
+            let _ = conn.flush();
             let park = state.middle;
             *state.park.lock().unwrap_or_else(PoisonError::into_inner) = park;
             let _ = conn.warp_pointer(x11rb::NONE, state.root, 0, 0, 0, 0, park.0, park.1);
         } else {
             let _ = conn.ungrab_pointer(Time::CURRENT_TIME);
             let _ = conn.ungrab_keyboard(Time::CURRENT_TIME);
+            state.swallow.store(false, Ordering::SeqCst);
+            self.update_cursor();
         }
-        state.swallow.store(on, Ordering::SeqCst);
-        self.update_cursor();
         state.fresh_start.store(true, Ordering::SeqCst);
         let _ = conn.flush();
         true
     }
 
-    /// Puts the hidden pointer where it will be shown next, while input is still
-    /// held. Shown first and moved after, it would be seen in the middle of the
-    /// screen for a moment and then jump.
+    /// Puts the hidden pointer where it will be shown next. Shown first and
+    /// moved after, it would be seen where it was for a moment and then jump.
     pub fn land_at(&self, x: f64, y: f64) {
         let state = &self.state;
-        if !state.swallow.load(Ordering::SeqCst) {
-            return;
-        }
         let at = (x.round() as i16, y.round() as i16);
         // The place it waits moves with it, or arriving there would be read as
         // the mouse moving and it would be sent back to the middle.

@@ -150,6 +150,14 @@ pub enum Session {
     Overshoot {
         past: f32,
     },
+    /// Target → controller, just before the pointer leaves it (before
+    /// [`Session::Overshoot`]): how far it had followed the controller's
+    /// movement. The controller goes on sending movement until it hears the
+    /// pointer left, and whatever came after this goes on from where the pointer
+    /// lands next, so none of it is lost.
+    HandedBack {
+        course: Course,
+    },
 }
 
 /// Why a computer won't be controlled.
@@ -330,6 +338,7 @@ mod tests {
         assert_eq!(place(Session::StatusRequest), 14);
         assert_eq!(place(Session::ClipboardStatusRequest), 16);
         assert_eq!(place(Session::Overshoot { past: 0.0 }), 18);
+        assert_eq!(place(Session::HandedBack { course }), 19);
     }
 
     #[test]

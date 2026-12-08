@@ -119,6 +119,17 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+/// Brings this app's window in front of other apps' windows. DeskMesh lives in
+/// the menu bar and has no Dock icon, so macOS doesn't do this by itself when
+/// its window opens. Call it from the main thread.
+pub fn bring_to_front() {
+    if let Some(main_thread) = objc2_foundation::MainThreadMarker::new() {
+        #[allow(deprecated)]
+        objc2_app_kit::NSApplication::sharedApplication(main_thread)
+            .activateIgnoringOtherApps(true);
+    }
+}
+
 /// macOS's classes of work: what someone is doing right now, and what can wait.
 const QOS_USER_INTERACTIVE: u32 = 0x21;
 const QOS_UTILITY: u32 = 0x11;
@@ -453,15 +464,15 @@ impl Capture {
     /// nothing kept here to forget.
     pub fn forget_held(&self) {}
 
-    /// Puts the hidden pointer where it will be shown next, while input is still
-    /// blocked, so it isn't seen at the place it left by and then jump.
+    /// Puts the hidden pointer where it will be shown next, so it isn't seen
+    /// where it was for a moment and then jump.
     pub fn land_at(&self, x: f64, y: f64) {
-        if !self.swallow.load(Ordering::SeqCst) {
-            return;
-        }
         let at = CGPoint::new(x, y);
         // The tap puts a pointer that moves back where it is held.
         self.anchor.set(at);
+        // Without this, macOS ignores the mouse for a quarter of a second after
+        // the move, input sent on behalf of another computer included.
+        CGSetLocalEventsSuppressionInterval(0.0);
         let _ = CGDisplay::warp_mouse_cursor_position(at);
     }
 

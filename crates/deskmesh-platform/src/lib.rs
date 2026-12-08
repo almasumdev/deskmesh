@@ -279,6 +279,14 @@ pub fn stay_responsive() {
     imp::stay_responsive()
 }
 
+/// Brings this app's window in front of other apps' windows, for when it is
+/// opened from the menu bar or tray. Only a Mac needs telling. Call it from the
+/// main thread.
+pub fn bring_to_front() {
+    #[cfg(target_os = "macos")]
+    mac::bring_to_front();
+}
+
 /// Puts the thread that calls it ahead of ordinary work. For the threads the
 /// pointer and keys pass through: on a computer that is busy or short of memory
 /// they would otherwise wait their turn, and the pointer would lag. Does

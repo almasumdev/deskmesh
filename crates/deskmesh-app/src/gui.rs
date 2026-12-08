@@ -1558,6 +1558,7 @@ fn set_sharing(shared: &Shared, on: bool) {
 /// opening gets lost, and a page with nothing changing on it makes no other.
 fn show_window(window: &AppWindow) {
     let _ = window.show();
+    deskmesh_platform::bring_to_front();
     for delay in [50, 300] {
         let weak = window.as_weak();
         slint::Timer::single_shot(Duration::from_millis(delay), move || {
@@ -1870,11 +1871,6 @@ pub fn run(hidden: bool) -> Result<()> {
                         let on = !shared.state().sharing;
                         set_sharing(&shared, on);
                         schedule_refresh(&refresh);
-                    }
-                    TrayAction::TakeBack => {
-                        if let Some(kvm) = &shared.kvm {
-                            kvm.take_back();
-                        }
                     }
                     TrayAction::Update => {
                         if let Some(window) = weak.upgrade() {

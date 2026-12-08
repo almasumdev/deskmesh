@@ -2,6 +2,20 @@
 
 All notable changes to DeskMesh. Versions follow [semantic versioning](https://semver.org) while in 0.x: a new minor version may need every computer updated, and a patch version never does.
 
+## 0.1.16 (8 December 2026)
+
+No hold at the edge, and nothing lost on the way back.
+
+- **No sticking at an edge.** With no pause at edges chosen in Settings, a push straight back crosses at once, as it does between two screens on one computer. Before, a small push back was held at the edge after each crossing.
+- **Movement on the way back isn't lost.** Movement made while the pointer was being handed back now carries on where it lands, so a slow moment on the network no longer shows as a jump.
+- **No flash at the old spot.** A computer the pointer moves to puts its pointer in place before showing it.
+- **Late packets are ignored.** Pointer packets that arrive after the pointer has left no longer nudge it.
+- **A computer that can't move its pointer says so.** If DeskMesh can't move the pointer on a computer yet, that computer refuses control instead of taking it and doing nothing, and keeps trying in the background.
+- **Linux: new monitors are seen at once.** On Wayland, a monitor plugged in or removed is picked up without restarting DeskMesh, and the pointer is placed on the right one.
+- **macOS: menu bar only.** DeskMesh no longer shows in the Dock, and its window comes to the front when opened.
+- **"Bring control back here" is gone from the tray menu.** It only worked when the pointer was already on that computer.
+- Works with 0.1.14 and 0.1.15 (protocol 10).
+
 ## 0.1.15 (8 December 2026)
 
 All the screens are one surface: crossing an edge loses no movement, either way.

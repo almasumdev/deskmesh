@@ -5,7 +5,6 @@
 pub enum TrayAction {
     Open,
     ToggleSharing,
-    TakeBack,
     Update,
     Quit,
 }
@@ -61,12 +60,10 @@ mod imp {
             let status = MenuItem::new("DeskMesh", false, None);
             let open = MenuItem::new("Open DeskMesh…", true, None);
             let sharing = CheckMenuItem::new("Share keyboard and mouse", true, true, None);
-            let take_back = MenuItem::new("Bring control back here", true, None);
             let quit = MenuItem::new("Quit", true, None);
             let update = MenuItem::new("", true, None);
             let menu = Menu::new();
-            menu.append_items(&[&status, &open, &sharing, &take_back, &quit])
-                .ok()?;
+            menu.append_items(&[&status, &open, &sharing, &quit]).ok()?;
             let (rgba, size) = icon_pixels();
             let image = Icon::from_rgba(rgba, size, size).ok()?;
             let builder = TrayIconBuilder::new()
@@ -78,10 +75,9 @@ mod imp {
             #[cfg(not(target_os = "macos"))]
             let builder = builder.with_icon(image);
             let icon = builder.build().ok()?;
-            let (open, toggle, back, get_update, quit) = (
+            let (open, toggle, get_update, quit) = (
                 open.id().clone(),
                 sharing.id().clone(),
-                take_back.id().clone(),
                 update.id().clone(),
                 quit.id().clone(),
             );
@@ -90,8 +86,6 @@ mod imp {
                     on_action(TrayAction::Open);
                 } else if event.id == toggle {
                     on_action(TrayAction::ToggleSharing);
-                } else if event.id == back {
-                    on_action(TrayAction::TakeBack);
                 } else if event.id == get_update {
                     on_action(TrayAction::Update);
                 } else if event.id == quit {
@@ -198,12 +192,6 @@ mod imp {
                     checked: self.sharing,
                     activate: action(TrayAction::ToggleSharing),
                     ..CheckmarkItem::default()
-                }
-                .into(),
-                StandardItem {
-                    label: "Bring control back here".to_string(),
-                    activate: action(TrayAction::TakeBack),
-                    ..StandardItem::default()
                 }
                 .into(),
                 StandardItem {

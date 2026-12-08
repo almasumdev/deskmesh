@@ -231,6 +231,10 @@ pub struct Engine {
     /// How far past its edge the controlled computer says the pointer went as it
     /// left, in logical units. Used by the message that follows it.
     carried: Option<f64>,
+    /// How far the controlled computer says it had followed this visit's
+    /// movement when the pointer left it. Movement sent after that never moved
+    /// any pointer, and goes on from where the pointer lands next.
+    consumed: Option<Course>,
 }
 
 /// Movement this small on a computer being controlled is ignored, so a
@@ -379,6 +383,7 @@ impl Engine {
             entry_slack: None,
             started: Instant::now(),
             carried: None,
+            consumed: None,
         }
     }
 
@@ -901,8 +906,15 @@ impl Engine {
 
     /// A slack for the edge just come through, where the pointer lands next to
     /// it. Where only edge arrivals are reported, nothing could use it up.
+    ///
+    /// Only when a pause at edges was chosen. Without one, all the screens are
+    /// one surface: holding the pointer at the edge it came through, even for a
+    /// moment, is felt as sticking, and the movement it held as a jump after.
+    /// A hand coming to rest right on the border may then cross back, as it
+    /// would between two screens of one computer.
     fn comeback_slack(&self, edge: Edge) -> Option<(Edge, f64)> {
-        (!self.arrivals_only).then_some((edge, COMEBACK_SLACK))
+        let paused = !self.local_edge_delay.is_zero() || !self.remote_edge_delay.is_zero();
+        (paused && !self.arrivals_only).then_some((edge, COMEBACK_SLACK))
     }
 
     /// How far inside an edge the pointer lands after crossing.
@@ -914,11 +926,31 @@ impl Engine {
         }
     }
 
+    /// Movement sent to the controlled computer that it never followed, in
+    /// logical units: what was sent after the course it says it had followed
+    /// when the pointer left. Nothing, if it didn't say.
+    fn unconsumed(&mut self) -> (f64, f64) {
+        let Some(consumed) = self.consumed.take() else {
+            return (0.0, 0.0);
+        };
+        let (x, y) = (
+            self.course_out.0 - consumed.x,
+            self.course_out.1 - consumed.y,
+        );
+        // More than a hand moves in the time it takes to hear back is damage.
+        let most = MOST_CARRIED;
+        if !x.is_finite() || !y.is_finite() {
+            return (0.0, 0.0);
+        }
+        (x.clamp(-most, most), y.clamp(-most, most))
+    }
+
     /// Control is going to another computer: a new visit, with its own course.
     fn begin_visit(&mut self) {
         self.visit = self.visit.wrapping_add(1);
         self.course_out = (0.0, 0.0);
         self.carried = None;
+        self.consumed = None;
     }
 
     fn toggle_lock(&mut self) -> Vec<Action> {
@@ -1055,6 +1087,12 @@ impl Engine {
             Session::Jump { facing, held } => self.take_control(from, facing, None, held),
             Session::StatusRequest => vec![Action::Send(from, Session::Status(self.status()))],
             Session::Status(status) => vec![Action::PeerStatus(from, status)],
+            Session::HandedBack { course }
+                if self.mode == Mode::Sending(from) && course.visit == self.visit =>
+            {
+                self.consumed = Some(course);
+                Vec::new()
+            }
             Session::Overshoot { past } if self.mode == Mode::Sending(from) => {
                 let past = f64::from(past);
                 self.carried = past.is_finite().then_some(past.clamp(0.0, MOST_CARRIED));
@@ -1065,9 +1103,12 @@ impl Engine {
                 // carries on here, in this computer's own units.
                 let on_edge = self.point_on_edge(self.sending_edge, position);
                 let speed = self.peers.get(&from).map_or(1.0, |peer| peer.speed);
-                let carried =
-                    self.carried.take().unwrap_or(0.0) / speed.max(0.05) * self.units_at(on_edge);
+                let units = self.units_at(on_edge) / speed.max(0.05);
+                let carried = self.carried.take().unwrap_or(0.0) * units;
                 let at = self.inside(on_edge, self.sending_edge, self.landing_margin() + carried);
+                // Movement sent while the pointer was already on its way back.
+                let (later_x, later_y) = self.unconsumed();
+                let at = self.clamp_to_screens((at.0 + later_x * units, at.1 + later_y * units));
                 let mut actions = vec![Action::Log(format!(
                     "the pointer came back through the {:?} edge, landing at {:.0},{:.0}",
                     self.sending_edge, at.0, at.1
@@ -1171,10 +1212,16 @@ impl Engine {
         {
             return Vec::new();
         }
+        let (dx, dy) = match course {
+            Some(course) => match self.follow(from, course) {
+                Some(moved) => moved,
+                // From a visit before this one, delayed on the network. Its
+                // movement happened on another screen.
+                None => return Vec::new(),
+            },
+            None => (f64::from(motion.dx), f64::from(motion.dy)),
+        };
         self.seq_in = Some(motion.seq);
-        let (dx, dy) = course
-            .and_then(|course| self.follow(from, course))
-            .unwrap_or((f64::from(motion.dx), f64::from(motion.dy)));
         self.moved_by_controller(from, dx, dy)
     }
 
@@ -1315,6 +1362,7 @@ impl Engine {
         let overshoot = Session::Overshoot {
             past: past.clamp(0.0, MOST_CARRIED) as f32,
         };
+        let handed_back = self.course_in.map(|course| Session::HandedBack { course });
         if let Some(next) = self.layout.get(&edge).filter(|next| **next != from) {
             let mut actions = Vec::new();
             if !self.asked_onward {
@@ -1322,6 +1370,7 @@ impl Engine {
                 actions.push(Action::Log(
                     "the pointer went on through the edge to the next computer".into(),
                 ));
+                actions.extend(handed_back.map(|msg| Action::Send(from, msg)));
                 actions.push(Action::Send(from, overshoot));
                 actions.push(Action::Send(
                     from,
@@ -1339,13 +1388,14 @@ impl Engine {
             )));
             return Some(actions);
         }
-        let mut actions = vec![
-            Action::Log(format!(
-                "the pointer left through the edge, moving {dx:+.0},{dy:+.0}, {past:.0} past it"
-            )),
+        let mut actions = vec![Action::Log(format!(
+            "the pointer left through the edge, moving {dx:+.0},{dy:+.0}, {past:.0} past it"
+        ))];
+        actions.extend(handed_back.map(|msg| Action::Send(from, msg)));
+        actions.extend([
             Action::Send(from, overshoot),
             Action::Send(from, Session::Exited { edge, position }),
-        ];
+        ]);
         actions.extend(self.release_remote());
         actions.extend(self.park_pointer());
         Some(actions)
@@ -1364,6 +1414,7 @@ impl Engine {
         }
         let held = self.held_modifiers(&info);
         let carried = self.carried.take().unwrap_or(0.0);
+        let (later_x, later_y) = self.unconsumed();
         self.mode = Mode::Sending(next);
         self.awaiting_answer = true;
         self.begin_visit();
@@ -1387,13 +1438,15 @@ impl Engine {
         ];
         // The movement that took the pointer out of the last computer carries
         // on into this one, away from the edge it comes in through.
-        if carried > 0.0 {
-            let (dx, dy) = match edge {
-                Edge::Left => (carried, 0.0),
-                Edge::Right => (-carried, 0.0),
-                Edge::Top => (0.0, carried),
-                Edge::Bottom => (0.0, -carried),
-            };
+        // So does whatever was sent after it left, which nothing followed.
+        let (dx, dy) = match edge {
+            Edge::Left => (carried, 0.0),
+            Edge::Right => (-carried, 0.0),
+            Edge::Top => (0.0, carried),
+            Edge::Bottom => (0.0, -carried),
+        };
+        let (dx, dy) = (dx + later_x, dy + later_y);
+        if dx != 0.0 || dy != 0.0 {
             actions.push(Action::Motion(next, self.next_motion(dx, dy)));
         }
         actions
@@ -1498,13 +1551,11 @@ impl Engine {
             )];
         }
         let mut actions = vec![Action::Send(from, Session::Entered)];
-        if std::mem::take(&mut self.pointer_parked) {
-            actions.push(Action::HidePointer(false));
-        }
+        let was_parked = std::mem::take(&mut self.pointer_parked);
+        let was_sending = matches!(self.mode, Mode::Sending(_));
         match self.mode {
             Mode::Sending(peer) => {
                 actions.push(Action::Send(peer, Session::Leave));
-                actions.push(Action::Block(false));
             }
             Mode::Receiving(earlier) => {
                 // Left unsaid, the earlier controller stays blocked and hidden.
@@ -1530,11 +1581,10 @@ impl Engine {
         self.pointer = match (edge, position) {
             (Some(edge), Some(position)) => {
                 self.entry_slack = self.comeback_slack(edge);
-                self.inside(
-                    self.point_on_edge(edge, position),
-                    edge,
-                    self.landing_margin(),
-                )
+                // Right next to the edge, wherever only edge arrivals are
+                // reported too: capture is off while being controlled, so
+                // nothing is set off by being close to it.
+                self.inside(self.point_on_edge(edge, position), edge, LANDING_MARGIN)
             }
             _ if self.pointer_known => self.clamp_to_screens(self.pointer),
             _ => self.primary_center(),
@@ -1552,6 +1602,16 @@ impl Engine {
                 self.remote_held.insert(usage);
                 actions.push(Action::Inject(Inject::Key(native, true)));
             }
+        }
+        // The pointer is put where it lands while it is still hidden, and only
+        // shown then. The other way round it shows up where it was last, for a
+        // moment, and jumps.
+        actions.push(Action::LandAt(self.pointer.0, self.pointer.1));
+        if was_sending {
+            actions.push(Action::Block(false));
+        }
+        if was_parked {
+            actions.push(Action::HidePointer(false));
         }
         actions.push(Action::Inject(Inject::MoveTo(
             self.pointer.0,
@@ -1675,6 +1735,7 @@ impl Engine {
         self.last_local = at;
         self.local_known = true;
         self.carried = None;
+        self.consumed = None;
         // Landing far from the edge, as after the shortcut, the first movement
         // clears this.
         self.home_slack = self.comeback_slack(self.sending_edge);

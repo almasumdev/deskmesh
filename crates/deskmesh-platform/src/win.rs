@@ -514,13 +514,9 @@ impl Capture {
         true
     }
 
-    /// Puts the hidden pointer where it will be shown next, while input is still
-    /// blocked. Shown first and moved after, it would be seen in the middle of
-    /// the screen for a moment and then jump.
+    /// Puts the hidden pointer where it will be shown next. Shown first and
+    /// moved after, it would be seen where it was for a moment and then jump.
     pub fn land_at(&self, x: f64, y: f64) {
-        if !self.swallow.load(Ordering::SeqCst) {
-            return;
-        }
         let at = POINT {
             x: x.round() as i32,
             y: y.round() as i32,

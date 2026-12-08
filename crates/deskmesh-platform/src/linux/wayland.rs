@@ -223,9 +223,37 @@ fn region_screens(zones: &Zones) -> Vec<ScreenInfo> {
         .collect()
 }
 
+/// The screens as the desktop last described them. The capture session keeps
+/// this up to date as monitors come and go, and asking the desktop afresh would
+/// mean a new session each time.
+fn known_screens() -> &'static Mutex<Option<Vec<ScreenInfo>>> {
+    static KNOWN: Mutex<Option<Vec<ScreenInfo>>> = Mutex::new(None);
+    &KNOWN
+}
+
+/// Notes the screens in the desktop's latest description.
+fn remember_screens(zones: &Zones) {
+    let screens = region_screens(zones);
+    if !screens.is_empty() {
+        *lock(known_screens()) = Some(screens);
+    }
+}
+
+/// Asks the running capture session's desktop for the screens and notes them.
+async fn note_screens(portal: &InputCapture, session: &ashpd::desktop::Session<InputCapture>) {
+    if let Ok(request) = portal.zones(session, Default::default()).await
+        && let Ok(zones) = request.response()
+    {
+        remember_screens(&zones);
+    }
+}
+
 pub fn screens() -> Result<Vec<ScreenInfo>> {
+    if let Some(screens) = lock(known_screens()).clone() {
+        return Ok(screens);
+    }
     say_who_this_is();
-    wait_for(Duration::from_secs(5), async {
+    let screens = wait_for(Duration::from_secs(5), async {
         let portal = InputCapture::new().await.map_err(os)?;
         let (session, _) = portal
             .create_session(None, capture_session_options())
@@ -239,7 +267,11 @@ pub fn screens() -> Result<Vec<ScreenInfo>> {
             .map_err(os)?;
         let _ = session.close().await;
         Ok(region_screens(&zones))
-    })
+    })?;
+    if !screens.is_empty() {
+        *lock(known_screens()) = Some(screens.clone());
+    }
+    Ok(screens)
 }
 
 fn capture_session_options() -> ashpd::desktop::input_capture::CreateSessionOptions {
@@ -489,6 +521,7 @@ async fn run_capture(
     let mut deactivated = Box::pin(portal.receive_deactivated().await.map_err(os)?);
     let mut zones_changed = Box::pin(portal.receive_zones_changed().await.map_err(os)?);
     let mut session_closed = Box::pin(session.receive_closed().await.map_err(os)?);
+    note_screens(&portal, &session).await;
 
     let mut barrier_edges: HashMap<u32, Edge> = HashMap::new();
     let mut enabled = false;
@@ -574,6 +607,9 @@ async fn run_capture(
                 }
             },
             Some(_) = zones_changed.next() => {
+                // A monitor came or went. The rest of DeskMesh picks up the new
+                // screens from here.
+                note_screens(&portal, &session).await;
                 if swallow.load(Ordering::SeqCst) {
                     change_waiting = true;
                 } else {
@@ -819,6 +855,7 @@ async fn barriers_up(
         .map_err(os)?
         .response()
         .map_err(os)?;
+    remember_screens(&zones);
     let screens = region_screens(&zones);
     let bounds = screens.iter().fold(
         (f64::MAX, f64::MAX, f64::MIN, f64::MIN),
@@ -960,7 +997,6 @@ pub struct Injector {
     /// Where the pointer is, without exact placing. Wayland never says, so after
     /// a time without control it is unknown.
     position: Option<(f64, f64)>,
-    corner: (f64, f64),
     buttons: Vec<u32>,
     keys: Vec<u32>,
     scroll_left_over: (f64, f64),
@@ -969,12 +1005,6 @@ pub struct Injector {
 impl Injector {
     pub fn new() -> Result<Self> {
         say_who_this_is();
-        // The bottom right, because desktops open things from the top left corner.
-        let corner = screens().ok().map_or((0.0, 0.0), |all| {
-            all.iter().fold((f64::MIN, f64::MIN), |(a, b), s| {
-                (a.max(s.x + s.width - 1.0), b.max(s.y + s.height - 1.0))
-            })
-        });
         let (commands, mut receiver) = mpsc::unbounded_channel();
         *lock(injector_channel()) = Some(commands.clone());
         let can_place = Arc::new(AtomicBool::new(false));
@@ -1004,7 +1034,6 @@ impl Injector {
             commands,
             can_place,
             position: None,
-            corner,
             buttons: Vec::new(),
             keys: Vec::new(),
             scroll_left_over: (0.0, 0.0),
@@ -1051,7 +1080,7 @@ impl Injector {
             Some(from) => from,
             None => {
                 self.send(Send_::Motion(30_000.0, 30_000.0))?;
-                self.corner
+                corner()
             }
         };
         self.send(Send_::Motion((x - from.0) as f32, (y - from.1) as f32))?;
@@ -1297,6 +1326,36 @@ fn note_what_can_be_sent(devices: &[(reis::event::Device, bool)], can_place: &At
     }
 }
 
+/// The bottom right of the desktop, where a push far enough down and right ends
+/// up. The bottom right, because desktops open things from the top left corner.
+fn corner() -> (f64, f64) {
+    screens().ok().map_or((0.0, 0.0), |all| {
+        all.iter().fold((f64::MIN, f64::MIN), |(a, b), s| {
+            (a.max(s.x + s.width - 1.0), b.max(s.y + s.height - 1.0))
+        })
+    })
+}
+
+/// The device that can put the pointer at (x, y). A desktop can offer one
+/// device per monitor, so the one covering that spot is used, or else the one
+/// that comes nearest.
+fn placing_device_for(
+    devices: &[reis::event::Device],
+    x: f32,
+    y: f32,
+) -> Option<&reis::event::Device> {
+    devices
+        .iter()
+        .filter(|d| d.has_capability(DeviceCapability::PointerAbsolute) && !d.regions().is_empty())
+        .min_by(|a, b| {
+            let away = |device: &reis::event::Device| {
+                let (nx, ny) = nearest_covered(device, x, y);
+                (nx - x).powi(2) + (ny - y).powi(2)
+            };
+            away(a).total_cmp(&away(b))
+        })
+}
+
 /// A device that can put the pointer at an exact spot, which needs to come with
 /// the areas of the desktop it covers.
 fn placing_device(devices: &[reis::event::Device]) -> Option<&reis::event::Device> {
@@ -1333,7 +1392,7 @@ fn send_input<'a>(
     let with = |capability| devices.iter().find(move |d| d.has_capability(capability));
     match *command {
         Send_::MoveTo(x, y) => {
-            let device = placing_device(devices)?;
+            let device = placing_device_for(devices, x, y)?;
             let (x, y) = nearest_covered(device, x, y);
             device
                 .interface::<ei::PointerAbsolute>()?

@@ -2,7 +2,7 @@
 //! network connections.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -191,9 +191,11 @@ impl Kvm {
         capture.set_edges(&edges);
 
         let (inject, inject_rx) = std::sync::mpsc::channel();
+        let can_inject = Arc::new(AtomicBool::new(false));
+        let injecting = Arc::clone(&can_inject);
         std::thread::Builder::new()
             .name("deskmesh-inject".into())
-            .spawn(move || inject_loop(inject_rx))
+            .spawn(move || inject_loop(inject_rx, &injecting))
             .map_err(|e| PlatformError::Os(format!("could not start the input thread: {e}")))?;
 
         let (out, out_rx) = mpsc::unbounded_channel();
@@ -232,6 +234,7 @@ impl Kvm {
             target_packets: None,
             last_wake: None,
             stray: None,
+            can_inject,
             was_blocked: false,
             input_lost_checks: 0,
             last_beat: Instant::now(),
@@ -361,6 +364,9 @@ fn obstacle_notice(obstacle: Option<Obstacle>, mode: Mode) -> Option<&'static st
     }
 }
 
+/// How long to wait before trying again to start sending input on this computer.
+const INJECTOR_RETRY: Duration = Duration::from_secs(2);
+
 /// Whether this stops another computer from controlling this one at all.
 fn blocks_control(obstacle: Option<Obstacle>) -> bool {
     matches!(
@@ -372,12 +378,10 @@ fn blocks_control(obstacle: Option<Obstacle>) -> bool {
 /// Reports the screens whenever they change. Asking the system can take a
 /// while when it is busy, and everything the pointer does waits on the loop
 /// that would otherwise ask, so a thread of its own asks.
+/// On Wayland it reads what the capture session last heard from the desktop,
+/// which costs nothing.
 fn watch_screens() -> mpsc::UnboundedReceiver<Screens> {
     let (changed, changes) = mpsc::unbounded_channel();
-    // Each check on Wayland would open a session with the desktop.
-    if platform::reports_only_edge_arrivals() {
-        return changes;
-    }
     let _ = std::thread::Builder::new()
         .name("deskmesh-screens".into())
         .spawn(move || {
@@ -479,12 +483,26 @@ fn to_platform(button: Button) -> MouseButton {
 
 /// Injection runs on its own thread: the OS handles are not shareable, and
 /// a slow injection must never hold up the network.
-fn inject_loop(commands: std::sync::mpsc::Receiver<Inject>) {
+fn inject_loop(commands: std::sync::mpsc::Receiver<Inject>, can_inject: &AtomicBool) {
     // The pointer must keep moving however busy the computer is.
     platform::prioritize_this_thread();
-    let Ok(mut injector) = Injector::new() else {
-        return;
+    // Until it can act on input, this computer refuses to be controlled. Asked
+    // again now and then, as a permission or the desktop can come later.
+    let mut injector = loop {
+        match Injector::new() {
+            Ok(injector) => break injector,
+            Err(_) => {
+                let until = Instant::now() + INJECTOR_RETRY;
+                while let Some(left) = until.checked_duration_since(Instant::now()) {
+                    match commands.recv_timeout(left) {
+                        Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+            }
+        }
     };
+    can_inject.store(true, Ordering::SeqCst);
     let mut scroll = ScrollSmoother::default();
     let mut next_step = Instant::now();
     // A command read while looking for newer pointer positions.
@@ -639,6 +657,9 @@ struct Parts {
     /// A computer sending input though it isn't in control here: since when,
     /// when last, and when it was last told.
     stray: Option<(DeviceId, Instant, Instant, Option<Instant>)>,
+    /// Whether input can be sent on this computer. Until then it can't be
+    /// controlled.
+    can_inject: Arc<AtomicBool>,
     /// Something stopped this computer from being controlled at the last check.
     was_blocked: bool,
     /// How many checks in a row found forwarded input no longer arriving.
@@ -832,7 +853,9 @@ impl Parts {
             NodeEvent::Session {
                 id,
                 msg: Session::Enter { .. } | Session::Jump { .. },
-            } if blocks_control(platform::input_obstacle()) => {
+            } if !self.can_inject.load(Ordering::SeqCst)
+                || blocks_control(platform::input_obstacle()) =>
+            {
                 // Accepting would make that computer's pointer vanish into one
                 // that can't show or act on anything.
                 let _ = self.out.send(KvmEvent::Log(
@@ -1133,7 +1156,7 @@ impl Parts {
     /// what it would leave wrong.
     fn on_obstacle_check(&mut self, obstacle: Option<Obstacle>) -> Vec<Action> {
         let mode = self.engine.mode();
-        let blocked = blocks_control(obstacle);
+        let blocked = blocks_control(obstacle) || !self.can_inject.load(Ordering::SeqCst);
         let was_blocked = std::mem::replace(&mut self.was_blocked, blocked);
         let mut actions = Vec::new();
         if obstacle == Some(Obstacle::SecureScreen) {

@@ -341,6 +341,23 @@ fn modifier_flag(code: u16) -> Option<CGEventFlags> {
     })
 }
 
+/// The modifier bits of event flags: Command, Shift, Option, Control and Fn,
+/// and the low bits that say which side's key is down.
+const MODIFIER_BITS: CGEventFlags = CGEventFlags::from_bits_retain(
+    CGEventFlags::CGEventFlagCommand.bits()
+        | CGEventFlags::CGEventFlagShift.bits()
+        | CGEventFlags::CGEventFlagAlternate.bits()
+        | CGEventFlags::CGEventFlagControl.bits()
+        | CGEventFlags::CGEventFlagSecondaryFn.bits()
+        | 0x20FF,
+);
+
+/// A pointer event's flags with its modifiers replaced by the held ones.
+/// Caps Lock and the rest are kept, as they are states, not held keys.
+fn pointer_flags(current: CGEventFlags, held: CGEventFlags) -> CGEventFlags {
+    (current & !MODIFIER_BITS) | held
+}
+
 fn keycode(event: &CGEvent) -> u16 {
     event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE) as u16
 }
@@ -946,6 +963,7 @@ impl Injector {
         } else {
             self.buttons.remove(&button);
         }
+        self.carry_held_modifiers(&event);
         self.post(event);
         Ok(())
     }
@@ -972,6 +990,7 @@ impl Injector {
             0,
         )
         .map_err(|()| os("could not create a scroll event"))?;
+        self.carry_held_modifiers(&event);
         self.post(event);
         Ok(())
     }
@@ -1070,9 +1089,18 @@ impl Injector {
         }
         event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_X, dx.round() as i64);
         event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y, dy.round() as i64);
+        self.carry_held_modifiers(&event);
         self.post(event);
         self.posted = Some((to, Instant::now()));
         Ok(())
+    }
+
+    /// Gives a pointer event exactly the modifiers held through this injector.
+    /// A new event takes macOS's own idea of which are held, and that can be
+    /// left with Control after control moves on; every click was then a
+    /// Control-click, which opens the context menu, until a key was pressed.
+    fn carry_held_modifiers(&self, event: &CGEvent) {
+        event.set_flags(pointer_flags(event.get_flags(), self.held_modifier_flags()));
     }
 
     fn held_modifier_flags(&self) -> CGEventFlags {
@@ -1138,4 +1166,27 @@ fn is_reserved_shortcut(etype: CGEventType, event: &CGEvent) -> bool {
     matches!(etype, CGEventType::KeyDown | CGEventType::KeyUp)
         && KEYS.contains(&keycode(event))
         && event.get_flags().contains(mods)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_click_carries_only_the_held_modifiers() {
+        let stale = CGEventFlags::CGEventFlagControl
+            | CGEventFlags::CGEventFlagAlphaShift
+            | CGEventFlags::CGEventFlagNonCoalesced
+            | CGEventFlags::from_bits_retain(0x1);
+        assert_eq!(
+            pointer_flags(stale, CGEventFlags::CGEventFlagNull),
+            CGEventFlags::CGEventFlagAlphaShift | CGEventFlags::CGEventFlagNonCoalesced
+        );
+        assert_eq!(
+            pointer_flags(stale, CGEventFlags::CGEventFlagCommand),
+            CGEventFlags::CGEventFlagCommand
+                | CGEventFlags::CGEventFlagAlphaShift
+                | CGEventFlags::CGEventFlagNonCoalesced
+        );
+    }
 }

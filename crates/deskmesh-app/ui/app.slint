@@ -2612,12 +2612,19 @@ export component TrayPanel inherits Window {
     // Not see-through: not every desktop draws a see-through window's corners.
     background: Theme.card;
     width: 300px;
+    // Exactly as tall as what's in it: a desktop that makes the window taller
+    // would otherwise spread everything apart.
+    min-height: body.preferred-height;
+    max-height: body.preferred-height;
+    // Read when the panel opens, to size the window to fit.
+    out property <length> content-height: body.preferred-height;
     default-font-family: "Figtree";
     Rectangle {
         background: Theme.card;
         border-width: 1px;
         border-color: Theme.dark ? #2C3650 : #DDE2EC;
-        VerticalLayout {
+        body := VerticalLayout {
+            alignment: start;
             padding: 16px;
             padding-top: 14px;
             spacing: 14px;

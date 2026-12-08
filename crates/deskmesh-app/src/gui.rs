@@ -466,7 +466,10 @@ fn check_for_update(shared: &Shared, asked: bool) {
             // A newer version replaces the note about the last update, or
             // "Update now" would stay hidden until that note was closed.
             if update.is_some()
-                && matches!(state.update_stage, UpdateStage::Done(_) | UpdateStage::Failed)
+                && matches!(
+                    state.update_stage,
+                    UpdateStage::Done(_) | UpdateStage::Failed
+                )
             {
                 state.update_stage = UpdateStage::Idle;
             }
@@ -2139,6 +2142,14 @@ pub fn run(hidden: bool) -> Result<()> {
     connect_callbacks(&window, &shared, &refresh);
     connect_panel(&panel, &window, &shared, &refresh);
     PANEL.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&panel)));
+    // Tests only: opens the tray panel near the top right, as a click on the
+    // icon would, to check the real window.
+    if std::env::var_os("DESKMESH_TEST_PANEL").is_some() {
+        let panel = Rc::clone(&panel);
+        slint::Timer::single_shot(Duration::from_millis(800), move || {
+            panel.toggle(Some((1700.0, 0.0, 44.0, 44.0)));
+        });
+    }
 
     {
         let weak = window.as_weak();
@@ -3441,7 +3452,7 @@ pub fn snapshot(dir: &str) -> Result<()> {
     // The tray panel, on the same surface once the window is gone.
     let _ = window.hide();
     let panel = TrayPanel::new()?;
-    let (width, height) = ((300.0 * scale) as u32, (330.0 * scale) as u32);
+    let (width, height) = ((300.0 * scale) as u32, (600.0 * scale) as u32);
     surface.set_size(slint::PhysicalSize::new(width, height));
     panel.show()?;
     let sample = View {

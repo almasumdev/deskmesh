@@ -67,6 +67,12 @@ impl Panel {
             return;
         }
         self.open.set(true);
+        // Some desktops open a window taller than asked; this one fits its
+        // content exactly.
+        self.window.window().set_size(slint::LogicalSize::new(
+            300.0,
+            self.window.get_content_height(),
+        ));
         place(&self.window, spot);
         #[cfg(target_os = "windows")]
         self.window.window().with_winit_window(|window| {

@@ -463,6 +463,13 @@ fn check_for_update(shared: &Shared, asked: bool) {
                 Some(update) => format!("Version {} is ready", update.version),
                 None => "Up to date".to_string(),
             };
+            // A newer version replaces the note about the last update, or
+            // "Update now" would stay hidden until that note was closed.
+            if update.is_some()
+                && matches!(state.update_stage, UpdateStage::Done(_) | UpdateStage::Failed)
+            {
+                state.update_stage = UpdateStage::Idle;
+            }
             state.update = update;
             state.update_later = false;
         }

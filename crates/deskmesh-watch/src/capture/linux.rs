@@ -128,7 +128,10 @@ fn shrink_to_bgra(frame: Frame, size: (usize, usize), out: &mut Vec<u8>) {
             let (mut blue, mut green, mut red) = (0u32, 0u32, 0u32);
             for y in top..bottom {
                 let start = y * frame.stride;
-                for pixel in frame.bytes[start + left * 4..start + right * 4].chunks_exact(4) {
+                for pixel in frame.bytes[start + left * 4..start + right * 4]
+                    .as_chunks::<4>()
+                    .0
+                {
                     blue += u32::from(pixel[b]);
                     green += u32::from(pixel[g]);
                     red += u32::from(pixel[r]);

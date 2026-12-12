@@ -19,6 +19,7 @@ use tokio::task::JoinSet;
 use crate::discovery::{Discovery, DiscoveryEvent, Found};
 use crate::identity::{DeviceId, Identity};
 use crate::trust::{Peer, PeerPermissions, TrustStore};
+use crate::video::{VideoLink, VideoOut};
 use crate::wire::{decode, read_frame, read_msg, write_msg};
 use crate::{NetError, Result, tls};
 
@@ -115,6 +116,13 @@ pub enum NodeEvent {
         id: DeviceId,
         data: Vec<u8>,
     },
+    /// A connected peer opened a connection with pictures of its screen, for
+    /// the `watch` this computer asked it for.
+    Video {
+        id: DeviceId,
+        watch: u32,
+        link: VideoLink,
+    },
     /// Pointer movement (or a heartbeat) from a connected peer, with how far
     /// it has gone in all if the peer said.
     Motion {
@@ -155,6 +163,8 @@ impl fmt::Debug for PairingPrompt {
 pub struct Connection {
     pub id: DeviceId,
     pub device: DeviceInfo,
+    /// The protocol version it speaks.
+    pub protocol: u16,
     pub addr: SocketAddr,
     pub rtt: Duration,
 }
@@ -176,6 +186,9 @@ struct Inner {
     keepers: Mutex<HashMap<DeviceId, Arc<Notify>>>,
     discovered: Mutex<HashMap<DeviceId, Vec<SocketAddr>>>,
     discovery: Mutex<Option<Discovery>>,
+    /// For connections carrying pictures: outside the fast Wi-Fi lane, so
+    /// they never go ahead of the pointer. Made when first needed.
+    bulk: Mutex<Option<quinn::Endpoint>>,
     shut_down: AtomicBool,
 }
 
@@ -186,6 +199,7 @@ struct Live {
     /// Which side opened this connection, for resolving duplicates.
     dialer: DeviceId,
     device: DeviceInfo,
+    protocol: u16,
     /// Queue for the session messages written to the control stream.
     control: mpsc::UnboundedSender<Session>,
 }
@@ -242,6 +256,7 @@ impl Node {
                 keepers: Mutex::new(HashMap::new()),
                 discovered: Mutex::new(HashMap::new()),
                 discovery: Mutex::new(None),
+                bulk: Mutex::new(None),
                 shut_down: AtomicBool::new(false),
             }),
         };
@@ -301,6 +316,7 @@ impl Node {
             .map(|(id, l)| Connection {
                 id: *id,
                 device: l.device.clone(),
+                protocol: l.protocol,
                 addr: l.conn.remote_address(),
                 rtt: l.conn.rtt(),
             })
@@ -454,6 +470,54 @@ impl Node {
         true
     }
 
+    /// Whether a connected peer can watch and be watched.
+    pub fn can_watch(&self, id: &DeviceId) -> bool {
+        lock(&self.inner.live)
+            .get(id)
+            .is_some_and(|l| l.protocol >= deskmesh_proto::WATCH_PROTOCOL)
+    }
+
+    /// Opens a connection to a connected peer for pictures of this screen,
+    /// for the `watch` it asked for. It comes from a socket of its own, so
+    /// pictures queue behind the pointer, never ahead of it.
+    pub async fn open_video(&self, id: DeviceId, watch: u32) -> Result<VideoOut> {
+        let addr = lock(&self.inner.live)
+            .get(&id)
+            .map(|l| l.conn.remote_address())
+            .ok_or_else(|| NetError::Connection("not connected".into()))?;
+        let endpoint = {
+            let mut bulk = lock(&self.inner.bulk);
+            if let Some(endpoint) = bulk.as_ref() {
+                endpoint.clone()
+            } else {
+                let socket = std::net::UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], 0)))?;
+                let mut endpoint = quinn::Endpoint::new(
+                    quinn::EndpointConfig::default(),
+                    None,
+                    socket,
+                    Arc::new(quinn::TokioRuntime),
+                )?;
+                endpoint.set_default_client_config(tls::video_client_config(&self.inner.identity)?);
+                *bulk = Some(endpoint.clone());
+                endpoint
+            }
+        };
+        let connecting = endpoint
+            .connect(addr, tls::SERVER_NAME)
+            .map_err(connection_error)?;
+        let conn = tokio::time::timeout(CONNECT_TIMEOUT, connecting)
+            .await
+            .map_err(|_| NetError::Connection("timed out".into()))?
+            .map_err(connection_error)?;
+        if tls::peer_id(&conn)? != id {
+            conn.close(CLOSE_NORMAL.into(), b"wrong device");
+            return Err(NetError::Connection("a different device answered".into()));
+        }
+        let (mut send, recv) = conn.open_bi().await.map_err(connection_error)?;
+        write_msg(&mut send, &Control::Watch { watch }).await?;
+        Ok(VideoOut::new(conn, send, recv))
+    }
+
     /// One connection attempt to a paired peer, trying all of its known
     /// addresses at once.
     pub async fn connect_now(&self, id: DeviceId) -> Result<()> {
@@ -478,7 +542,7 @@ impl Node {
                     conn.close(CLOSE_REJECTED.into(), b"rejected");
                     return Err(NetError::DifferentVersion { theirs: protocol });
                 }
-                self.register(id, conn, device, self.id(), send, recv);
+                self.register(id, conn, (device, protocol), self.id(), send, recv);
                 Ok(())
             }
             Control::Reject { reason, protocol } => {
@@ -506,6 +570,9 @@ impl Node {
         self.inner
             .endpoint
             .close(CLOSE_NORMAL.into(), b"shutting down");
+        if let Some(bulk) = lock(&self.inner.bulk).take() {
+            bulk.close(CLOSE_NORMAL.into(), b"shutting down");
+        }
         for notify in lock(&self.inner.keepers).values() {
             notify.notify_one();
         }
@@ -637,7 +704,19 @@ impl Node {
                     return Ok(());
                 }
                 write_msg(&mut send, &self.hello()).await?;
-                self.register(id, conn, device, id, send, recv);
+                self.register(id, conn, (device, protocol), id, send, recv);
+                Ok(())
+            }
+            Control::Watch { watch } => {
+                if !self.is_connected(&id) {
+                    conn.close(CLOSE_REJECTED.into(), b"rejected");
+                    return Ok(());
+                }
+                self.emit(NodeEvent::Video {
+                    id,
+                    watch,
+                    link: VideoLink::new(conn, send, recv),
+                });
                 Ok(())
             }
             Control::PairRequest {
@@ -740,7 +819,8 @@ impl Node {
         &self,
         id: DeviceId,
         conn: quinn::Connection,
-        device: DeviceInfo,
+        // What it said about itself, and the protocol version it speaks.
+        (device, protocol): (DeviceInfo, u16),
         dialer: DeviceId,
         send: quinn::SendStream,
         recv: quinn::RecvStream,
@@ -780,6 +860,7 @@ impl Node {
                     conn: conn.clone(),
                     dialer,
                     device: device.clone(),
+                    protocol,
                     control,
                 },
             );

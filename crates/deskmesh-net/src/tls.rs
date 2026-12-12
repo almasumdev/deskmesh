@@ -88,6 +88,18 @@ pub fn client_config(identity: &Identity) -> Result<quinn::ClientConfig> {
     Ok(config)
 }
 
+/// For connections carrying pictures of a screen: like [`client_config`], with
+/// room for a whole picture in flight.
+pub fn video_client_config(identity: &Identity) -> Result<quinn::ClientConfig> {
+    let mut config = client_config(identity)?;
+    let mut t = quinn::TransportConfig::default();
+    t.keep_alive_interval(Some(KEEP_ALIVE));
+    t.max_idle_timeout(Some(IDLE_TIMEOUT.try_into().expect("idle timeout fits")));
+    t.send_window(8 * 1024 * 1024);
+    config.transport_config(Arc::new(t));
+    Ok(config)
+}
+
 /// The device ID of the other side of an established connection.
 pub fn peer_id(conn: &quinn::Connection) -> Result<DeviceId> {
     conn.peer_identity()

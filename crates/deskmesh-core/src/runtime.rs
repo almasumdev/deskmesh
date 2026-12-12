@@ -1001,6 +1001,19 @@ impl Parts {
                 );
                 Vec::new()
             }
+            NodeEvent::Session {
+                id,
+                msg:
+                    msg @ (Session::WatchStart { .. }
+                    | Session::WatchStop { .. }
+                    | Session::WatchEnded { .. }),
+            } => {
+                // Watching is the app's business, not the keyboard and mouse's.
+                let _ = self
+                    .out
+                    .send(KvmEvent::Node(NodeEvent::Session { id, msg }));
+                Vec::new()
+            }
             NodeEvent::Session { id, msg } => self.engine.on_session(id, msg),
             NodeEvent::Motion { id, motion, course } => {
                 if self.engine.mode() == Mode::Receiving(id) {

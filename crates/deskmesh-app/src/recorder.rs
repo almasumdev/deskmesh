@@ -53,7 +53,8 @@ impl Recorder {
                     | NodeEvent::Warning(_)
                     | NodeEvent::Session { .. }
                     | NodeEvent::Motion { .. }
-                    | NodeEvent::Clipboard { .. } => continue,
+                    | NodeEvent::Clipboard { .. }
+                    | NodeEvent::Video { .. } => continue,
                 };
                 this.log
                     .lock()

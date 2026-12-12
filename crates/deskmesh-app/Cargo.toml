@@ -17,6 +17,7 @@ path = "src/start.rs"
 [dependencies]
 deskmesh-proto.workspace = true
 deskmesh-core.workspace = true
+deskmesh-watch.workspace = true
 deskmesh-platform.workspace = true
 deskmesh-net.workspace = true
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "signal", "sync"] }

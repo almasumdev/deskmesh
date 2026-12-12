@@ -174,6 +174,51 @@ pub enum Session {
         version: u64,
         places: Vec<PlaceDetail>,
     },
+    /// Watcher → watched: start sending pictures of `screen`, its place in
+    /// the watched computer's [`crate::DeviceInfo::screens`]. The watched
+    /// computer opens a new connection for them, starting with
+    /// [`crate::Control::Watch`] of the same `watch`. Added in protocol 12.
+    WatchStart {
+        watch: u32,
+        screen: u32,
+        quality: WatchQuality,
+    },
+    /// Watcher → watched: stop sending pictures for `watch`.
+    WatchStop {
+        watch: u32,
+    },
+    /// Watched → watcher: pictures for `watch` stopped or never started, with
+    /// why in words for the user.
+    WatchEnded {
+        watch: u32,
+        reason: String,
+    },
+}
+
+/// What a watcher wants the pictures to be like.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchQuality {
+    /// Largest picture, in pixels; a bigger screen is made smaller to fit.
+    pub max_width: u16,
+    pub max_height: u16,
+    /// Pictures a second, at most.
+    pub fps: u8,
+    /// Thousands of bits a second to aim for.
+    pub kbps: u32,
+    /// Draw the watched computer's pointer into the pictures.
+    pub show_pointer: bool,
+}
+
+/// Watcher → watched, on a picture connection's first stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VideoDown {
+    /// Picture `frame` arrived. The watched computer keeps only a picture or
+    /// two on the way, so a slow network gets fewer pictures, never late ones.
+    Got { frame: u32 },
+    /// A picture was lost or couldn't be shown: send a whole one next.
+    Keyframe,
+    /// From now on, pictures like this.
+    Quality(WatchQuality),
 }
 
 /// The part of a computer's place that older versions don't know.

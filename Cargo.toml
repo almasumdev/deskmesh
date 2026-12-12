@@ -15,6 +15,7 @@ deskmesh-proto = { path = "crates/deskmesh-proto" }
 deskmesh-net = { path = "crates/deskmesh-net" }
 deskmesh-platform = { path = "crates/deskmesh-platform" }
 deskmesh-core = { path = "crates/deskmesh-core" }
+deskmesh-watch = { path = "crates/deskmesh-watch" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

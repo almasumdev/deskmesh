@@ -17,6 +17,8 @@ mod single_instance;
 mod spike;
 mod tray;
 mod updates;
+mod watch;
+mod watchtest;
 
 const USAGE: &str = "\
 Usage: deskmesh <COMMAND>
@@ -43,6 +45,8 @@ fn main() -> ExitCode {
         [] => gui::run(false),
         ["--hidden"] => gui::run(true),
         ["ui-snapshot", dir] => gui::snapshot(dir),
+        ["watch-test", "net"] => watchtest::run_net(),
+        ["watch-test", dir] => watchtest::run(dir),
         // The tray panel on a Linux desktop with Wayland, started by the app.
         ["tray-panel"] => panel_helper::run(),
         // Asked by the app in a new process each time, because a running process

@@ -597,7 +597,10 @@ fn print_event(
         NodeEvent::Warning(message) => println!("[{t:7.2}s] warning: {message}"),
         NodeEvent::Forgotten { id } => println!("[{t:7.2}s] FORGOTTEN by {id}"),
         NodeEvent::Lost { id } => println!("[{t:7.2}s] gone: {id}"),
-        NodeEvent::Session { .. } | NodeEvent::Motion { .. } | NodeEvent::Clipboard { .. } => {}
+        NodeEvent::Session { .. }
+        | NodeEvent::Motion { .. }
+        | NodeEvent::Clipboard { .. }
+        | NodeEvent::Video { .. } => {}
     }
 }
 

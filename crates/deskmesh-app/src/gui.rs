@@ -2184,6 +2184,9 @@ pub fn run(hidden: bool) -> Result<()> {
         let refresh = Arc::clone(&refresh);
         let weak = window.as_weak();
         let hub = crate::viewers::start(node.clone(), shared.info.screens.clone());
+        if let Some(kvm) = &shared.kvm {
+            crate::viewers::use_sharing(kvm.views_setter());
+        }
         runtime.spawn(async move {
             while let Some(event) = out.recv().await {
                 // Watching and being watched take their own events.

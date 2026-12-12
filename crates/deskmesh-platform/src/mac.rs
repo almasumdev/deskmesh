@@ -248,6 +248,68 @@ pub fn pointer_position() -> Result<(f64, f64)> {
         .ok_or_else(|| os("could not read the pointer position"))
 }
 
+/// The window in front at a point, by its window number. Menus, the Dock and
+/// other apps' floating panels sit above ordinary windows without being in the
+/// way for long, and some are see-through, so of other apps only ordinary
+/// windows count.
+pub fn window_at(x: f64, y: f64) -> Option<u64> {
+    use core_foundation::number::{CFNumber, CFNumberRef};
+    use core_graphics::window::{
+        copy_window_info, kCGNullWindowID, kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer,
+        kCGWindowListExcludeDesktopElements, kCGWindowListOptionOnScreenOnly, kCGWindowNumber,
+        kCGWindowOwnerPID,
+    };
+    let windows = copy_window_info(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID,
+    )?;
+    let own = i64::from(std::process::id());
+    let point = CGPoint::new(x, y);
+    // Front to back.
+    for item in windows.iter() {
+        // SAFETY: each item of this list is a dictionary describing a window.
+        let about: CFDictionary =
+            unsafe { CFDictionary::wrap_under_get_rule(*item as CFDictionaryRef) };
+        // SAFETY: the keys are the system's own constants.
+        let value = |key: CFStringRef| about.find(key.cast()).map(|v| *v);
+        let number = |key: CFStringRef| {
+            value(key)
+                // SAFETY: these keys hold numbers.
+                .map(|v| unsafe { CFNumber::wrap_under_get_rule(v as CFNumberRef) })
+        };
+        let bounds = value(unsafe { kCGWindowBounds }).and_then(|v| {
+            // SAFETY: the bounds are a dictionary of a rectangle.
+            let rect: CFDictionary = unsafe { CFDictionary::wrap_under_get_rule(v.cast()) };
+            CGRect::from_dict_representation(&rect)
+        });
+        if !bounds.is_some_and(|b| b.contains(&point)) {
+            continue;
+        }
+        let alpha = number(unsafe { kCGWindowAlpha }).and_then(|n| n.to_f64());
+        let layer = number(unsafe { kCGWindowLayer }).and_then(|n| n.to_i64());
+        let pid = number(unsafe { kCGWindowOwnerPID }).and_then(|n| n.to_i64());
+        if alpha.is_some_and(|a| a <= 0.0) || (layer != Some(0) && pid != Some(own)) {
+            continue;
+        }
+        return number(unsafe { kCGWindowNumber })
+            .and_then(|n| n.to_i64())
+            .and_then(|n| u64::try_from(n).ok());
+    }
+    None
+}
+
+/// The window number of the window holding an AppKit view, the same number
+/// [`window_at`] gives. Call it on the main thread.
+pub fn window_number(ns_view: *mut std::ffi::c_void) -> Option<u64> {
+    if ns_view.is_null() {
+        return None;
+    }
+    // SAFETY: the caller passes a view the window system gave it, which lives
+    // while its window is open.
+    let view = unsafe { &*ns_view.cast::<objc2_app_kit::NSView>() };
+    u64::try_from(view.window()?.windowNumber()).ok()
+}
+
 fn os(msg: impl Into<String>) -> PlatformError {
     PlatformError::Os(msg.into())
 }

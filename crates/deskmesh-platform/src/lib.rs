@@ -337,6 +337,22 @@ pub fn pointer_position() -> Result<(f64, f64)> {
     imp::pointer_position()
 }
 
+/// The window in front at a point of the desktop, by the id the system gives
+/// it: the top-level window's handle on Windows, its window number on macOS.
+/// `None` where that can't be asked.
+#[cfg(any(target_os = "macos", windows))]
+pub fn window_at(x: f64, y: f64) -> Option<u64> {
+    imp::window_at(x, y)
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+pub fn window_at(_x: f64, _y: f64) -> Option<u64> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+pub use mac::window_number;
+
 #[cfg(test)]
 mod tests {
     use super::believable_width_mm;

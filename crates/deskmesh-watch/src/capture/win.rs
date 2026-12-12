@@ -1,19 +1,23 @@
-//! Screen pictures on Windows, from Windows Graphics Capture (Windows 10 1903
-//! and newer). No permission is needed.
+//! Screen and window pictures on Windows, from Windows Graphics Capture
+//! (Windows 10 1903 and newer). No permission is needed.
 
 use std::time::Duration;
 
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
+use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, IsIconic};
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
 use windows_capture::frame::Frame;
 use windows_capture::graphics_capture_api::InternalCaptureControl;
 use windows_capture::monitor::Monitor;
 use windows_capture::settings::{
     ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
-    MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
+    GraphicsCaptureItemType, MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
 };
+use windows_capture::window::Window;
 
-use super::{CaptureOptions, OnFrame, fit_within};
+use super::{Candidate, CaptureOptions, CaptureTarget, OnFrame, ShareableWindow, fit_within};
 use crate::{Picture, Result, WatchError};
 
 struct Handler {
@@ -98,36 +102,141 @@ pub struct Capture {
 
 impl Capture {
     pub fn start(options: &CaptureOptions, on_frame: OnFrame) -> Result<Self> {
-        let (x, y) = options.screen_origin;
-        let monitor = Monitor::enumerate()
-            .map_err(|e| WatchError(format!("couldn't list the screens: {e}")))?
-            .into_iter()
-            .find(|m| {
-                origin_of(m)
-                    .is_some_and(|(left, top)| (left - x).abs() < 1.0 && (top - y).abs() < 1.0)
-            })
-            .ok_or_else(|| WatchError("that screen isn't connected any more".into()))?;
-        let settings = Settings::new(
-            monitor,
-            if options.show_pointer {
-                CursorCaptureSettings::WithCursor
-            } else {
-                CursorCaptureSettings::WithoutCursor
-            },
-            DrawBorderSettings::WithoutBorder,
-            SecondaryWindowSettings::Default,
-            MinimumUpdateIntervalSettings::Custom(Duration::from_secs_f64(
-                1.0 / f64::from(options.fps.max(1)),
-            )),
-            DirtyRegionSettings::Default,
-            ColorFormat::Bgra8,
-            (on_frame, options.max_size),
-        );
-        let control = Handler::start_free_threaded(settings)
-            .map_err(|e| WatchError(format!("couldn't start watching: {e}")))?;
+        let control = match options.target {
+            CaptureTarget::Screen { origin: (x, y) } => {
+                let monitor = Monitor::enumerate()
+                    .map_err(|e| WatchError(format!("couldn't list the screens: {e}")))?
+                    .into_iter()
+                    .find(|m| {
+                        origin_of(m).is_some_and(|(left, top)| {
+                            (left - x).abs() < 1.0 && (top - y).abs() < 1.0
+                        })
+                    })
+                    .ok_or_else(|| WatchError("that screen isn't connected any more".into()))?;
+                start_on(monitor, options, on_frame, SecondaryWindowSettings::Default)
+            }
+            CaptureTarget::Window(id) => {
+                let window = Window::enumerate()
+                    .map_err(|e| WatchError(format!("couldn't list the windows: {e}")))?
+                    .into_iter()
+                    .find(|w| w.as_raw_hwnd() as usize as u64 == id)
+                    .ok_or_else(|| WatchError("that window was closed".into()))?;
+                // Its menus and dialogs belong in the picture too.
+                start_on(window, options, on_frame, SecondaryWindowSettings::Include)
+            }
+        }?;
         Ok(Self {
             control: Some(control),
         })
+    }
+}
+
+fn start_on<T>(
+    item: T,
+    options: &CaptureOptions,
+    on_frame: OnFrame,
+    secondary: SecondaryWindowSettings,
+) -> Result<CaptureControl<Handler, String>>
+where
+    T: TryInto<GraphicsCaptureItemType> + Send + 'static,
+{
+    let settings = Settings::new(
+        item,
+        if options.show_pointer {
+            CursorCaptureSettings::WithCursor
+        } else {
+            CursorCaptureSettings::WithoutCursor
+        },
+        // Windows 11 draws a yellow frame round whatever is captured, which
+        // the person at that computer doesn't need while being watched.
+        DrawBorderSettings::WithoutBorder,
+        secondary,
+        MinimumUpdateIntervalSettings::Custom(Duration::from_secs_f64(
+            1.0 / f64::from(options.fps.max(1)),
+        )),
+        DirtyRegionSettings::Default,
+        ColorFormat::Bgra8,
+        (on_frame, options.max_size),
+    );
+    Handler::start_free_threaded(settings)
+        .map_err(|e| WatchError(format!("couldn't start watching: {e}")))
+}
+
+/// Every top-level window Windows would let us capture, for
+/// [`super::offered_windows`] to choose from.
+pub fn candidates() -> Result<Vec<Candidate>> {
+    let windows =
+        Window::enumerate().map_err(|e| WatchError(format!("couldn't list the windows: {e}")))?;
+    Ok(windows
+        .into_iter()
+        .map(|w| {
+            let hwnd = HWND(w.as_raw_hwnd());
+            let (width, height) = (w.width().unwrap_or(0), w.height().unwrap_or(0));
+            // SAFETY: a window handle Windows just listed; at worst it has
+            // closed since, and the call says no.
+            let minimized = unsafe { IsIconic(hwnd) }.as_bool();
+            Candidate {
+                window: ShareableWindow {
+                    id: hwnd.0 as usize as u64,
+                    app: w
+                        .process_name()
+                        .map(|name| app_name(&name))
+                        .unwrap_or_default(),
+                    title: w.title().unwrap_or_default(),
+                    width: u32::try_from(width).unwrap_or(0),
+                    height: u32::try_from(height).unwrap_or(0),
+                },
+                process: w.process_id().unwrap_or(0),
+                layer: if is_desktop(hwnd) { 1 } else { 0 },
+                visible: !minimized && !is_cloaked(hwnd),
+            }
+        })
+        .collect())
+}
+
+/// "Code.exe" becomes "Code".
+fn app_name(program: &str) -> String {
+    let cut = program.len().saturating_sub(4);
+    match program.get(cut..) {
+        Some(ext) if ext.eq_ignore_ascii_case(".exe") => program[..cut].to_string(),
+        _ => program.to_string(),
+    }
+}
+
+/// Windows hides some windows without making them invisible: those of apps
+/// waiting in the background and those on another virtual desktop.
+fn is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    // SAFETY: a correctly sized value for this attribute.
+    let asked = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    asked.is_ok() && cloaked != 0
+}
+
+/// The desktop itself, which is a window too.
+fn is_desktop(hwnd: HWND) -> bool {
+    let mut class = [0u16; 32];
+    // SAFETY: writes at most the buffer's length.
+    let len = unsafe { GetClassNameW(hwnd, &mut class) };
+    let class = String::from_utf16_lossy(&class[..usize::try_from(len).unwrap_or(0)]);
+    class == "Progman" || class == "WorkerW"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn programs_are_named_without_exe() {
+        assert_eq!(app_name("Code.exe"), "Code");
+        assert_eq!(app_name("EXCEL.EXE"), "EXCEL");
+        assert_eq!(app_name("explorer"), "explorer");
     }
 }
 

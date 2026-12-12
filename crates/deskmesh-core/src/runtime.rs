@@ -1014,13 +1014,7 @@ impl Parts {
                 );
                 Vec::new()
             }
-            NodeEvent::Session {
-                id,
-                msg:
-                    msg @ (Session::WatchStart { .. }
-                    | Session::WatchStop { .. }
-                    | Session::WatchEnded { .. }),
-            } => {
+            NodeEvent::Session { id, msg } if msg.is_watch() => {
                 // Watching is the app's business, not the keyboard and mouse's.
                 let _ = self
                     .out

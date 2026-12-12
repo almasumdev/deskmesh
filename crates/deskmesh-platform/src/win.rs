@@ -775,6 +775,25 @@ fn cursor_position() -> POINT {
     p
 }
 
+/// The top-level window in front at a point, by its handle.
+pub fn window_at(x: f64, y: f64) -> Option<u64> {
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, WindowFromPoint};
+    ensure_dpi_aware();
+    let point = POINT {
+        x: x.round() as i32,
+        y: y.round() as i32,
+    };
+    // SAFETY: plain calls that keep no pointers.
+    let found = unsafe { WindowFromPoint(point) };
+    if found.is_invalid() {
+        return None;
+    }
+    // SAFETY: as above, on a handle just given by the system.
+    let root = unsafe { GetAncestor(found, GA_ROOT) };
+    let window = if root.is_invalid() { found } else { root };
+    Some(window.0 as usize as u64)
+}
+
 /// Returns true if the event should be blocked locally.
 fn dispatch_key(info: &KBDLLHOOKSTRUCT, origin: Origin) -> bool {
     let pressed = info.flags.0 & LLKHF_UP.0 == 0;

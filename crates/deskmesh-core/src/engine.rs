@@ -10,6 +10,11 @@ use deskmesh_proto::keys::{self, usage};
 use deskmesh_proto::{Button, Course, Edge, Motion, PeerStatus, Refusal, Screen, Session};
 
 use crate::layout::Reach;
+use crate::view::ViewArea;
+
+/// Asks the system which window is in front at a point of the desktop, by the
+/// id it gives windows. `None` when it can't tell.
+pub type WindowProbe = fn(f64, f64) -> Option<u64>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Os {
@@ -239,6 +244,36 @@ pub struct Engine {
     /// movement when the pointer left it. Movement sent after that never moved
     /// any pointer, and goes on from where the pointer lands next.
     consumed: Option<Course>,
+    /// The pictures in Watch windows here, where the pointer goes on to the
+    /// computer they show.
+    views: Vec<ViewArea>,
+    /// Pictures the pointer is on without having moved onto them: it landed
+    /// there coming back, or the picture appeared under it. They don't take
+    /// the pointer until it has been off them once.
+    view_blocked: HashSet<u32>,
+    /// The picture control went through, while it lasts. Kept up to date as
+    /// the window moves, so the pointer comes back beside it where it is now.
+    viewing: Option<ViewArea>,
+    /// Tells whether another window is in front of a picture.
+    window_probe: Option<WindowProbe>,
+    /// A picture found to be behind another window, and when. Asking the
+    /// system takes a moment, so the answer stands for a little while.
+    covered: Option<(u32, Instant)>,
+    /// Receiving side: the screen being watched by the controller, when control
+    /// came in through its picture. Every edge of it leads back.
+    view_screen: Option<Screen>,
+}
+
+/// How control came in, and so where the pointer goes.
+enum Landing {
+    /// Through this computer's edge, at a place along it.
+    Edge(Edge, f64),
+    /// By a jump shortcut: where the pointer was, with the edge facing the
+    /// controller if there is one.
+    Remembered(Option<Edge>),
+    /// Through the picture of one of this computer's screens in a Watch window,
+    /// at the matching spot.
+    View { screen: u32, x: f64, y: f64 },
 }
 
 /// Movement this small on a computer being controlled is ignored, so a
@@ -299,6 +334,15 @@ const MOST_CARRIED: f64 = 400.0;
 /// computer is woken up. Wi-Fi and the system there doze between uses, and the
 /// first packets after a pause can take a tenth of a second or more to arrive.
 const WAKE_DISTANCE: f64 = 200.0;
+
+/// How far outside a Watch window's picture the pointer lands when it comes
+/// back from the computer shown there. Just enough that a window a pixel off
+/// where the system says it is doesn't take the pointer straight back.
+const VIEW_MARGIN: f64 = 3.0;
+
+/// How long a picture found behind another window stays that way before the
+/// system is asked again.
+const COVERED_FOR: Duration = Duration::from_millis(100);
 
 fn refusal_text(reason: Refusal) -> String {
     let missing = match reason {
@@ -389,7 +433,56 @@ impl Engine {
             started: Instant::now(),
             carried: None,
             consumed: None,
+            views: Vec::new(),
+            view_blocked: HashSet::new(),
+            viewing: None,
+            window_probe: None,
+            covered: None,
+            view_screen: None,
         }
+    }
+
+    /// How to find out whether another window is in front of a Watch window.
+    /// Without one, a picture always counts as in view.
+    pub fn set_window_probe(&mut self, probe: WindowProbe) {
+        self.window_probe = Some(probe);
+    }
+
+    /// The pictures in Watch windows here, sent whenever one opens, closes,
+    /// moves or changes. A picture taken away while control went through it
+    /// brings the pointer back.
+    pub fn set_views(&mut self, views: Vec<ViewArea>) -> Vec<Action> {
+        // A picture that appears under the pointer, as a window opening there
+        // or view only turned off, waits for the pointer to move onto it.
+        if self.local_known {
+            for view in &views {
+                let new = !self.views.iter().any(|old| old.id == view.id);
+                if new && view.area.contains(self.last_local) {
+                    self.view_blocked.insert(view.id);
+                }
+            }
+        }
+        self.views = views;
+        let Some(active) = self.viewing.clone() else {
+            return Vec::new();
+        };
+        if let Some(now) = self
+            .views
+            .iter()
+            .find(|v| v.id == active.id && v.peer == active.peer)
+        {
+            self.viewing = Some(now.clone());
+            return Vec::new();
+        }
+        let mut actions = vec![Action::Log(
+            "the Watch window control went through closed, so the pointer came back".into(),
+        )];
+        if let Mode::Sending(peer) = self.mode {
+            actions.push(Action::Send(peer, Session::Leave));
+        }
+        let at = self.clamp_to_screens(active.center());
+        actions.extend(self.return_home(Some(at)));
+        actions
     }
 
     pub fn mode(&self) -> Mode {
@@ -561,6 +654,14 @@ impl Engine {
     pub fn approaching(&self) -> Option<DeviceId> {
         if self.mode != Mode::Local || self.arrivals_only || self.paused || self.locked {
             return None;
+        }
+        let near_view = self.views.iter().find(|v| {
+            v.distance_to(self.last_local) < WAKE_DISTANCE / 2.0
+                && !self.view_blocked.contains(&v.id)
+                && self.peers.contains_key(&v.peer)
+        });
+        if let Some(view) = near_view {
+            return Some(view.peer);
         }
         let (x, y) = self.last_local;
         let (min_x, min_y, max_x, max_y) = self.bounds();
@@ -786,6 +887,10 @@ impl Engine {
         if fits {
             self.home_slack = self.slack_left(self.home_slack, (x, y));
         }
+        self.unblock_views((x, y));
+        if fits && let Some(actions) = self.onto_view((x, y)) {
+            return actions;
+        }
         let Some((edge, peer)) = self.edge_crossed(x, y, dx, dy) else {
             self.refused.clear();
             self.edge_push = None;
@@ -866,6 +971,119 @@ impl Engine {
                 self.next_motion(along_x * factor, along_y * factor),
             ));
         }
+        actions
+    }
+
+    /// Pictures the pointer has moved off take it again.
+    fn unblock_views(&mut self, at: (f64, f64)) {
+        if self.view_blocked.is_empty() {
+            return;
+        }
+        let views = &self.views;
+        self.view_blocked
+            .retain(|id| views.iter().any(|v| v.id == *id && v.area.contains(at)));
+    }
+
+    /// Hands control to the computer shown in a Watch window, if the pointer
+    /// has just moved onto its picture. It goes to the same spot on that
+    /// screen, the way it would cross onto a screen of this computer.
+    fn onto_view(&mut self, at: (f64, f64)) -> Option<Vec<Action>> {
+        // A held button is a drag here, which has to end here too.
+        if self.paused || self.locked || !self.local_buttons.is_empty() || self.just_arrived() {
+            return None;
+        }
+        let view = self
+            .views
+            .iter()
+            .find(|v| {
+                v.area.contains(at)
+                    && !self.view_blocked.contains(&v.id)
+                    && self.peers.contains_key(&v.peer)
+            })?
+            .clone();
+        if self.is_refused(&view.peer) || !self.in_front(&view, at) {
+            return None;
+        }
+        let info = self.peers.get(&view.peer).copied()?;
+        let held = self.held_modifiers(&info);
+        let (x, y) = view.fraction_at(at);
+        let peer = view.peer;
+        self.mode = Mode::Sending(peer);
+        self.awaiting_answer = true;
+        // Should that computer hand the pointer back by the edge facing this
+        // one after all, it comes back through that edge.
+        self.sending_edge = self
+            .layout
+            .iter()
+            .find(|(_, p)| **p == peer)
+            .map_or(Edge::Right, |(edge, _)| *edge);
+        self.return_to = at;
+        self.begin_visit();
+        self.viewing = Some(view.clone());
+        let mut actions = vec![
+            Action::Log(format!(
+                "the pointer moved onto the Watch window's picture at {:.0},{:.0}, {:.0}% across \
+                 and {:.0}% down",
+                at.0,
+                at.1,
+                x * 100.0,
+                y * 100.0
+            )),
+            Action::Block(true),
+        ];
+        self.let_go_of_local_keys(&mut actions);
+        actions.push(Action::Send(
+            peer,
+            Session::EnterView {
+                screen: view.screen,
+                x,
+                y,
+                held,
+            },
+        ));
+        actions.push(Action::ModeChanged(self.mode));
+        Some(actions)
+    }
+
+    /// Whether a picture can be seen at a point, rather than another window in
+    /// front of it there.
+    fn in_front(&mut self, view: &ViewArea, (x, y): (f64, f64)) -> bool {
+        let (Some(window), Some(probe)) = (view.window, self.window_probe) else {
+            return true;
+        };
+        if let Some((id, at)) = self.covered
+            && id == view.id
+            && at.elapsed() < COVERED_FOR
+        {
+            return false;
+        }
+        let seen = probe(x, y).is_none_or(|front| front == window);
+        self.covered = (!seen).then(|| (view.id, Instant::now()));
+        seen
+    }
+
+    /// The pointer left the screen shown in a Watch window, so it comes back
+    /// beside the picture, at the spot level with where it left and as far
+    /// past as it went.
+    fn back_from_view(&mut self, edge: Edge, position: f64) -> Vec<Action> {
+        let Some(view) = self.viewing.clone() else {
+            return self.return_home(None);
+        };
+        let position = if position.is_finite() { position } else { 0.5 };
+        let past = self.carried.take().unwrap_or(0.0);
+        // Movement sent while the pointer was already on its way back.
+        let (later_x, later_y) = self.unconsumed();
+        let (later_x, later_y) = view.fraction_to_units(later_x, later_y);
+        let (x, y) = view.way_back(edge, position, past, VIEW_MARGIN);
+        // Where nothing is beyond that side, the pointer stays on the picture,
+        // which waits for it to move off before taking it again.
+        let at = self.clamp_to_screens((x + later_x, y + later_y));
+        let mut actions = vec![Action::Log(format!(
+            "the pointer left the watched screen through its {edge:?} edge, landing beside the \
+             picture at {:.0},{:.0}",
+            at.0, at.1
+        ))];
+        actions.extend(self.return_home(Some(at)));
         actions
     }
 
@@ -971,6 +1189,7 @@ impl Engine {
         self.course_out = (0.0, 0.0);
         self.carried = None;
         self.consumed = None;
+        self.viewing = None;
     }
 
     fn toggle_lock(&mut self) -> Vec<Action> {
@@ -998,11 +1217,16 @@ impl Engine {
                 if dx == 0.0 && dy == 0.0 {
                     return Vec::new();
                 }
-                let factor = info.speed / self.units_at(self.return_to);
-                vec![Action::Motion(
-                    peer,
-                    self.next_motion(dx * factor, dy * factor),
-                )]
+                // Over a picture, the pointer there keeps pace with the hand
+                // here, whatever size the picture is.
+                let (dx, dy) = match &self.viewing {
+                    Some(view) => view.units_to_fraction(dx, dy),
+                    None => {
+                        let factor = info.speed / self.units_at(self.return_to);
+                        (dx * factor, dy * factor)
+                    }
+                };
+                vec![Action::Motion(peer, self.next_motion(dx, dy))]
             }
             LocalInput::Key { code, pressed } => {
                 let Some(hid) = self.os.to_hid(code) else {
@@ -1103,8 +1327,16 @@ impl Engine {
                 edge,
                 position,
                 held,
-            } => self.take_control(from, Some(edge), Some(position), held),
-            Session::Jump { facing, held } => self.take_control(from, facing, None, held),
+            } => self.take_control(from, Landing::Edge(edge, position), held),
+            Session::Jump { facing, held } => {
+                self.take_control(from, Landing::Remembered(facing), held)
+            }
+            Session::EnterView { screen, x, y, held } => {
+                self.take_control(from, Landing::View { screen, x, y }, held)
+            }
+            Session::LeftView { edge, position } if self.mode == Mode::Sending(from) => {
+                self.back_from_view(edge, position)
+            }
             Session::StatusRequest => vec![Action::Send(from, Session::Status(self.status()))],
             Session::Status(status) => vec![Action::PeerStatus(from, status)],
             Session::HandedBack { course }
@@ -1275,6 +1507,9 @@ impl Engine {
         if !dx.is_finite() || !dy.is_finite() {
             return Vec::new();
         }
+        if let Some(screen) = self.view_screen.clone() {
+            return self.moved_in_view(from, &screen, dx, dy);
+        }
         let longest = f64::from(LONGEST_MOTION);
         let (dx, dy) = (dx.clamp(-longest, longest), dy.clamp(-longest, longest));
         let units = self.units_at(self.pointer);
@@ -1294,6 +1529,98 @@ impl Engine {
             self.pointer.0,
             self.pointer.1,
         ))]
+    }
+
+    /// Moves the pointer for a controller watching this computer's `screen`,
+    /// by fractions of its width and height. The pointer stays on that screen,
+    /// as it is all the controller can see, and leaving it on any side goes
+    /// back to the controller.
+    fn moved_in_view(&mut self, from: DeviceId, screen: &Screen, dx: f64, dy: f64) -> Vec<Action> {
+        let (dx, dy) = (
+            dx.clamp(-1.0, 1.0) * screen.width,
+            dy.clamp(-1.0, 1.0) * screen.height,
+        );
+        if self.locked_by_controller {
+            return vec![Action::Inject(Inject::MoveBy(dx, dy))];
+        }
+        let target = (self.pointer.0 + dx, self.pointer.1 + dy);
+        if let Some(actions) = self.leaving_view(from, screen, target) {
+            return actions;
+        }
+        self.pointer = self.clamp_to_screens(within(screen, target));
+        vec![Action::Inject(Inject::MoveTo(
+            self.pointer.0,
+            self.pointer.1,
+        ))]
+    }
+
+    /// What to do if the pointer has gone past an edge of the watched screen:
+    /// tell the controller where, with what went past, so it carries on beside
+    /// the picture there.
+    fn leaving_view(
+        &mut self,
+        from: DeviceId,
+        screen: &Screen,
+        target: (f64, f64),
+    ) -> Option<Vec<Action>> {
+        let (right, bottom) = (screen.x + screen.width, screen.y + screen.height);
+        let (edge, past) = if target.0 < screen.x {
+            (Edge::Left, screen.x - target.0)
+        } else if target.0 >= right {
+            (Edge::Right, target.0 - (right - 1.0))
+        } else if target.1 < screen.y {
+            (Edge::Top, screen.y - target.1)
+        } else if target.1 >= bottom {
+            (Edge::Bottom, target.1 - (bottom - 1.0))
+        } else {
+            self.edge_push = None;
+            return None;
+        };
+        // A window being dragged must be able to snap at the edge, and a brief
+        // touch stays here, as at any edge.
+        let delay = self.remote_edge_delay;
+        if !self.remote_buttons.is_empty()
+            || self.just_arrived()
+            || !self.pushed_long_enough(edge, delay)
+        {
+            return None;
+        }
+        let on = within(screen, target);
+        let (position, past) = match edge {
+            Edge::Left | Edge::Right => (
+                (on.1 - screen.y) / (screen.height - 1.0).max(1.0),
+                past / screen.width.max(1.0),
+            ),
+            Edge::Top | Edge::Bottom => (
+                (on.0 - screen.x) / (screen.width - 1.0).max(1.0),
+                past / screen.height.max(1.0),
+            ),
+        };
+        let mut actions = vec![Action::Log(format!(
+            "the pointer left the watched screen through its {edge:?} edge, back to the Watch window"
+        ))];
+        actions.extend(
+            self.course_in
+                .map(|course| Action::Send(from, Session::HandedBack { course })),
+        );
+        actions.extend([
+            Action::Send(
+                from,
+                Session::Overshoot {
+                    past: past.clamp(0.0, 1.0) as f32,
+                },
+            ),
+            Action::Send(
+                from,
+                Session::LeftView {
+                    edge,
+                    position: position.clamp(0.0, 1.0),
+                },
+            ),
+        ]);
+        actions.extend(self.release_remote());
+        actions.extend(self.park_pointer());
+        Some(actions)
     }
 
     /// The pointer is held at the edge it came in through while it is pushed back
@@ -1551,15 +1878,8 @@ impl Engine {
         actions
     }
 
-    /// Starts being controlled by `from`: through `edge` at `position`, or,
-    /// after a jump, at the pointer's last position.
-    fn take_control(
-        &mut self,
-        from: DeviceId,
-        edge: Option<Edge>,
-        position: Option<f64>,
-        held: Vec<u16>,
-    ) -> Vec<Action> {
+    /// Starts being controlled by `from`, with the pointer where `landing` says.
+    fn take_control(&mut self, from: DeviceId, landing: Landing, held: Vec<u16>) -> Vec<Action> {
         if self.paused {
             return vec![Action::Send(
                 from,
@@ -1592,7 +1912,14 @@ impl Engine {
             Mode::Local => {}
         }
         self.mode = Mode::Receiving(from);
-        self.entry_edge = edge;
+        // This computer may have been controlling another through a picture.
+        self.viewing = None;
+        self.entry_edge = match landing {
+            Landing::Edge(edge, _) => Some(edge),
+            Landing::Remembered(facing) => facing,
+            Landing::View { .. } => None,
+        };
+        self.view_screen = None;
         self.seq_in = None;
         self.course_in = None;
         self.visit_floor = self.visits_seen.get(&from).map(|seen| seen.wrapping_add(1));
@@ -1604,16 +1931,32 @@ impl Engine {
         self.locked_by_controller = false;
         self.remote_held.clear();
         self.entry_slack = None;
-        self.pointer = match (edge, position) {
-            (Some(edge), Some(position)) => {
+        self.pointer = match landing {
+            Landing::Edge(edge, position) => {
                 self.entry_slack = self.comeback_slack(edge);
                 // Right next to the edge, wherever only edge arrivals are
                 // reported too: capture is off while being controlled, so
                 // nothing is set off by being close to it.
                 self.inside(self.point_on_edge(edge, position), edge, LANDING_MARGIN)
             }
-            _ if self.pointer_known => self.clamp_to_screens(self.pointer),
-            _ => self.primary_center(),
+            Landing::View { screen, x, y } => {
+                let screen = self.watched_screen(screen);
+                let part = |f: f64| {
+                    if f.is_finite() {
+                        f.clamp(0.0, 1.0)
+                    } else {
+                        0.5
+                    }
+                };
+                let at = (
+                    screen.x + part(x) * (screen.width - 1.0).max(0.0),
+                    screen.y + part(y) * (screen.height - 1.0).max(0.0),
+                );
+                self.view_screen = Some(screen);
+                self.clamp_to_screens(at)
+            }
+            Landing::Remembered(_) if self.pointer_known => self.clamp_to_screens(self.pointer),
+            Landing::Remembered(_) => self.primary_center(),
         };
         self.pointer_known = true;
         // First, so input capture is out of the way before anything is injected.
@@ -1724,6 +2067,26 @@ impl Engine {
             })
     }
 
+    /// This computer's screen at `index` in the list it announced, which is
+    /// the one a watcher sees. If that's gone, the whole desktop.
+    fn watched_screen(&self, index: u32) -> Screen {
+        if let Some(screen) = usize::try_from(index)
+            .ok()
+            .and_then(|i| self.screens.get(i))
+        {
+            return screen.clone();
+        }
+        let (min_x, min_y, max_x, max_y) = self.bounds();
+        Screen {
+            x: min_x,
+            y: min_y,
+            width: max_x - min_x,
+            height: max_y - min_y,
+            scale: 1.0,
+            primary: true,
+        }
+    }
+
     // ----------------------------------------------------------- helpers
 
     /// Keys held while control moves away now belong to the other computer, so
@@ -1763,8 +2126,21 @@ impl Engine {
         self.carried = None;
         self.consumed = None;
         // Landing far from the edge, as after the shortcut, the first movement
-        // clears this.
-        self.home_slack = self.comeback_slack(self.sending_edge);
+        // clears this. Coming back beside a picture came through no edge.
+        let from_view = self.viewing.take().is_some();
+        self.home_slack = if from_view {
+            None
+        } else {
+            self.comeback_slack(self.sending_edge)
+        };
+        // A picture the pointer lands on, as when nothing is beyond that side
+        // of it, waits for the pointer to move off it before taking it again.
+        self.view_blocked = self
+            .views
+            .iter()
+            .filter(|v| v.area.contains(at))
+            .map(|v| v.id)
+            .collect();
         vec![
             // The pointer was kept somewhere out of the way while hidden. It goes
             // to where it lands first, and is only shown then.
@@ -1783,6 +2159,7 @@ impl Engine {
         self.remote_held.clear();
         self.remote_buttons.clear();
         self.edge_push = None;
+        self.view_screen = None;
         vec![
             Action::Inject(Inject::ReleaseAll),
             Action::ModeChanged(self.mode),
@@ -2070,8 +2447,18 @@ fn distance(a: (f64, f64), b: (f64, f64)) -> f64 {
     (a.0 - b.0).hypot(a.1 - b.1)
 }
 
+/// A point kept on one screen.
+fn within(screen: &Screen, (x, y): (f64, f64)) -> (f64, f64) {
+    (
+        x.clamp(screen.x, screen.x + (screen.width - 1.0).max(0.0)),
+        y.clamp(screen.y, screen.y + (screen.height - 1.0).max(0.0)),
+    )
+}
+
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod view_tests;
 
 /// Index of a digit key 1–9 (HID usages 0x1E–0x26) for jump shortcuts.
 fn target_needs_an_edge(

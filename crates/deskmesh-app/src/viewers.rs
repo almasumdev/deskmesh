@@ -5,8 +5,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use deskmesh_core::{Rect, ViewArea};
 use deskmesh_net::{DeviceId, Node};
 use deskmesh_proto::{Screen, WatchQuality};
+use slint::winit_030::WinitWindowAccessor;
 use slint::{CloseRequestResponse, ComponentHandle, Image};
 
 use crate::gui::WatchWindow;
@@ -18,15 +20,30 @@ static HUB: OnceLock<Arc<WatchHub>> = OnceLock::new();
 const AUTO_START_KBPS: u32 = 6000;
 const AUTO_KBPS: (u32, u32) = (1500, 10_000);
 
+/// How often the pictures' places are checked. A window can be moved or
+/// resized at any time, and the pointer has to go into the picture where it is.
+const VIEWS_CHECK: Duration = Duration::from_millis(100);
+
 struct Viewer {
     window: WatchWindow,
     peer: DeviceId,
+    /// Which of the peer's screens it shows.
+    screen: u32,
     /// What Auto quality is asking for now.
     auto_kbps: u32,
 }
 
+/// Where keyboard and mouse sharing hears where the pictures are.
+struct Sharing {
+    tell: Box<dyn Fn(Vec<ViewArea>)>,
+    /// What it was told last, so it is only told about changes.
+    told: Vec<ViewArea>,
+    _check: slint::Timer,
+}
+
 thread_local! {
     static WINDOWS: RefCell<HashMap<u32, Viewer>> = RefCell::new(HashMap::new());
+    static SHARING: RefCell<Option<Sharing>> = const { RefCell::new(None) };
 }
 
 /// Starts Watch for this computer: being watched, and watching others.
@@ -44,6 +61,127 @@ pub fn start(node: Node, screens: Vec<Screen>) -> Arc<WatchHub> {
 
 pub fn hub() -> Option<&'static Arc<WatchHub>> {
     HUB.get()
+}
+
+/// Lets the pointer go into the pictures: keyboard and mouse sharing is told
+/// where each one is, and hands control to the computer shown when the pointer
+/// moves onto it. Call it on the window thread.
+pub fn use_sharing(tell: impl Fn(Vec<ViewArea>) + 'static) {
+    let check = slint::Timer::default();
+    check.start(slint::TimerMode::Repeated, VIEWS_CHECK, tell_sharing);
+    SHARING.with(|s| {
+        *s.borrow_mut() = Some(Sharing {
+            tell: Box::new(tell),
+            told: Vec::new(),
+            _check: check,
+        });
+    });
+}
+
+/// Tells sharing where the pictures are now, if that changed.
+fn tell_sharing() {
+    let mut views: Vec<ViewArea> = WINDOWS.with(|w| {
+        w.borrow()
+            .iter()
+            .filter_map(|(watch, viewer)| view_area(*watch, viewer))
+            .collect()
+    });
+    views.sort_by_key(|v| v.id);
+    SHARING.with(|s| {
+        if let Some(sharing) = s.borrow_mut().as_mut()
+            && sharing.told != views
+        {
+            sharing.told = views.clone();
+            (sharing.tell)(views);
+        }
+    });
+}
+
+/// Where a window's picture is on this computer's desktop, if the pointer
+/// may go into it: there's a picture, view only is off, and the window shows.
+fn view_area(watch: u32, viewer: &Viewer) -> Option<ViewArea> {
+    let window = &viewer.window;
+    let shown = window.window().is_visible() && !window.window().is_minimized();
+    if window.get_view_only() || !window.get_has_picture() || !shown {
+        return None;
+    }
+    if !hub().is_some_and(|hub| hub.is_live(watch)) {
+        return None;
+    }
+    let (origin, system_scale, id) = window
+        .window()
+        .with_winit_window(|w| {
+            let origin = w.inner_position().ok()?;
+            Some((
+                (f64::from(origin.x), f64::from(origin.y)),
+                w.scale_factor(),
+                window_id(w),
+            ))
+        })
+        .flatten()?;
+    let scale = f64::from(window.window().scale_factor());
+    // A Mac's desktop is in points, which Slint's lengths are too; elsewhere
+    // it is in physical pixels.
+    let rect = |x: f32, y: f32, width: f32, height: f32| {
+        let (x, y, width, height) = (
+            f64::from(x),
+            f64::from(y),
+            f64::from(width),
+            f64::from(height),
+        );
+        if cfg!(target_os = "macos") {
+            let system_scale = system_scale.max(0.5);
+            Rect {
+                x: origin.0 / system_scale + x,
+                y: origin.1 / system_scale + y,
+                width,
+                height,
+            }
+        } else {
+            Rect {
+                x: origin.0 + x * scale,
+                y: origin.1 + y * scale,
+                width: width * scale,
+                height: height * scale,
+            }
+        }
+    };
+    let area = rect(
+        window.get_area_x(),
+        window.get_area_y(),
+        window.get_area_width(),
+        window.get_area_height(),
+    );
+    if area.width < 1.0 || area.height < 1.0 {
+        return None;
+    }
+    Some(ViewArea {
+        id: watch,
+        peer: viewer.peer,
+        screen: viewer.screen,
+        area,
+        picture: rect(
+            window.get_pic_x(),
+            window.get_pic_y(),
+            window.get_pic_width(),
+            window.get_pic_height(),
+        ),
+        window: id,
+    })
+}
+
+/// The id the system gives a window, as `deskmesh_platform::window_at` names
+/// the window in front.
+fn window_id(window: &slint::winit_030::winit::window::Window) -> Option<u64> {
+    use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as usize as u64),
+        #[cfg(target_os = "macos")]
+        RawWindowHandle::AppKit(handle) => {
+            deskmesh_platform::window_number(handle.ns_view.as_ptr())
+        }
+        _ => None,
+    }
 }
 
 /// Whether a window shows `peer` now.
@@ -115,6 +253,10 @@ fn open_window(
             });
         });
     }
+    // Turning view only on, or opening a menu over the picture, has to keep
+    // the pointer here at once, rather than at the next check.
+    window.on_view_only_changed(tell_sharing);
+    window.on_places_changed(tell_sharing);
     {
         let hub = Arc::clone(hub);
         window.window().on_close_requested(move || {
@@ -122,6 +264,7 @@ fn open_window(
             // Dropped once this callback has returned.
             let _ = slint::invoke_from_event_loop(move || {
                 WINDOWS.with(|w| w.borrow_mut().remove(&watch));
+                tell_sharing();
             });
             CloseRequestResponse::HideWindow
         });
@@ -134,6 +277,7 @@ fn open_window(
             Viewer {
                 window,
                 peer,
+                screen,
                 auto_kbps: AUTO_START_KBPS,
             },
         );

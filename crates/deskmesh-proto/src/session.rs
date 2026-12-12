@@ -193,6 +193,30 @@ pub enum Session {
         watch: u32,
         reason: String,
     },
+    /// Controller → target: you are now being controlled, because the pointer
+    /// moved onto the picture of your `screen` (its place in your
+    /// [`crate::DeviceInfo::screens`]) in a Watch window on the controller. The
+    /// pointer goes to the matching spot, `x` and `y` along the screen's width
+    /// and height (0.0 to 1.0). From then until control ends, movement, courses
+    /// and [`Session::Overshoot`] are fractions of that screen's width and
+    /// height, so the pointer keeps pace with the hand over the picture
+    /// whatever size it is shown at. Every edge of that screen leads back, with
+    /// [`Session::LeftView`]. Added in protocol 12; only sent to computers that
+    /// can be watched.
+    EnterView {
+        screen: u32,
+        x: f64,
+        y: f64,
+        held: Vec<u16>,
+    },
+    /// Target → controller, after [`Session::HandedBack`] and
+    /// [`Session::Overshoot`]: the pointer left the watched screen through
+    /// `edge`, at `position` along it, so it goes back to the controller just
+    /// outside the picture at the matching spot.
+    LeftView {
+        edge: Edge,
+        position: f64,
+    },
 }
 
 /// What a watcher wants the pictures to be like.
@@ -429,6 +453,23 @@ mod tests {
                 places: Vec::new()
             }),
             21
+        );
+        assert_eq!(place(Session::WatchStop { watch: 0 }), 23);
+        assert_eq!(
+            place(Session::EnterView {
+                screen: 0,
+                x: 0.0,
+                y: 0.0,
+                held: Vec::new()
+            }),
+            25
+        );
+        assert_eq!(
+            place(Session::LeftView {
+                edge: Edge::Left,
+                position: 0.0
+            }),
+            26
         );
     }
 

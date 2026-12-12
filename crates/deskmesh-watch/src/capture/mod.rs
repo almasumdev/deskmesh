@@ -11,7 +11,7 @@ use win as imp;
 
 use crate::Picture;
 #[cfg(not(any(target_os = "macos", windows)))]
-use crate::{Result, WatchError};
+use crate::WatchError;
 
 /// Called with each new picture, on a thread of the system's choosing.
 pub type OnFrame = Box<dyn FnMut(Picture) + Send>;
@@ -85,6 +85,7 @@ pub fn has_permission() -> bool {
 }
 
 /// The biggest even size no larger than `limit` with the same shape.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 pub(crate) fn fit_within(width: usize, height: usize, limit: (usize, usize)) -> (usize, usize) {
     let (width, height) = (width.max(2), height.max(2));
     let shrink = (limit.0 as f64 / width as f64)

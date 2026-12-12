@@ -8,12 +8,14 @@
 //! those two right in front of it, so they go back in there.
 
 /// What every piece starts with in the byte stream.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const START: [u8; 4] = [0, 0, 0, 1];
 
 /// The kinds of piece that matter here.
 const IDR: u8 = 5;
 const SPS: u8 = 7;
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn kind(nal: &[u8]) -> Option<u8> {
     nal.first().map(|header| header & 0x1f)
 }
@@ -23,6 +25,7 @@ fn kind(nal: &[u8]) -> Option<u8> {
 /// doesn't already describe itself, `parameter_sets` go first. Returns the
 /// stream and whether it holds a whole picture, or `None` when a length runs
 /// past the end.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn from_length_prefixed(
     data: &[u8],
     length_size: usize,
@@ -60,14 +63,28 @@ pub(crate) fn from_length_prefixed(
     Some((out, keyframe))
 }
 
-/// Whether a byte stream holds a whole picture (an IDR piece).
+/// The kinds of the pieces in a byte stream.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn has_whole_picture(stream: &[u8]) -> bool {
+fn kinds(stream: &[u8]) -> impl Iterator<Item = u8> + '_ {
     // A piece starts after 0 0 1, which can't appear inside one: encoders
     // break it up with an extra byte there.
     stream
         .windows(4)
-        .any(|w| w[0] == 0 && w[1] == 0 && w[2] == 1 && w[3] & 0x1f == IDR)
+        .filter(|w| w[0] == 0 && w[1] == 0 && w[2] == 1)
+        .map(|w| w[3] & 0x1f)
+}
+
+/// Whether a byte stream holds a whole picture (an IDR piece).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn has_whole_picture(stream: &[u8]) -> bool {
+    kinds(stream).any(|kind| kind == IDR)
+}
+
+/// Whether a byte stream carries its own description (a sequence parameter
+/// set).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn describes_itself(stream: &[u8]) -> bool {
+    kinds(stream).any(|kind| kind == SPS)
 }
 
 #[cfg(test)]
@@ -105,6 +122,7 @@ mod tests {
         assert!(!keyframe);
         assert_eq!(stream, [0, 0, 0, 1, 0x41, 0x9a, 0x02, 0x03]);
         assert!(!has_whole_picture(&stream));
+        assert!(!describes_itself(&stream));
     }
 
     #[test]
@@ -119,6 +137,7 @@ mod tests {
             stream,
             [0, 0, 0, 1, 0x67, 0x4d, 0x00, 0x28, 0, 0, 0, 1, 0x65, 0x88]
         );
+        assert!(describes_itself(&stream));
     }
 
     #[test]

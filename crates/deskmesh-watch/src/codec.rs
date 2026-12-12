@@ -1,13 +1,20 @@
 //! Compresses pictures of a screen to H.264 and back.
 //!
 //! The system's video hardware compresses where there is one Watch can use
-//! (VideoToolbox on macOS), and OpenH264 in software everywhere else, or when
-//! the hardware fails. Both give the same plain H.264 byte stream, so the
+//! (VideoToolbox on macOS, a Media Foundation encoder on Windows), and
+//! OpenH264 in software everywhere else, or when the hardware fails. Both give the same plain H.264 byte stream, so the
 //! other side decodes it with OpenH264 whichever made it.
 
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 mod annexb;
 #[cfg(target_os = "macos")]
 mod mac;
+#[cfg(target_os = "macos")]
+use mac as hw;
+#[cfg(windows)]
+mod win;
+#[cfg(windows)]
+use win as hw;
 
 use openh264::OpenH264API;
 use openh264::decoder::Decoder;
@@ -186,8 +193,8 @@ pub struct Encoded {
 
 /// Compresses pictures, in hardware when it can.
 pub struct VideoEncoder {
-    #[cfg(target_os = "macos")]
-    hardware: Option<mac::HardwareEncoder>,
+    #[cfg(any(target_os = "macos", windows))]
+    hardware: Option<hw::HardwareEncoder>,
     software: Option<Encoder>,
     settings: Settings,
 }
@@ -213,8 +220,8 @@ fn encoder_for(settings: Settings) -> Result<Encoder> {
 impl VideoEncoder {
     /// The video hardware's encoder where there is one, OpenH264 otherwise.
     pub fn new(settings: Settings) -> Result<Self> {
-        #[cfg(target_os = "macos")]
-        if let Ok(hardware) = mac::HardwareEncoder::new(settings) {
+        #[cfg(any(target_os = "macos", windows))]
+        if let Ok(hardware) = hw::HardwareEncoder::new(settings) {
             return Ok(Self {
                 hardware: Some(hardware),
                 software: None,
@@ -227,7 +234,7 @@ impl VideoEncoder {
     /// OpenH264 only, even where there is video hardware.
     pub fn software(settings: Settings) -> Result<Self> {
         Ok(Self {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             hardware: None,
             software: Some(encoder_for(settings)?),
             settings,
@@ -253,7 +260,7 @@ impl VideoEncoder {
             return Ok(());
         }
         self.settings = settings;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         if let Some(hardware) = &mut self.hardware {
             if hardware.set(settings).is_ok() {
                 return Ok(());
@@ -267,7 +274,7 @@ impl VideoEncoder {
     /// Compresses one picture. `None` when the encoder chose to skip it, to
     /// keep to the bitrate.
     pub fn encode(&mut self, picture: &Picture, keyframe: bool) -> Result<Option<Encoded>> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         if let Some(hardware) = &mut self.hardware {
             match hardware.encode(picture, keyframe) {
                 Ok(stream) => {
@@ -433,8 +440,8 @@ pub(crate) mod tests {
             Picture::from_bgra(bgra, w, h, w * 4).unwrap()
         });
         // The hardware didn't give up on the way, where there is some.
-        #[cfg(target_os = "macos")]
-        assert_eq!(encoder.kind() == "hardware", mac::available());
+        #[cfg(any(target_os = "macos", windows))]
+        assert_eq!(encoder.kind() == "hardware", hw::available());
     }
 
     #[test]

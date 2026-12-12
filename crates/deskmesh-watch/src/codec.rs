@@ -450,11 +450,12 @@ pub(crate) mod tests {
         let chroma = [10u8, 20, 30, 40];
         let picture = Picture::from_nv12(&luma, 4, &chroma, 4, 4, 2).unwrap();
         assert_eq!(picture.size(), (4, 2));
-        let Pixels::I420(yuv) = &picture.pixels else {
-            panic!("planes came back as something else");
-        };
-        let (y, u, v) = (yuv.y(), yuv.u(), yuv.v());
-        assert_eq!((y, u, v), (&luma[..], &[10, 30][..], &[20, 40][..]));
+        picture
+            .with_i420(|yuv| {
+                let (y, u, v) = (yuv.y(), yuv.u(), yuv.v());
+                assert_eq!((y, u, v), (&luma[..], &[10, 30][..], &[20, 40][..]));
+            })
+            .unwrap();
     }
 
     #[test]

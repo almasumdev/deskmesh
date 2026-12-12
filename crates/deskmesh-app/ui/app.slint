@@ -113,6 +113,10 @@ export global Glyph {
     out property <string> warning: "M12 4l9 16H3z M12 10v4 M12 17v.5";
     out property <string> lock: "M6 11h12v9H6z M9 11V8a3 3 0 0 1 6 0v3";
     out property <string> pointer: "M6 3l13 10-6 1 3 7-3 1-3-7-4 4z";
+    out property <string> eye: "M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z M12 10a2 2 0 1 0 0 4a2 2 0 0 0 0-4z";
+    out property <string> pin: "M9 3h6l-1 6 3 3H7l3-3z M12 12v9";
+    out property <string> expand: "M3 9V3h6 M15 3h6v6 M21 15v6h-6 M9 21H3v-6";
+    out property <string> shrink: "M9 3v6H3 M21 9h-6V3 M15 21v-6h6 M3 15h6v6";
 }
 
 export global Backend {
@@ -2587,6 +2591,9 @@ export component AppWindow inherits Window {
 export struct PanelRow {
     name: string,
     state: string, // "In use", "Controlled", "Connected", "Offline"
+    // A computer this one can watch, and whether a window shows it already.
+    can-watch: bool,
+    watching: bool,
 }
 
 // What one click on the tray icon opens: a small panel beside the icon.
@@ -2601,6 +2608,8 @@ export component TrayPanel inherits Window {
     callback open-app();
     callback get-update();
     callback quit-app();
+    // Watch (or bring forward the window already showing) that row's computer.
+    callback watch-row(int);
     // For rendering sample images: 0 follows the system, 1 light, 2 dark.
     in property <int> scheme: 0;
     changed scheme => {
@@ -2697,8 +2706,8 @@ export component TrayPanel inherits Window {
 
             if root.rows.length > 0: VerticalLayout {
                 spacing: 4px;
-                for row in root.rows: Rectangle {
-                    property <bool> lit: row.state == "In use";
+                for row[i] in root.rows: Rectangle {
+                    property <bool> lit: row.state == "In use" || row.watching;
                     min-height: 36px;
                     border-radius: 9px;
                     background: self.lit ? Theme.accent-soft : transparent;
@@ -2729,10 +2738,40 @@ export component TrayPanel inherits Window {
                             }
 
                             Text {
-                                text: row.state;
+                                text: row.watching ? row.state + " · watching" : row.state;
                                 color: lit ? Theme.accent-text : Theme.muted;
                                 font-size: 11px;
                                 overflow: elide;
+                            }
+                        }
+
+                        if row.can-watch: VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: watch-text.preferred-width + 20px;
+                                height: 26px;
+                                border-radius: 7px;
+                                border-width: row.watching ? 1px : 0px;
+                                border-color: Theme.accent-line;
+                                background: row.watching ? transparent : watch-touch.has-hover ? Theme.tile.brighter(0.12) : Theme.tile;
+                                accessible-role: button;
+                                accessible-label: (row.watching ? "Show " : "Watch ") + row.name;
+                                accessible-action-default => {
+                                    root.watch-row(i);
+                                }
+                                watch-text := Text {
+                                    text: row.watching ? "Show" : "Watch";
+                                    color: row.watching ? Theme.accent-text : Theme.fg;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                }
+
+                                watch-touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => {
+                                        root.watch-row(i);
+                                    }
+                                }
                             }
                         }
                     }
@@ -2787,6 +2826,486 @@ export component TrayPanel inherits Window {
                     kind: "ghost";
                     clicked => {
                         root.quit-app();
+                    }
+                }
+            }
+        }
+    }
+}
+
+// A button in the Watch window's bar: words, a picture, or both.
+component ToolBtn {
+    in property <string> text;
+    in property <string> commands;
+    in property <string> label;
+    in property <bool> on;
+    in property <bool> menu;
+    callback clicked();
+    min-height: 32px;
+    min-width: 32px;
+    horizontal-stretch: 0;
+    accessible-role: button;
+    accessible-label: root.label != "" ? root.label : root.text;
+    accessible-action-default => {
+        root.clicked();
+    }
+    Rectangle {
+        border-radius: 8px;
+        background: root.on ? Theme.accent-soft : touch.has-hover ? Theme.tile.brighter(0.12) : Theme.tile;
+    }
+
+    HorizontalLayout {
+        padding-left: root.text == "" ? 9px : 10px;
+        padding-right: self.padding-left;
+        spacing: 6px;
+        alignment: center;
+        if root.commands != "": VerticalLayout {
+            alignment: center;
+            Glyphic {
+                commands: root.commands;
+                size: 14px;
+                weight: 1.8px;
+                color: root.on ? Theme.accent-text : Theme.fg;
+            }
+        }
+        if root.text != "": Text {
+            text: root.text;
+            font-size: 12px;
+            font-weight: 600;
+            color: root.on ? Theme.accent-text : Theme.fg;
+            vertical-alignment: center;
+        }
+        if root.menu: VerticalLayout {
+            alignment: center;
+            Glyphic {
+                commands: Glyph.down;
+                size: 10px;
+                weight: 2.4px;
+                color: root.on ? Theme.accent-text : Theme.fg;
+            }
+        }
+    }
+
+    focus := PressKeys {
+        pressed => {
+            root.clicked();
+        }
+    }
+
+    FocusRing {
+        shown: focus.has-focus;
+        border-radius: 8px;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// One choice in a Watch window menu.
+component MenuChoice {
+    in property <string> text;
+    in property <string> detail;
+    in property <bool> chosen;
+    callback clicked();
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => {
+        root.clicked();
+    }
+    Rectangle {
+        border-radius: 8px;
+        background: root.chosen ? Theme.accent-soft : touch.has-hover ? Theme.tile : transparent;
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: 7px;
+        padding-bottom: 7px;
+        spacing: 8px;
+        VerticalLayout {
+            spacing: 1px;
+            horizontal-stretch: 1;
+            Text {
+                text: root.text;
+                color: Theme.fg;
+                font-size: 13px;
+                font-weight: root.chosen ? 600 : 500;
+            }
+
+            if root.detail != "": Text {
+                text: root.detail;
+                color: Theme.muted;
+                font-size: 11px;
+            }
+        }
+
+        if root.chosen: VerticalLayout {
+            alignment: center;
+            Glyphic {
+                commands: Glyph.check;
+                color: Theme.accent-text;
+                size: 14px;
+                weight: 2.4px;
+            }
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+component MenuHeading inherits Text {
+    color: Theme.muted;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+// A window showing another computer's screen.
+export component WatchWindow inherits Window {
+    in property <string> computer;
+    in property <string> place; // "Screen 1"
+    in property <image> picture;
+    in property <bool> has-picture;
+    // Shown over the picture when there's none yet, or watching ended.
+    in property <string> message;
+    in property <string> stat-delay;
+    in property <string> stat-fps;
+    in property <string> stat-rate;
+    // 0 Auto, 1 Sharpest, 2 Balanced, 3 Smoothest.
+    in-out property <int> quality: 0;
+    in-out property <int> fps: 30;
+    in-out property <bool> show-pointer: true;
+    in-out property <bool> show-stats: true;
+    // 0 fits the window, 1 actual size, 2 fills it.
+    in-out property <int> fit: 0;
+    in-out property <bool> view-only: false;
+    in-out property <bool> keep-on-top: false;
+    callback quality-changed();
+    callback view-only-changed();
+    // For rendering sample images: 0 follows the system, 1 light, 2 dark.
+    in property <int> scheme: 0;
+    changed scheme => {
+        Palette.color-scheme = scheme == 2 ? ColorScheme.dark : scheme == 1 ? ColorScheme.light : ColorScheme.unknown;
+    }
+    property <[string]> quality-names: ["Auto", "Sharpest", "Balanced", "Smoothest"];
+    property <[string]> fit-names: ["Fit", "Actual size", "Fill"];
+    property <bool> bar-shown: !root.full-screen || reveal.has-hover || bar-touch.has-hover;
+    title: root.computer + " · " + root.place + " · DeskMesh";
+    background: #0B0F18;
+    always-on-top: root.keep-on-top;
+    preferred-width: 1040px;
+    preferred-height: 680px;
+    min-width: 480px;
+    min-height: 320px;
+    default-font-family: "Figtree";
+
+    screen := Rectangle {
+        y: root.full-screen ? 0 : 44px;
+        height: root.height - self.y;
+        background: #0B0F18;
+        clip: true;
+        Image {
+            width: parent.width;
+            height: parent.height;
+            source: root.picture;
+            visible: root.has-picture;
+            image-fit: root.fit == 0 ? ImageFit.contain : root.fit == 2 ? ImageFit.cover : ImageFit.preserve;
+            image-rendering: smooth;
+        }
+
+        if root.message != "": Rectangle {
+            width: min(parent.width - 48px, msg.preferred-width + 32px);
+            height: msg.preferred-height + 22px;
+            border-radius: 10px;
+            background: #0F1522E6;
+            msg := Text {
+                width: parent.width - 32px;
+                text: root.message;
+                color: #E9EDF6;
+                font-size: 13px;
+                wrap: word-wrap;
+                horizontal-alignment: center;
+            }
+        }
+
+        if root.show-stats && root.has-picture: Rectangle {
+            x: 12px;
+            y: parent.height - self.height - 12px;
+            width: stats.preferred-width + 20px;
+            height: 26px;
+            border-radius: 8px;
+            background: #0F1522E6;
+            stats := HorizontalLayout {
+                x: 10px;
+                spacing: 10px;
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 7px;
+                        height: 7px;
+                        border-radius: 3.5px;
+                        background: #2CC47A;
+                    }
+                }
+
+                for item in [root.stat-delay, root.stat-fps, root.stat-rate]: Text {
+                    text: item;
+                    color: #C2CADB;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.quality-names[root.quality];
+                    color: #8FB0FF;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+
+    // In full screen, the bar slides down when the pointer reaches the top.
+    reveal := TouchArea {
+        y: 0;
+        height: root.full-screen ? 6px : 0px;
+    }
+
+    bar := Rectangle {
+        y: root.bar-shown ? 0 : -44px;
+        animate y { duration: 150ms; }
+        height: 44px;
+        background: Theme.dark ? #171F30 : #E9EDF5;
+        bar-touch := TouchArea { }
+        HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 10px;
+            spacing: 8px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 4px;
+                    background: root.has-picture ? Theme.ok-dot : Theme.dot-off;
+                }
+            }
+
+            Text {
+                text: root.computer;
+                color: Theme.fg;
+                font-size: 13px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+
+            Text {
+                text: root.place;
+                color: Theme.muted;
+                font-size: 13px;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+
+            VerticalLayout {
+                alignment: center;
+                quality-btn := ToolBtn {
+                    text: "Quality: " + root.quality-names[root.quality];
+                    menu: true;
+                    on: true;
+                    clicked => {
+                        quality-menu.show();
+                    }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                fit-btn := ToolBtn {
+                    text: root.fit-names[root.fit];
+                    menu: true;
+                    clicked => {
+                        fit-menu.show();
+                    }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                ToolBtn {
+                    text: "View only";
+                    commands: Glyph.eye;
+                    on: root.view-only;
+                    clicked => {
+                        root.view-only = !root.view-only;
+                        root.view-only-changed();
+                    }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                ToolBtn {
+                    commands: Glyph.pin;
+                    label: "Keep on top";
+                    on: root.keep-on-top;
+                    clicked => {
+                        root.keep-on-top = !root.keep-on-top;
+                    }
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                ToolBtn {
+                    commands: root.full-screen ? Glyph.shrink : Glyph.expand;
+                    label: root.full-screen ? "Exit full screen" : "Full screen";
+                    clicked => {
+                        root.full-screen = !root.full-screen;
+                    }
+                }
+            }
+        }
+
+        quality-menu := PopupWindow {
+            x: quality-btn.absolute-position.x - root.absolute-position.x + quality-btn.width - 272px;
+            y: 44px;
+            width: 272px;
+            close-policy: PopupClosePolicy.close-on-click-outside;
+            Rectangle {
+                background: Theme.panel;
+                border-radius: 12px;
+                drop-shadow-blur: 24px;
+                drop-shadow-color: #00000080;
+                drop-shadow-offset-y: 8px;
+            }
+
+            VerticalLayout {
+                padding: 8px;
+                spacing: 2px;
+                MenuHeading {
+                    text: "Picture";
+                }
+
+                for name[i] in root.quality-names: MenuChoice {
+                    text: name;
+                    detail: ["Follows the Wi-Fi, pointer first", "Best for text and code", "Good picture, less Wi-Fi", "For video and fast motion"][i];
+                    chosen: root.quality == i;
+                    clicked => {
+                        root.quality = i;
+                        root.quality-changed();
+                    }
+                }
+                MenuHeading {
+                    text: "Frame rate";
+                }
+
+                HorizontalLayout {
+                    padding-left: 6px;
+                    padding-right: 6px;
+                    spacing: 6px;
+                    for rate in [15, 30, 60]: Rectangle {
+                        height: 28px;
+                        border-radius: 7px;
+                        background: root.fps == rate ? Theme.accent : Theme.tile;
+                        accessible-role: button;
+                        accessible-label: rate + " pictures a second";
+                        Text {
+                            text: rate;
+                            color: root.fps == rate ? Theme.on-accent : Theme.fg;
+                            font-size: 12px;
+                            font-weight: root.fps == rate ? 600 : 400;
+                        }
+
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.fps = rate;
+                                root.quality-changed();
+                            }
+                        }
+                    }
+                }
+
+                MenuHeading {
+                    text: "Show";
+                }
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 6px;
+                    padding-top: 4px;
+                    padding-bottom: 4px;
+                    Text {
+                        text: "Its own pointer";
+                        color: Theme.fg;
+                        font-size: 13px;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+
+                    Switch {
+                        on: root.show-pointer;
+                        toggled(on) => {
+                            root.show-pointer = on;
+                            root.quality-changed();
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 6px;
+                    padding-top: 4px;
+                    padding-bottom: 4px;
+                    Text {
+                        text: "Speed and frame rate";
+                        color: Theme.fg;
+                        font-size: 13px;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+
+                    Switch {
+                        on: root.show-stats;
+                        toggled(on) => {
+                            root.show-stats = on;
+                        }
+                    }
+                }
+            }
+        }
+
+        fit-menu := PopupWindow {
+            x: fit-btn.absolute-position.x - root.absolute-position.x;
+            y: 44px;
+            width: 200px;
+            Rectangle {
+                background: Theme.panel;
+                border-radius: 12px;
+                drop-shadow-blur: 24px;
+                drop-shadow-color: #00000080;
+                drop-shadow-offset-y: 8px;
+            }
+
+            VerticalLayout {
+                padding: 8px;
+                spacing: 2px;
+                for name[i] in root.fit-names: MenuChoice {
+                    text: name;
+                    detail: ["The whole screen, in the window", "One pixel to one pixel", "No bars; edges may be cut"][i];
+                    chosen: root.fit == i;
+                    clicked => {
+                        root.fit = i;
                     }
                 }
             }

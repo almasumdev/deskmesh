@@ -393,6 +393,9 @@ fn show_state(window: &crate::gui::TrayPanel, state: &PanelState) {
         .map(|(name, state)| PanelRow {
             name: name.as_str().into(),
             state: state.as_str().into(),
+            // Not offered from the helper panel yet.
+            can_watch: false,
+            watching: false,
         })
         .collect();
     let same = window.get_rows().iter().eq(rows.iter().cloned());

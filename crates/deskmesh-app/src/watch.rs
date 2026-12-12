@@ -103,6 +103,15 @@ impl WatchHub {
         watch
     }
 
+    /// Whether pictures of `peer` are coming or asked for.
+    pub fn watching(&self, peer: &DeviceId) -> bool {
+        lock(&self.viewers).values().any(|v| v.peer == *peer)
+    }
+
+    pub fn is_live(&self, watch: u32) -> bool {
+        lock(&self.viewers).contains_key(&watch)
+    }
+
     pub fn stop(&self, watch: u32) {
         if let Some(viewer) = lock(&self.viewers).remove(&watch) {
             self.node.send(&viewer.peer, Session::WatchStop { watch });

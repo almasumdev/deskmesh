@@ -759,10 +759,14 @@ fn build_view(shared: &Shared) -> View {
     let mut panel_rows = vec![PanelRow {
         name: format!("{} (this one)", shared.info.name).into(),
         state: panel_state(node.id(), true).into(),
+        can_watch: false,
+        watching: false,
     }];
     panel_rows.extend(peers.iter().map(|p| PanelRow {
         name: p.name.as_str().into(),
         state: panel_state(p.id, connections.iter().any(|c| c.id == p.id)).into(),
+        can_watch: node.can_watch(&p.id),
+        watching: crate::viewers::watching(&p.id),
     }));
     let peer_rows: Vec<PeerRow> = peers
         .iter()
@@ -2179,8 +2183,17 @@ pub fn run(hidden: bool) -> Result<()> {
         let shared = Arc::clone(&shared);
         let refresh = Arc::clone(&refresh);
         let weak = window.as_weak();
+        let hub = crate::viewers::start(node.clone(), shared.info.screens.clone());
         runtime.spawn(async move {
             while let Some(event) = out.recv().await {
+                // Watching and being watched take their own events.
+                let event = match event {
+                    KvmEvent::Node(event) => match hub.on_event(event) {
+                        Some(event) => KvmEvent::Node(event),
+                        None => continue,
+                    },
+                    other => other,
+                };
                 // Someone needs to see this, even with the window in the tray.
                 if matches!(&event, KvmEvent::Node(NodeEvent::PairingRequest(p)) if p.incoming) {
                     let _ = weak.upgrade_in_event_loop(|window| show_window(&window));
@@ -2496,6 +2509,29 @@ fn connect_panel(
                 show_window(&window);
             }
             start_update(&shared, &refresh);
+        });
+    }
+    {
+        let (panel, shared) = (Rc::downgrade(panel), Arc::clone(shared));
+        p.on_watch_row(move |row| {
+            // Row 0 is this computer; the others follow in the order paired.
+            let Some(peer) = usize::try_from(row - 1)
+                .ok()
+                .and_then(|i| shared.node.peers().get(i).cloned())
+            else {
+                return;
+            };
+            if let Some(panel) = panel.upgrade() {
+                panel.hide();
+            }
+            let screens = shared
+                .node
+                .connections()
+                .into_iter()
+                .find(|c| c.id == peer.id)
+                .map(|c| c.device.screens)
+                .unwrap_or_default();
+            crate::viewers::watch_or_show(peer.id, &peer.name, &screens);
         });
     }
     p.on_quit_app(|| {
@@ -3563,14 +3599,20 @@ pub fn snapshot(dir: &str) -> Result<()> {
             PanelRow {
                 name: "Office PC".into(),
                 state: "In use".into(),
+                can_watch: true,
+                watching: true,
             },
             PanelRow {
                 name: "Studio Mac (this one)".into(),
                 state: "Controlled".into(),
+                can_watch: false,
+                watching: false,
             },
             PanelRow {
                 name: "Dev Box".into(),
                 state: "Connected".into(),
+                can_watch: true,
+                watching: false,
             },
         ],
         ..base.clone()
@@ -3594,7 +3636,69 @@ pub fn snapshot(dir: &str) -> Result<()> {
             height,
         )?;
     }
-    println!("Wrote {} images to {dir}", screens.len() * 2 + 2);
+
+    // The Watch window, with a made-up screen in it.
+    let _ = panel.hide();
+    let watch = WatchWindow::new()?;
+    let (width, height) = ((1000.0 * scale) as u32, (640.0 * scale) as u32);
+    surface.set_size(slint::PhysicalSize::new(width, height));
+    watch.show()?;
+    let (pw, ph) = (1920u32, 1080u32);
+    let mut card = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(pw, ph);
+    for (i, px) in card.make_mut_slice().iter_mut().enumerate() {
+        let (x, y) = (i as u32 % pw, i as u32 / pw);
+        *px = if x < 90 {
+            slint::Rgb8Pixel {
+                r: 44,
+                g: 44,
+                b: 44,
+            }
+        } else if x < 420 {
+            slint::Rgb8Pixel {
+                r: 37,
+                g: 37,
+                b: 38,
+            }
+        } else if y % 40 < 14 && x < 420 + (y * 7 % 900) {
+            slint::Rgb8Pixel {
+                r: 86,
+                g: 156,
+                b: 214,
+            }
+        } else {
+            slint::Rgb8Pixel {
+                r: 30,
+                g: 30,
+                b: 30,
+            }
+        };
+    }
+    watch.set_computer("Office PC".into());
+    watch.set_place("Main screen".into());
+    watch.set_picture(slint::Image::from_rgb8(card));
+    watch.set_has_picture(true);
+    watch.set_stat_delay("4 ms".into());
+    watch.set_stat_fps("30 fps".into());
+    watch.set_stat_rate("6.2 Mb/s".into());
+    for (scheme, scheme_name) in [(1, "light"), (2, "dark")] {
+        watch.set_scheme(scheme);
+        let mut pixels = vec![slint::Rgb8Pixel::default(); (width * height) as usize];
+        for _ in 0..3 {
+            slint::platform::update_timers_and_animations();
+            surface.request_redraw();
+            surface.draw_if_needed(|renderer| {
+                renderer.render(&mut pixels, width as usize);
+            });
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        write_png(
+            &format!("{dir}/watch-window-{scheme_name}.png"),
+            &pixels,
+            width,
+            height,
+        )?;
+    }
+    println!("Wrote {} images to {dir}", screens.len() * 2 + 4);
     Ok(())
 }
 

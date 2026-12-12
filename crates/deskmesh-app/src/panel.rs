@@ -28,8 +28,10 @@ pub struct Panel {
 
 impl Panel {
     pub fn new() -> Result<Self, slint::PlatformError> {
+        let window = TrayPanel::new()?;
+        window.set_rounded(cfg!(target_os = "macos"));
         Ok(Self {
-            window: TrayPanel::new()?,
+            window,
             open: Rc::default(),
             closed_at: Rc::default(),
             watch: slint::Timer::default(),
@@ -76,8 +78,10 @@ impl Panel {
         place(&self.window, spot);
         #[cfg(target_os = "windows")]
         self.window.window().with_winit_window(|window| {
-            use slint::winit_030::winit::platform::windows::WindowExtWindows;
+            use slint::winit_030::winit::platform::windows::{CornerPreference, WindowExtWindows};
             window.set_skip_taskbar(true);
+            // Windows 11 rounds it like its own menus; older Windows ignores this.
+            window.set_corner_preference(CornerPreference::Round);
         });
         deskmesh_platform::bring_to_front();
         self.window

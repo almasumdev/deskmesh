@@ -14,10 +14,7 @@ use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send};
 use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess};
 use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::{
-    CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight,
-    CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
-    CVPixelBufferUnlockBaseAddress, kCVImageBufferYCbCrMatrix_ITU_R_601_4,
-    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
 };
 use objc2_foundation::{NSArray, NSError};
 use objc2_screen_capture_kit::{
@@ -81,32 +78,8 @@ impl Output {
 fn picture_of(sample: &CMSampleBuffer) -> Option<Picture> {
     // SAFETY: a sample buffer ScreenCaptureKit handed over, still alive here.
     let buffer = unsafe { sample.image_buffer() }?;
-    // SAFETY: the buffer is locked for reading while its planes are read, and
-    // the plane sizes come from the buffer itself.
-    unsafe {
-        if CVPixelBufferLockBaseAddress(&buffer, CVPixelBufferLockFlags::ReadOnly) != 0 {
-            return None;
-        }
-        let (width, height) = (
-            CVPixelBufferGetWidth(&buffer),
-            CVPixelBufferGetHeight(&buffer),
-        );
-        let luma = CVPixelBufferGetBaseAddressOfPlane(&buffer, 0).cast::<u8>();
-        let chroma = CVPixelBufferGetBaseAddressOfPlane(&buffer, 1).cast::<u8>();
-        let (luma_stride, chroma_stride) = (
-            CVPixelBufferGetBytesPerRowOfPlane(&buffer, 0),
-            CVPixelBufferGetBytesPerRowOfPlane(&buffer, 1),
-        );
-        let picture = (!luma.is_null() && !chroma.is_null() && height >= 2)
-            .then(|| {
-                let luma = std::slice::from_raw_parts(luma, luma_stride * height);
-                let chroma = std::slice::from_raw_parts(chroma, chroma_stride * (height / 2));
-                Picture::from_nv12(luma, luma_stride, chroma, chroma_stride, width, height).ok()
-            })
-            .flatten();
-        CVPixelBufferUnlockBaseAddress(&buffer, CVPixelBufferLockFlags::ReadOnly);
-        picture
-    }
+    // Handed on as it is: the video hardware reads it without a copy.
+    Picture::from_pixel_buffer(buffer).ok()
 }
 
 /// Only crosses threads inside a channel, once.

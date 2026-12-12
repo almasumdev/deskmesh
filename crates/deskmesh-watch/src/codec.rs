@@ -1,8 +1,13 @@
 //! Compresses pictures of a screen to H.264 and back.
 //!
-//! OpenH264, in software, on every system for now: the same code everywhere
-//! while Watch takes shape. The systems' own hardware encoders can take over
-//! later behind the same two types.
+//! The system's video hardware compresses where there is one Watch can use
+//! (VideoToolbox on macOS), and OpenH264 in software everywhere else, or when
+//! the hardware fails. Both give the same plain H.264 byte stream, so the
+//! other side decodes it with OpenH264 whichever made it.
+
+mod annexb;
+#[cfg(target_os = "macos")]
+mod mac;
 
 use openh264::OpenH264API;
 use openh264::decoder::Decoder;
@@ -17,7 +22,14 @@ use crate::{Result, WatchError};
 /// A picture of the screen in the encoder's own format: full-size brightness,
 /// then the two colour planes at half size each way (I420).
 pub struct Picture {
-    yuv: YUVBuffer,
+    pixels: Pixels,
+}
+
+enum Pixels {
+    I420(YUVBuffer),
+    /// As macOS captured it, for the video hardware to read directly.
+    #[cfg(target_os = "macos")]
+    Surface(mac::Surface),
 }
 
 impl Picture {
@@ -35,7 +47,7 @@ impl Picture {
             ));
         }
         Ok(Self {
-            yuv: YUVBuffer::from_vec(data, width, height),
+            pixels: Pixels::I420(YUVBuffer::from_vec(data, width, height)),
         })
     }
 
@@ -114,8 +126,45 @@ impl Picture {
         Self::from_i420(out, w, h)
     }
 
+    /// From a buffer macOS's capture made. Kept as it is when the encoder
+    /// can read it directly (brightness and colour pairs, even sides), so the
+    /// picture isn't copied at all on its way to the video hardware.
+    #[cfg(target_os = "macos")]
+    pub fn from_pixel_buffer(
+        buffer: objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
+    ) -> Result<Self> {
+        match mac::Surface::new(buffer) {
+            Ok(surface) => Ok(Self {
+                pixels: Pixels::Surface(surface),
+            }),
+            Err(other) => other.to_i420(),
+        }
+    }
+
     pub fn size(&self) -> (usize, usize) {
-        self.yuv.dimensions()
+        match &self.pixels {
+            Pixels::I420(yuv) => yuv.dimensions(),
+            #[cfg(target_os = "macos")]
+            Pixels::Surface(surface) => surface.size(),
+        }
+    }
+
+    /// Runs `f` on the picture as separate planes, copying it into them first
+    /// if it came as something else.
+    fn with_i420<R>(&self, f: impl FnOnce(&YUVBuffer) -> R) -> Result<R> {
+        match &self.pixels {
+            Pixels::I420(yuv) => Ok(f(yuv)),
+            #[cfg(target_os = "macos")]
+            Pixels::Surface(surface) => surface.to_i420()?.with_i420(f),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn surface(&self) -> Option<&mac::Surface> {
+        match &self.pixels {
+            Pixels::Surface(surface) => Some(surface),
+            Pixels::I420(_) => None,
+        }
     }
 }
 
@@ -135,8 +184,11 @@ pub struct Encoded {
     pub keyframe: bool,
 }
 
+/// Compresses pictures, in hardware when it can.
 pub struct VideoEncoder {
-    encoder: Encoder,
+    #[cfg(target_os = "macos")]
+    hardware: Option<mac::HardwareEncoder>,
+    software: Option<Encoder>,
     settings: Settings,
 }
 
@@ -159,39 +211,96 @@ fn encoder_for(settings: Settings) -> Result<Encoder> {
 }
 
 impl VideoEncoder {
+    /// The video hardware's encoder where there is one, OpenH264 otherwise.
     pub fn new(settings: Settings) -> Result<Self> {
+        #[cfg(target_os = "macos")]
+        if let Ok(hardware) = mac::HardwareEncoder::new(settings) {
+            return Ok(Self {
+                hardware: Some(hardware),
+                software: None,
+                settings,
+            });
+        }
+        Self::software(settings)
+    }
+
+    /// OpenH264 only, even where there is video hardware.
+    pub fn software(settings: Settings) -> Result<Self> {
         Ok(Self {
-            encoder: encoder_for(settings)?,
+            #[cfg(target_os = "macos")]
+            hardware: None,
+            software: Some(encoder_for(settings)?),
             settings,
         })
+    }
+
+    /// "hardware" or "software", for the log.
+    pub fn kind(&self) -> &'static str {
+        if self.software.is_some() {
+            "software"
+        } else {
+            "hardware"
+        }
     }
 
     pub fn settings(&self) -> Settings {
         self.settings
     }
 
-    /// Takes new settings; the next picture is a whole one.
+    /// Takes new settings. The next picture may be a whole one.
     pub fn set(&mut self, settings: Settings) -> Result<()> {
-        if settings != self.settings {
-            self.encoder = encoder_for(settings)?;
-            self.settings = settings;
+        if settings == self.settings {
+            return Ok(());
         }
+        self.settings = settings;
+        #[cfg(target_os = "macos")]
+        if let Some(hardware) = &mut self.hardware {
+            if hardware.set(settings).is_ok() {
+                return Ok(());
+            }
+            self.hardware = None;
+        }
+        self.software = Some(encoder_for(settings)?);
         Ok(())
     }
 
     /// Compresses one picture. `None` when the encoder chose to skip it, to
     /// keep to the bitrate.
     pub fn encode(&mut self, picture: &Picture, keyframe: bool) -> Result<Option<Encoded>> {
-        if keyframe {
-            self.encoder.force_intra_frame();
+        #[cfg(target_os = "macos")]
+        if let Some(hardware) = &mut self.hardware {
+            match hardware.encode(picture, keyframe) {
+                Ok(stream) => {
+                    return Ok(stream.map(|(data, keyframe)| Encoded { data, keyframe }));
+                }
+                Err(_) => {
+                    // The watcher's decoder can't carry on from the
+                    // hardware's pictures with OpenH264's: start again from a
+                    // whole one.
+                    self.hardware = None;
+                    self.software = Some(encoder_for(self.settings)?);
+                    return self.encode(picture, true);
+                }
+            }
         }
-        let stream = self.encoder.encode(&picture.yuv).map_err(codec_error)?;
-        let kind = stream.frame_type();
+        let Some(encoder) = &mut self.software else {
+            return Err(WatchError("video: no encoder".into()));
+        };
+        if keyframe {
+            encoder.force_intra_frame();
+        }
+        let (kind, data) = picture
+            .with_i420(|yuv| {
+                encoder
+                    .encode(yuv)
+                    .map(|stream| (stream.frame_type(), stream.to_vec()))
+            })?
+            .map_err(codec_error)?;
         if matches!(kind, FrameType::Skip | FrameType::Invalid) {
             return Ok(None);
         }
         Ok(Some(Encoded {
-            data: stream.to_vec(),
+            data,
             keyframe: matches!(kind, FrameType::IDR | FrameType::I),
         }))
     }
@@ -233,10 +342,10 @@ impl VideoDecoder {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn test_card(width: usize, height: usize, shift: usize) -> Vec<u8> {
+    pub(super) fn test_card(width: usize, height: usize, shift: usize) -> Vec<u8> {
         let mut bgra = vec![0u8; width * height * 4];
         for (i, px) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let (x, y) = (i % width, i / width);
@@ -247,22 +356,28 @@ mod tests {
         bgra
     }
 
-    #[test]
-    fn a_screen_comes_back_looking_the_same() {
-        let (w, h) = (320, 180);
-        let settings = Settings {
-            bitrate: 4_000_000,
-            fps: 30.0,
-        };
-        let mut encoder = VideoEncoder::new(settings).unwrap();
+    pub(super) const SETTINGS: Settings = Settings {
+        bitrate: 4_000_000,
+        fps: 30.0,
+    };
+
+    /// Sends six moving test cards through `encoder` and OpenH264's decoder,
+    /// asking for whole pictures first and fifth, and checks they came out as
+    /// asked and the last one shown looks as sent.
+    pub(super) fn round_trip(
+        encoder: &mut VideoEncoder,
+        (w, h): (usize, usize),
+        picture_of: impl Fn(&[u8]) -> Picture,
+    ) {
         let mut decoder = VideoDecoder::new().unwrap();
         let mut shown = None;
-        for frame in 0..5 {
-            let picture = Picture::from_bgra(&test_card(w, h, frame), w, h, w * 4).unwrap();
-            let Some(encoded) = encoder.encode(&picture, frame == 0).unwrap() else {
+        for frame in 0..6 {
+            let whole = frame == 0 || frame == 4;
+            let picture = picture_of(&test_card(w, h, frame));
+            let Some(encoded) = encoder.encode(&picture, whole).unwrap() else {
                 continue;
             };
-            assert_eq!(encoded.keyframe, frame == 0);
+            assert_eq!(encoded.keyframe, whole, "picture {frame}");
             if let Some(rgb) = decoder.decode(&encoded.data).unwrap() {
                 shown = Some((frame, rgb));
             }
@@ -272,7 +387,7 @@ mod tests {
         // Well inside each band, the colour is as sent.
         let expected = test_card(w, h, frame);
         for x in [20, 60, 100, 140] {
-            let y = 90;
+            let y = h / 2;
             let sent = &expected[(y * w + x) * 4..][..3];
             let got = &rgb.pixels[(y * w + x) * 3..][..3];
             for (s, g) in [sent[2], sent[1], sent[0]].iter().zip(got) {
@@ -285,12 +400,53 @@ mod tests {
     }
 
     #[test]
+    fn a_screen_comes_back_looking_the_same() {
+        let (w, h) = (320, 180);
+        let mut encoder = VideoEncoder::software(SETTINGS).unwrap();
+        assert_eq!(encoder.kind(), "software");
+        round_trip(&mut encoder, (w, h), |bgra| {
+            Picture::from_bgra(bgra, w, h, w * 4).unwrap()
+        });
+    }
+
+    #[test]
+    fn the_chosen_encoder_gives_what_openh264_decodes() {
+        let (w, h) = (640, 360);
+        let mut encoder = VideoEncoder::new(SETTINGS).unwrap();
+        eprintln!("encoder: {}", encoder.kind());
+        round_trip(&mut encoder, (w, h), |bgra| {
+            Picture::from_bgra(bgra, w, h, w * 4).unwrap()
+        });
+        // New settings take, and pictures keep coming.
+        encoder
+            .set(Settings {
+                bitrate: 1_000_000,
+                fps: 15.0,
+            })
+            .unwrap();
+        round_trip(&mut encoder, (w, h), |bgra| {
+            Picture::from_bgra(bgra, w, h, w * 4).unwrap()
+        });
+        // So does a new size.
+        let (w, h) = (480, 270);
+        round_trip(&mut encoder, (w, h), |bgra| {
+            Picture::from_bgra(bgra, w, h, w * 4).unwrap()
+        });
+        // The hardware didn't give up on the way, where there is some.
+        #[cfg(target_os = "macos")]
+        assert_eq!(encoder.kind() == "hardware", mac::available());
+    }
+
+    #[test]
     fn nv12_planes_become_i420() {
         let luma = [1u8, 2, 3, 4, 5, 6, 7, 8];
         let chroma = [10u8, 20, 30, 40];
         let picture = Picture::from_nv12(&luma, 4, &chroma, 4, 4, 2).unwrap();
         assert_eq!(picture.size(), (4, 2));
-        let (y, u, v) = (picture.yuv.y(), picture.yuv.u(), picture.yuv.v());
+        let Pixels::I420(yuv) = &picture.pixels else {
+            panic!("planes came back as something else");
+        };
+        let (y, u, v) = (yuv.y(), yuv.u(), yuv.v());
         assert_eq!((y, u, v), (&luma[..], &[10, 30][..], &[20, 40][..]));
     }
 

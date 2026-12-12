@@ -1,6 +1,7 @@
-//! `deskmesh watch-test DIR`: captures this computer's main screen for a few
-//! seconds, compresses and decompresses every picture, and saves the last one
-//! as a PNG, with timings. Opens no window.
+//! `deskmesh watch-test DIR [software]`: captures this computer's main screen
+//! for a few seconds, compresses and decompresses every picture, and saves the
+//! last one as a PNG, with timings. Opens no window. With `software`, OpenH264
+//! compresses even where the video hardware could.
 
 use std::error::Error;
 use std::sync::mpsc;
@@ -10,7 +11,7 @@ use deskmesh_watch::{Capture, CaptureOptions, Settings, VideoDecoder, VideoEncod
 
 const RUN_FOR: Duration = Duration::from_secs(4);
 
-pub fn run(dir: &str) -> Result<(), Box<dyn Error>> {
+pub fn run(dir: &str, software: bool) -> Result<(), Box<dyn Error>> {
     if !deskmesh_watch::capture::has_permission() {
         return Err(
             "no permission to record the screen (macOS: Privacy & Security, Screen Recording)"
@@ -41,7 +42,11 @@ pub fn run(dir: &str) -> Result<(), Box<dyn Error>> {
         bitrate: 6_000_000,
         fps: 30.0,
     };
-    let mut encoder = VideoEncoder::new(settings)?;
+    let mut encoder = if software {
+        VideoEncoder::software(settings)?
+    } else {
+        VideoEncoder::new(settings)?
+    };
     let mut decoder = VideoDecoder::new()?;
     let (mut frames, mut bytes, mut encode_time, mut decode_time) =
         (0u32, 0usize, Duration::ZERO, Duration::ZERO);
@@ -78,10 +83,11 @@ pub fn run(dir: &str) -> Result<(), Box<dyn Error>> {
     png.write_header()?.write_image_data(&rgb.pixels)?;
     let n = frames.max(1);
     println!(
-        "{frames} pictures of {}×{} in {:.1} s; encode {:.1} ms, decode {:.1} ms each; {:.2} Mb/s; saved {}",
+        "{frames} pictures of {}×{} in {:.1} s; {} encode {:.1} ms, decode {:.1} ms each; {:.2} Mb/s; saved {}",
         rgb.width,
         rgb.height,
         RUN_FOR.as_secs_f64(),
+        encoder.kind(),
         encode_time.as_secs_f64() * 1000.0 / f64::from(n),
         decode_time.as_secs_f64() * 1000.0 / f64::from(n),
         bytes as f64 * 8.0 / RUN_FOR.as_secs_f64() / 1e6,

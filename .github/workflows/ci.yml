@@ -41,10 +41,15 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      # PipeWire and Clang: Watch receives Wayland screens over PipeWire, whose
+      # Rust bindings are generated from its headers at build time.
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y pkg-config libfontconfig1-dev xvfb
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libfontconfig1-dev xvfb libpipewire-0.3-dev libclang-dev
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      - if: runner.os == 'Linux'
+        name: Watch an X11 screen
+        run: xvfb-run -a cargo test -p deskmesh-watch -- --ignored
       - run: cargo build --release -p deskmesh-app
       - if: runner.os == 'Linux'
         run: packaging/linux/test-x11.sh target/release/deskmesh

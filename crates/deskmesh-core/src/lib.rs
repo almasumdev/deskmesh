@@ -8,7 +8,11 @@ pub mod clipboard_sync;
 pub mod engine;
 pub mod layout;
 pub mod runtime;
+pub mod view;
 
-pub use engine::{ARRIVAL_GUARD, Action, Engine, Inject, LocalInput, Mode, Os, PeerInfo};
+pub use engine::{
+    ARRIVAL_GUARD, Action, Engine, Inject, LocalInput, Mode, Os, PeerInfo, WindowProbe,
+};
 pub use layout::{Layout, Reach};
 pub use runtime::{Kvm, KvmEvent, KvmOptions, KvmStatus};
+pub use view::{Rect, ViewArea};

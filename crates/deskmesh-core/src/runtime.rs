@@ -24,6 +24,7 @@ use crate::engine::{
     Action, Engine, Inject, LocalInput, Mode, Os, PeerInfo, units_per_logical_by_size,
 };
 use crate::layout::Reach;
+use crate::view::ViewArea;
 
 /// While forwarding, a heartbeat goes out whenever the pointer has been
 /// still this long, so Wi-Fi radios stay awake and motion stays smooth.
@@ -156,6 +157,7 @@ enum Command {
     SetReverseScroll(bool),
     TakeBack,
     RequestClipboardStatus(DeviceId),
+    SetViews(Vec<ViewArea>),
     Stop,
 }
 
@@ -197,6 +199,7 @@ impl Kvm {
         // Only used when a pause at edges is chosen: see the engine.
         engine.set_arrival_guard(options.arrival_guard);
         engine.set_jump_order(node.peers().iter().map(|p| p.id).collect());
+        engine.set_window_probe(platform::window_at);
 
         let (input_tx, input) = mpsc::unbounded_channel();
         let device_events = Arc::new(AtomicU64::new(0));
@@ -327,6 +330,16 @@ impl Kvm {
         let commands = self.commands.clone();
         move || {
             let _ = commands.send(Command::Stop);
+        }
+    }
+
+    /// Something that tells sharing where the pictures in Watch windows are,
+    /// from any thread. The pointer goes on to the computer shown when it moves
+    /// onto one.
+    pub fn views_setter(&self) -> impl Fn(Vec<ViewArea>) + Send + Sync + 'static {
+        let commands = self.commands.clone();
+        move |views| {
+            let _ = commands.send(Command::SetViews(views));
         }
     }
 
@@ -984,7 +997,7 @@ impl Parts {
             }
             NodeEvent::Session {
                 id,
-                msg: Session::Enter { .. } | Session::Jump { .. },
+                msg: Session::Enter { .. } | Session::Jump { .. } | Session::EnterView { .. },
             } if !self.can_inject.load(Ordering::SeqCst)
                 || blocks_control(platform::input_obstacle()) =>
             {
@@ -1101,6 +1114,7 @@ impl Parts {
             }
             Command::SetReverseScroll(on) => self.engine.set_reverse_scroll(on),
             Command::TakeBack => return self.engine.take_back(),
+            Command::SetViews(views) => return self.engine.set_views(views),
             Command::RequestClipboardStatus(id) => {
                 self.node.send(&id, Session::ClipboardStatusRequest);
             }

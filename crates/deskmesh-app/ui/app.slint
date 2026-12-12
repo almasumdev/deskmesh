@@ -2991,6 +2991,13 @@ export component WatchWindow inherits Window {
     in-out property <bool> keep-on-top: false;
     callback quality-changed();
     callback view-only-changed();
+    // Where the picture can take the pointer changed in a way that can't wait
+    // for the next look.
+    callback places-changed();
+    // A menu is open. Menus hang over the picture, and the pointer has to be
+    // able to go into them, so the picture doesn't take it until the menu is
+    // done with.
+    property <bool> menu-open;
     // For rendering sample images: 0 follows the system, 1 light, 2 dark.
     in property <int> scheme: 0;
     changed scheme => {
@@ -2999,6 +3006,24 @@ export component WatchWindow inherits Window {
     property <[string]> quality-names: ["Auto", "Sharpest", "Balanced", "Smoothest"];
     property <[string]> fit-names: ["Fit", "Actual size", "Fill"];
     property <bool> bar-shown: !root.full-screen || reveal.has-hover || bar-touch.has-hover;
+    // Where the watched screen is drawn in the window, and the part of it that
+    // can be seen. Over that part the pointer goes on to the watched computer,
+    // at the matching spot, so Rust reads these. Actual size is one pixel of
+    // the picture to one pixel of this screen.
+    property <length> natural-width: max(1, root.picture.width) * 1phx;
+    property <length> natural-height: max(1, root.picture.height) * 1phx;
+    property <float> pic-scale: root.fit == 0 ? min(screen.width / root.natural-width, screen.height / root.natural-height) : root.fit == 2 ? max(screen.width / root.natural-width, screen.height / root.natural-height) : 1;
+    out property <length> pic-width: root.natural-width * root.pic-scale;
+    out property <length> pic-height: root.natural-height * root.pic-scale;
+    out property <length> pic-x: (root.width - root.pic-width) / 2;
+    out property <length> pic-y: screen.y + (screen.height - root.pic-height) / 2;
+    // The top, where the bar is or slides down in full screen, stays this
+    // computer's. Once on the other computer, the pointer can still go all the
+    // way up there.
+    out property <length> area-x: max(0px, root.pic-x);
+    out property <length> area-y: max(44px, root.pic-y);
+    out property <length> area-width: root.menu-open ? 0px : min(root.width, root.pic-x + root.pic-width) - root.area-x;
+    out property <length> area-height: min(root.height, root.pic-y + root.pic-height) - root.area-y;
     title: root.computer + " · " + root.place + " · DeskMesh";
     background: #0B0F18;
     always-on-top: root.keep-on-top;
@@ -3013,12 +3038,24 @@ export component WatchWindow inherits Window {
         height: root.height - self.y;
         background: #0B0F18;
         clip: true;
+        // The pointer back on the picture means any menu has closed.
+        TouchArea {
+            changed has-hover => {
+                if self.has-hover && root.menu-open {
+                    root.menu-open = false;
+                    root.places-changed();
+                }
+            }
+        }
+
         Image {
-            width: parent.width;
-            height: parent.height;
+            x: root.pic-x;
+            y: root.pic-y - screen.y;
+            width: root.pic-width;
+            height: root.pic-height;
             source: root.picture;
             visible: root.has-picture;
-            image-fit: root.fit == 0 ? ImageFit.contain : root.fit == 2 ? ImageFit.cover : ImageFit.preserve;
+            image-fit: fill;
             image-rendering: smooth;
         }
 
@@ -3123,6 +3160,8 @@ export component WatchWindow inherits Window {
                     menu: true;
                     on: true;
                     clicked => {
+                        root.menu-open = true;
+                        root.places-changed();
                         quality-menu.show();
                     }
                 }
@@ -3134,6 +3173,8 @@ export component WatchWindow inherits Window {
                     text: root.fit-names[root.fit];
                     menu: true;
                     clicked => {
+                        root.menu-open = true;
+                        root.places-changed();
                         fit-menu.show();
                     }
                 }
@@ -3306,6 +3347,8 @@ export component WatchWindow inherits Window {
                     chosen: root.fit == i;
                     clicked => {
                         root.fit = i;
+                        root.menu-open = false;
+                        root.places-changed();
                     }
                 }
             }

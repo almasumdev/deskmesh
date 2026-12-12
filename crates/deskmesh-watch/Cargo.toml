@@ -25,3 +25,10 @@ dispatch2 = "0.3"
 [target."cfg(windows)".dependencies]
 windows = { version = "0.62.2", features = ["Win32_Graphics_Gdi"] }
 windows-capture = "2.0.1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.13.13", default-features = false, features = ["tokio", "screencast"] }
+libc = "0.2.191"
+pipewire = "0.10.1"
+tokio = { version = "1.54.1", features = ["rt-multi-thread"] }
+x11rb = { version = "0.13.2", default-features = false, features = ["randr", "shm", "xfixes"] }

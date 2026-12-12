@@ -59,7 +59,7 @@ jobs:
           ref: ${{ env.TAG }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y pkg-config libfontconfig1-dev rpm xvfb
+      - run: sudo apt-get update && sudo apt-get install -y pkg-config libfontconfig1-dev rpm xvfb libpipewire-0.3-dev libclang-dev
       - run: cargo test --workspace
       - run: packaging/linux/build-packages.sh
       - run: packaging/linux/test-x11.sh target/release/deskmesh

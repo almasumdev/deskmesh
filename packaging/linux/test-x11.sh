@@ -25,6 +25,8 @@ sleep 1
 export DISPLAY=:99
 DESKMESH_CONFIG_DIR=$work/self check "input self-test" timeout 60 "$bin" selftest input
 DESKMESH_CONFIG_DIR=$work/self check "network self-test" timeout 90 "$bin" selftest net
+DESKMESH_CONFIG_DIR=$work/self check "watch this screen" timeout 60 "$bin" watch-test "$work/watch"
+DESKMESH_CONFIG_DIR=$work/self check "watch over the network" timeout 90 "$bin" watch-test net
 
 DISPLAY=:98 DESKMESH_CONFIG_DIR=$work/target DESKMESH_NAME=Target \
   timeout 200 "$bin" run --port 47101 --no-discovery --test-auto-accept > "$work/target.log" 2>&1 &

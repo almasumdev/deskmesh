@@ -28,7 +28,7 @@ Architecture: $arch
 Maintainer: DeskMesh
 Section: utils
 Priority: optional
-Depends: libc6, libfontconfig1, libxkbcommon-x11-0, libgl1
+Depends: libc6, libfontconfig1, libxkbcommon-x11-0, libgl1, libpipewire-0.3-0t64 | libpipewire-0.3-0
 Recommends: libxcursor1, libxi6, libxrandr2
 Description: One keyboard and mouse across all your computers
  Use one keyboard and mouse across your computers on the same network, and
@@ -46,7 +46,7 @@ Release: 1
 Summary: One keyboard and mouse across all your computers
 License: PolyForm-Noncommercial-1.0.0
 AutoReqProv: no
-Requires: fontconfig, libxkbcommon-x11, mesa-libGL
+Requires: fontconfig, libxkbcommon-x11, mesa-libGL, pipewire-libs
 
 %description
 Use one keyboard and mouse across your computers on the same network, and

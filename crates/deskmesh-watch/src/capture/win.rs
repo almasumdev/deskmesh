@@ -228,6 +228,14 @@ fn is_desktop(hwnd: HWND) -> bool {
     class == "Progman" || class == "WorkerW"
 }
 
+impl Drop for Capture {
+    fn drop(&mut self) {
+        if let Some(control) = self.control.take() {
+            let _ = control.stop();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,13 +245,5 @@ mod tests {
         assert_eq!(app_name("Code.exe"), "Code");
         assert_eq!(app_name("EXCEL.EXE"), "EXCEL");
         assert_eq!(app_name("explorer"), "explorer");
-    }
-}
-
-impl Drop for Capture {
-    fn drop(&mut self) {
-        if let Some(control) = self.control.take() {
-            let _ = control.stop();
-        }
     }
 }

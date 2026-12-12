@@ -78,6 +78,13 @@ impl Capture {
     }
 }
 
+// Nothing to stop where capturing isn't possible yet; this keeps dropping a
+// capture meaning the same everywhere.
+#[cfg(not(any(target_os = "macos", windows)))]
+impl Drop for Capture {
+    fn drop(&mut self) {}
+}
+
 /// The windows that can be watched now: ordinary app windows that can be
 /// seen, sorted by app so the list doesn't jump about as windows are clicked.
 /// Never asks for permission; without it the list is empty.

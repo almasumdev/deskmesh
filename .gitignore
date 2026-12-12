@@ -15,3 +15,4 @@ Thumbs.db
 .idea/
 *.swp
 deskmesh-output.txt
+.claude/worktrees/

@@ -28,7 +28,7 @@ Architecture: $arch
 Maintainer: DeskMesh
 Section: utils
 Priority: optional
-Depends: libc6, libfontconfig1, libxkbcommon-x11-0, libgl1, libpipewire-0.3-0t64 | libpipewire-0.3-0
+Depends: libc6 (>= 2.39), libfontconfig1, libxkbcommon-x11-0, libgl1, libpipewire-0.3-0t64 | libpipewire-0.3-0
 Recommends: libxcursor1, libxi6, libxrandr2
 Description: One keyboard and mouse across all your computers
  Use one keyboard and mouse across your computers on the same network, and

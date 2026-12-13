@@ -52,7 +52,9 @@ jobs:
   linux:
     name: Linux package
     needs: prepare
-    runs-on: ubuntu-22.04
+    # 24.04: Watch reads Wayland screens through PipeWire, and 22.04's is too
+    # old to build against. The package then needs glibc 2.39 or newer.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:

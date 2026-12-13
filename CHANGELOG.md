@@ -2,7 +2,7 @@
 
 All notable changes to DeskMesh. Versions follow [semantic versioning](https://semver.org) while in 0.x: a new minor version may need every computer updated, and a patch version never does.
 
-## 0.1.23 (13 December 2026)
+## 0.1.24 (13 December 2026)
 
 Watch: see another computer's screen, and use it, in a window.
 
@@ -12,7 +12,8 @@ Watch: see another computer's screen, and use it, in a window.
 - **Light on the computer being watched.** Macs and Windows PCs compress the picture with their video hardware where they can.
 - **macOS asks once** for the Screen Recording permission the first time the Mac is watched. **Linux on Wayland asks once** which screens may be shared, and remembers. Linux computers share whole screens; single windows come later.
 - **The tray panel looks as designed**: each computer's state under its name, the computer in use highlighted, and rounded corners on macOS and Windows 11.
-- Watching needs 0.1.23 on both computers. Everything else works with 0.1.14 and newer (protocol 12, compatible with 9).
+- **Linux needs Ubuntu 24.04 or newer** (or another system as recent, with glibc 2.39), for PipeWire.
+- Watching needs 0.1.24 on both computers. Everything else works with 0.1.14 and newer (protocol 12, compatible with 9).
 
 ## 0.1.22 (9 December 2026)
 

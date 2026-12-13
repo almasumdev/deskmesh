@@ -247,6 +247,37 @@ pub enum Session {
         y: f64,
         held: Vec<u16>,
     },
+    /// Watcher → watched, for a computer whose own pointer DeskMesh can't
+    /// follow (a Linux desktop with Wayland): the pointer is over the picture
+    /// for `watch`, at `x` and `y` along the watched screen's width and height
+    /// (0.0 to 1.0), so it goes to that spot. The Watch window itself sends this
+    /// and the three after it, only while it has the pointer or the keyboard.
+    /// Added in protocol 13; only sent to computers that know it.
+    ViewPointer {
+        watch: u32,
+        x: f64,
+        y: f64,
+    },
+    /// Watcher → watched: a mouse button over the picture for `watch`.
+    ViewButton {
+        watch: u32,
+        button: Button,
+        pressed: bool,
+    },
+    /// Watcher → watched: scroll over the picture for `watch`, in wheel
+    /// notches as in [`Session::Scroll`].
+    ViewScroll {
+        watch: u32,
+        dx: f32,
+        dy: f32,
+    },
+    /// Watcher → watched: a key typed into the Watch window for `watch`, by USB
+    /// HID usage as in [`Session::Key`].
+    ViewKey {
+        watch: u32,
+        usage: u16,
+        pressed: bool,
+    },
 }
 
 /// A window that can be watched, as [`Session::WatchList`] gives it.
@@ -276,6 +307,29 @@ impl Session {
                 | Self::WatchList { .. }
                 | Self::WatchStartWindow { .. }
         )
+    }
+
+    /// Whether this is input sent from a Watch window itself, for the picture
+    /// it shows, rather than by keyboard and mouse sharing.
+    pub fn is_view_input(&self) -> bool {
+        matches!(
+            self,
+            Self::ViewPointer { .. }
+                | Self::ViewButton { .. }
+                | Self::ViewScroll { .. }
+                | Self::ViewKey { .. }
+        )
+    }
+
+    /// The watch a [`Self::is_view_input`] message is for.
+    pub fn view_input_watch(&self) -> Option<u32> {
+        match self {
+            Self::ViewPointer { watch, .. }
+            | Self::ViewButton { watch, .. }
+            | Self::ViewScroll { watch, .. }
+            | Self::ViewKey { watch, .. } => Some(*watch),
+            _ => None,
+        }
     }
 }
 
@@ -570,6 +624,81 @@ mod tests {
             }),
             30
         );
+        assert_eq!(
+            place(Session::ViewPointer {
+                watch: 0,
+                x: 0.0,
+                y: 0.0
+            }),
+            31
+        );
+        assert_eq!(
+            place(Session::ViewButton {
+                watch: 0,
+                button: Button::Left,
+                pressed: true
+            }),
+            32
+        );
+        assert_eq!(
+            place(Session::ViewScroll {
+                watch: 0,
+                dx: 0.0,
+                dy: 0.0
+            }),
+            33
+        );
+        assert_eq!(
+            place(Session::ViewKey {
+                watch: 0,
+                usage: 0,
+                pressed: true
+            }),
+            34
+        );
+    }
+
+    #[test]
+    fn input_from_a_watch_window_reads_back_as_sent() {
+        let messages = [
+            Session::ViewPointer {
+                watch: 7,
+                x: 0.25,
+                y: 0.75,
+            },
+            Session::ViewButton {
+                watch: 7,
+                button: Button::Right,
+                pressed: false,
+            },
+            Session::ViewScroll {
+                watch: 7,
+                dx: -1.0,
+                dy: 2.5,
+            },
+            Session::ViewKey {
+                watch: 7,
+                usage: 0x04,
+                pressed: true,
+            },
+            Session::EnterWindowView {
+                window: 9,
+                x: 0.5,
+                y: 0.5,
+                held: vec![0xE1],
+            },
+        ];
+        for msg in messages {
+            let bytes = postcard::to_stdvec(&msg).unwrap();
+            assert_eq!(postcard::from_bytes::<Session>(&bytes).unwrap(), msg);
+            let input = !matches!(msg, Session::EnterWindowView { .. });
+            assert_eq!(msg.is_view_input(), input);
+            assert_eq!(msg.view_input_watch(), input.then_some(7));
+            assert!(
+                !msg.is_watch(),
+                "the app hands them to sharing, which injects"
+            );
+        }
     }
 
     #[test]

@@ -21,6 +21,10 @@ pub const WATCH_PROTOCOL: u16 = 12;
 /// The first version the pointer can go into a watched window with, by
 /// [`Session::EnterWindowView`].
 pub const WINDOW_VIEW_PROTOCOL: u16 = 13;
+/// The first version that takes input from a Watch window itself
+/// ([`Session::ViewPointer`] and the rest), for watchers whose own pointer
+/// DeskMesh can't follow.
+pub const VIEW_INPUT_PROTOCOL: u16 = 13;
 /// The oldest version this one can work with. Only goes up on a change older
 /// versions can't skip. `Hello` and `PairRequest` must never change shape, or
 /// two versions couldn't even tell each other this.

@@ -3,16 +3,20 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use deskmesh_core::{Rect, Shown, ViewArea};
+use deskmesh_core::{Os, Rect, Shown, ViewArea};
 use deskmesh_net::{DeviceId, Node};
-use deskmesh_proto::{Screen, WatchQuality};
-use slint::winit_030::WinitWindowAccessor;
+use deskmesh_proto::{Button, Screen, Session, WatchQuality};
+use slint::winit_030::winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use slint::winit_030::winit::platform::scancode::PhysicalKeyExtScancode;
+use slint::winit_030::{EventResult, WinitWindowAccessor};
 use slint::{CloseRequestResponse, ComponentHandle, Image};
 
 use crate::gui::WatchWindow;
+use crate::view_input::{self, Frame, Options, Picture, WindowInput};
 use crate::watch::{Target, ViewerUpdate, WatchHub};
 
 static HUB: OnceLock<Arc<WatchHub>> = OnceLock::new();
@@ -25,6 +29,18 @@ const AUTO_KBPS: (u32, u32) = (1500, 10_000);
 /// resized at any time, and the pointer has to go into the picture where it is.
 const VIEWS_CHECK: Duration = Duration::from_millis(100);
 
+/// Pointer positions from a window that sends input itself go out at most
+/// this often, the same pace as sharing's movement.
+const POINTER_PACE: Duration = Duration::from_millis(8);
+/// Logical pixels of smooth scrolling that make one wheel notch, as Slint
+/// counts them.
+const PIXELS_PER_NOTCH: f64 = 60.0;
+
+/// Watch windows send input themselves: see [`crate::view_input`].
+static WINDOW_INPUT: AtomicBool = AtomicBool::new(false);
+static SWAP_CTRL_CMD: AtomicBool = AtomicBool::new(false);
+static REVERSE_SCROLL: AtomicBool = AtomicBool::new(false);
+
 struct Viewer {
     window: WatchWindow,
     peer: DeviceId,
@@ -32,6 +48,12 @@ struct Viewer {
     target: Target,
     /// What Auto quality is asking for now.
     auto_kbps: u32,
+    /// What the window sent itself and holds on the other computer.
+    input: WindowInput,
+    /// A pointer position waiting for its turn, and when the last one went.
+    pending: Option<Session>,
+    last_pointer: Instant,
+    send_pending: slint::Timer,
 }
 
 /// Where keyboard and mouse sharing hears where the pictures are.
@@ -103,6 +125,10 @@ fn tell_sharing() {
 /// A single window takes the pointer only from a version that knows how to
 /// put it into that window.
 fn view_area(watch: u32, viewer: &Viewer) -> Option<ViewArea> {
+    // The window takes the pointer itself instead.
+    if WINDOW_INPUT.load(Ordering::Relaxed) {
+        return None;
+    }
     let window = &viewer.window;
     let shown = window.window().is_visible() && !window.window().is_minimized();
     if window.get_view_only() || !window.get_has_picture() || !shown {
@@ -275,6 +301,16 @@ pub fn watch_main_screen(peer: DeviceId, name: &str, screens: &[Screen]) {
 /// Stops watching `target` on `peer` and closes its window.
 pub fn stop(peer: DeviceId, target: Target) {
     let Some(hub) = hub() else { return };
+    let watches: Vec<u32> = WINDOWS.with(|w| {
+        w.borrow()
+            .iter()
+            .filter(|(_, v)| v.peer == peer && v.target == target)
+            .map(|(watch, _)| *watch)
+            .collect()
+    });
+    for watch in watches {
+        release_window_input(watch);
+    }
     let closed: Vec<Viewer> = WINDOWS.with(|w| {
         let mut windows = w.borrow_mut();
         let watches: Vec<u32> = windows
@@ -320,11 +356,22 @@ fn open_window(
     }
     // Turning view only on, or opening a menu over the picture, has to keep
     // the pointer here at once, rather than at the next check.
-    window.on_view_only_changed(tell_sharing);
-    window.on_places_changed(tell_sharing);
+    window.on_view_only_changed(move || {
+        release_window_input(watch);
+        tell_sharing();
+    });
+    window.on_places_changed(move || {
+        release_window_input(watch);
+        tell_sharing();
+    });
+    window
+        .window()
+        .on_winit_window_event(move |window, event| on_window_event(watch, window, event));
     {
         let hub = Arc::clone(hub);
         window.window().on_close_requested(move || {
+            // Before it stops, while the other computer still hears this window.
+            release_window_input(watch);
             hub.stop(watch);
             // Dropped once this callback has returned.
             let _ = slint::invoke_from_event_loop(move || {
@@ -344,6 +391,10 @@ fn open_window(
                 peer,
                 target,
                 auto_kbps: AUTO_START_KBPS,
+                input: WindowInput::new(watch),
+                pending: None,
+                last_pointer: Instant::now(),
+                send_pending: slint::Timer::default(),
             },
         );
     });
@@ -387,6 +438,224 @@ fn on_update(watch: u32, update: ViewerUpdate) {
             }
         }
     });
+}
+
+/// Turns on Watch windows sending input themselves. Call it on the window
+/// thread, before any window opens.
+pub fn use_window_input(on: bool) {
+    WINDOW_INPUT.store(on, Ordering::Relaxed);
+}
+
+/// Sharing's settings that apply to input sent from Watch windows too.
+pub fn set_input_options(swap_ctrl_cmd: bool, reverse_scroll: bool) {
+    SWAP_CTRL_CMD.store(swap_ctrl_cmd, Ordering::Relaxed);
+    REVERSE_SCROLL.store(reverse_scroll, Ordering::Relaxed);
+}
+
+fn input_options() -> Options {
+    Options {
+        swap_ctrl_cmd: SWAP_CTRL_CMD.load(Ordering::Relaxed),
+        reverse_scroll: REVERSE_SCROLL.load(Ordering::Relaxed),
+    }
+}
+
+/// Where the watched screen is drawn in a window, and the part that takes
+/// the pointer, in the window's logical pixels.
+fn picture_of(window: &WatchWindow) -> Picture {
+    let frame = |x: f32, y: f32, width: f32, height: f32| Frame {
+        x: f64::from(x),
+        y: f64::from(y),
+        width: f64::from(width),
+        height: f64::from(height),
+    };
+    Picture {
+        drawn: frame(
+            window.get_pic_x(),
+            window.get_pic_y(),
+            window.get_pic_width(),
+            window.get_pic_height(),
+        ),
+        area: frame(
+            window.get_area_x(),
+            window.get_area_y(),
+            window.get_area_width(),
+            window.get_area_height(),
+        ),
+    }
+}
+
+/// Whether a window sends what happens over it to the computer it shows now.
+/// Only a screen's picture: where a window is on the other computer's desktop
+/// isn't known there yet.
+fn takes_input(watch: u32, viewer: &Viewer, hub: &WatchHub) -> bool {
+    let window = &viewer.window;
+    matches!(viewer.target, Target::Screen(_))
+        && WINDOW_INPUT.load(Ordering::Relaxed)
+        && !window.get_view_only()
+        && !window.get_menu_open()
+        && window.get_has_picture()
+        && hub.is_live(watch)
+        && hub.takes_view_input(watch)
+}
+
+fn to_button(button: MouseButton) -> Option<Button> {
+    match button {
+        MouseButton::Left => Some(Button::Left),
+        MouseButton::Right => Some(Button::Right),
+        MouseButton::Middle => Some(Button::Middle),
+        MouseButton::Back => Some(Button::Back),
+        MouseButton::Forward => Some(Button::Forward),
+        MouseButton::Other(_) => None,
+    }
+}
+
+/// Lets go of everything a window holds on the computer it shows.
+fn release_window_input(watch: u32) {
+    let out = WINDOWS.with(|w| {
+        let Ok(mut windows) = w.try_borrow_mut() else {
+            return Vec::new();
+        };
+        let Some(viewer) = windows.get_mut(&watch) else {
+            return Vec::new();
+        };
+        viewer.pending = None;
+        viewer.send_pending.stop();
+        viewer.input.release_all()
+    });
+    send_all(out);
+}
+
+fn send_all(messages: Vec<Session>) {
+    if let Some(hub) = hub() {
+        for msg in messages {
+            hub.send_view_input(msg);
+        }
+    }
+}
+
+/// Sends the pointer position that waited for its turn.
+fn send_pending_pointer(watch: u32) {
+    let out = WINDOWS.with(|w| {
+        let Ok(mut windows) = w.try_borrow_mut() else {
+            return None;
+        };
+        let viewer = windows.get_mut(&watch)?;
+        let msg = viewer.pending.take()?;
+        viewer.last_pointer = Instant::now();
+        Some(msg)
+    });
+    send_all(out.into_iter().collect());
+}
+
+/// What the window system tells a Watch window, before Slint hears it. A
+/// window that sends input itself passes what happens over its picture to the
+/// computer shown. Keys it sends go no further here; everything else does.
+fn on_window_event(watch: u32, window: &slint::Window, event: &WindowEvent) -> EventResult {
+    if !WINDOW_INPUT.load(Ordering::Relaxed) {
+        return EventResult::Propagate;
+    }
+    let Some(hub) = hub() else {
+        return EventResult::Propagate;
+    };
+    let mut out = Vec::new();
+    let mut taken = false;
+    WINDOWS.with(|w| {
+        let Ok(mut windows) = w.try_borrow_mut() else {
+            return;
+        };
+        let Some(viewer) = windows.get_mut(&watch) else {
+            return;
+        };
+        if !takes_input(watch, viewer, hub) {
+            viewer.pending = None;
+            if viewer.input.holds_anything() {
+                out = viewer.input.release_all();
+            }
+            return;
+        }
+        let scale = f64::from(window.scale_factor()).max(0.1);
+        match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                let point = (position.x / scale, position.y / scale);
+                let picture = picture_of(&viewer.window);
+                let Some(msg) = viewer.input.pointer(&picture, point) else {
+                    return;
+                };
+                let since = viewer.last_pointer.elapsed();
+                if since >= POINTER_PACE {
+                    viewer.pending = None;
+                    viewer.last_pointer = Instant::now();
+                    out.push(msg);
+                } else {
+                    viewer.pending = Some(msg);
+                    if !viewer.send_pending.running() {
+                        viewer.send_pending.start(
+                            slint::TimerMode::SingleShot,
+                            POINTER_PACE - since,
+                            move || send_pending_pointer(watch),
+                        );
+                    }
+                }
+            }
+            WindowEvent::CursorLeft { .. } => viewer.input.pointer_left(),
+            WindowEvent::MouseInput { state, button, .. } => {
+                // A click lands where the pointer went last.
+                out.extend(viewer.pending.take());
+                if let Some(button) = to_button(*button) {
+                    out.extend(viewer.input.button(button, *state == ElementState::Pressed));
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                // The window system's positive x moves the content right, which
+                // is scrolling left.
+                let (dx, dy) = match *delta {
+                    MouseScrollDelta::LineDelta(x, y) => (-f64::from(x), f64::from(y)),
+                    MouseScrollDelta::PixelDelta(p) => (
+                        -p.x / scale / PIXELS_PER_NOTCH,
+                        p.y / scale / PIXELS_PER_NOTCH,
+                    ),
+                };
+                out.extend(viewer.pending.take());
+                out.extend(viewer.input.scroll(dx, dy, input_options()));
+            }
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } => {
+                let here = Os::from_name(deskmesh_platform::os_name());
+                let usage = event
+                    .physical_key
+                    .to_scancode()
+                    .and_then(|code| view_input::hid_from_scancode(here, code));
+                if let Some(usage) = usage {
+                    let there = hub.peer_os(watch);
+                    let pressed = event.state == ElementState::Pressed;
+                    out.extend(viewer.pending.take());
+                    if let Some(msg) =
+                        viewer
+                            .input
+                            .key(usage, pressed, (here, there), input_options())
+                    {
+                        out.push(msg);
+                        taken = true;
+                    }
+                }
+            }
+            // Keys let go elsewhere would never be heard of here.
+            WindowEvent::Focused(false) | WindowEvent::CloseRequested | WindowEvent::Destroyed => {
+                viewer.pending = None;
+                out = viewer.input.release_all();
+            }
+            _ => {}
+        }
+    });
+    send_all(out);
+    if taken {
+        EventResult::PreventDefault
+    } else {
+        EventResult::Propagate
+    }
 }
 
 /// Auto quality: gives way at once when the network slows, so the pointer's

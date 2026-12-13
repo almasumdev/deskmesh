@@ -25,6 +25,7 @@ use crate::engine::{
 };
 use crate::layout::Reach;
 use crate::view::ViewArea;
+use crate::view_input::{ViewInputContext, ViewInputs, WatchedBy};
 
 /// While forwarding, a heartbeat goes out whenever the pointer has been
 /// still this long, so Wi-Fi radios stay awake and motion stays smooth.
@@ -159,6 +160,7 @@ enum Command {
     RequestClipboardStatus(DeviceId),
     SetViews(Vec<ViewArea>),
     SetWindowFrame(WindowFrame),
+    SetWatched(Vec<WatchedBy>),
     Stop,
 }
 
@@ -269,6 +271,7 @@ impl Kvm {
             input_lost_checks: 0,
             last_beat: Instant::now(),
             held_up: None,
+            view_inputs: ViewInputs::default(),
             edges,
             raw_screens,
             inches: None,
@@ -348,6 +351,17 @@ impl Kvm {
     /// watching that window can move the pointer into it.
     pub fn set_window_frame(&self, frame: WindowFrame) {
         let _ = self.commands.send(Command::SetWindowFrame(frame));
+    }
+
+    /// Something that tells sharing which computers are watching this one
+    /// and what they see, from any thread. Input sent from their Watch windows
+    /// themselves is only taken for these, and whatever an ended one held is
+    /// let go.
+    pub fn watched_setter(&self) -> impl Fn(Vec<WatchedBy>) + Send + Sync + 'static {
+        let commands = self.commands.clone();
+        move |watched| {
+            let _ = commands.send(Command::SetWatched(watched));
+        }
     }
 
     /// Turns sharing off or on.
@@ -590,6 +604,12 @@ fn to_platform(button: Button) -> MouseButton {
     }
 }
 
+fn inject_all(to: &std::sync::mpsc::Sender<Inject>, injects: Vec<Inject>) {
+    for inject in injects {
+        let _ = to.send(inject);
+    }
+}
+
 /// Injection runs on its own thread: the OS handles are not shareable, and
 /// a slow injection must never hold up the network.
 fn inject_loop(commands: std::sync::mpsc::Receiver<Inject>, can_inject: &AtomicBool) {
@@ -777,6 +797,8 @@ struct Parts {
     last_beat: Instant,
     /// The last tick that came late: when, and how long after the one before.
     held_up: Option<(Instant, Duration)>,
+    /// Input from the Watch windows of computers watching this one.
+    view_inputs: ViewInputs,
     /// The edges that lead to another computer.
     edges: Vec<Edge>,
     /// The screens as the system last described them, before any picked size.
@@ -1021,6 +1043,10 @@ impl Parts {
                 );
                 Vec::new()
             }
+            NodeEvent::Session { id, msg } if msg.is_view_input() => {
+                self.on_view_input(id, &msg);
+                Vec::new()
+            }
             NodeEvent::Session { id, msg } if msg.is_watch() => {
                 // Watching is the app's business, not the keyboard and mouse's.
                 let _ = self
@@ -1055,6 +1081,8 @@ impl Parts {
                 Vec::new()
             }
             NodeEvent::Disconnected { id, name, reason } => {
+                let os = self.engine.os();
+                inject_all(&self.inject, self.view_inputs.release_peer(os, id));
                 let actions = self.engine.peer_disconnected(id);
                 let _ = self
                     .out
@@ -1095,8 +1123,20 @@ impl Parts {
                 }
                 self.engine.set_layout(layout);
             }
-            Command::SetPaused(paused) => return self.engine.set_paused(paused),
-            Command::SetMayControl(id, on) => return self.engine.set_may_control(id, on),
+            Command::SetPaused(paused) => {
+                if paused {
+                    let os = self.engine.os();
+                    inject_all(&self.inject, self.view_inputs.release_all(os));
+                }
+                return self.engine.set_paused(paused);
+            }
+            Command::SetMayControl(id, on) => {
+                if !on {
+                    let os = self.engine.os();
+                    inject_all(&self.inject, self.view_inputs.release_peer(os, id));
+                }
+                return self.engine.set_may_control(id, on);
+            }
             Command::SetClipboard { enabled, max_bytes } => {
                 self.clip_enabled = enabled;
                 self.clip_max_bytes = max_bytes;
@@ -1117,6 +1157,10 @@ impl Parts {
             Command::TakeBack => return self.engine.take_back(),
             Command::SetViews(views) => return self.engine.set_views(views),
             Command::SetWindowFrame(frame) => self.engine.set_window_frame(frame),
+            Command::SetWatched(watched) => {
+                let os = self.engine.os();
+                inject_all(&self.inject, self.view_inputs.set_watched(os, &watched));
+            }
             Command::RequestClipboardStatus(id) => {
                 self.node.send(&id, Session::ClipboardStatusRequest);
             }
@@ -1342,6 +1386,11 @@ impl Parts {
             // A release that couldn't be sent while it was blocked goes now.
             let _ = self.inject.send(Inject::ReleaseAll);
         }
+        if blocked && self.view_inputs.holds_anything() {
+            // Watch windows stop driving this computer while it can't take input.
+            let os = self.engine.os();
+            inject_all(&self.inject, self.view_inputs.release_all(os));
+        }
         if mode == Mode::Local {
             self.forget_what_is_not_held();
         }
@@ -1468,6 +1517,21 @@ impl Parts {
         } else {
             format!(" ({})", found.join("; "))
         }
+    }
+
+    /// Input from the Watch window of a computer watching this one. It goes by
+    /// the same rules as being controlled: sharing on, that computer allowed to
+    /// control this one, and nothing here stopping input.
+    fn on_view_input(&mut self, id: DeviceId, msg: &Session) {
+        let ctx = ViewInputContext {
+            os: self.engine.os(),
+            screens: self.engine.screens(),
+            allowed: self.engine.may_be_driven_by(id)
+                && self.can_inject.load(Ordering::SeqCst)
+                && !self.was_blocked,
+        };
+        let injects = self.view_inputs.on_session(id, msg, &ctx);
+        inject_all(&self.inject, injects);
     }
 
     fn peer_info(&self, id: &DeviceId, device: &DeviceInfo) -> PeerInfo {

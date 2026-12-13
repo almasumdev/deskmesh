@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use deskmesh_core::{WatchedBy, WatchedTarget};
 use deskmesh_net::{DeviceId, Node, NodeEvent, VideoFrame, VideoLink};
 use deskmesh_proto::{Screen, Session, VideoDown, WatchQuality, WindowInfo};
 use deskmesh_watch::{
@@ -60,6 +61,11 @@ pub enum ViewerUpdate {
 }
 
 pub type ViewerSink = Arc<dyn Fn(u32, ViewerUpdate) + Send + Sync>;
+/// Computers watching this one, by who and their number for it: what stops
+/// the pictures, and what they show.
+type Sources = HashMap<(DeviceId, u32), (Arc<Notify>, Target)>;
+/// Where keyboard and mouse sharing hears who is watching this computer.
+pub type WatchedSink = Box<dyn Fn(Vec<WatchedBy>) + Send + Sync>;
 
 pub fn quality_for(fps: u8, kbps: u32, show_pointer: bool) -> WatchQuality {
     WatchQuality {
@@ -90,7 +96,9 @@ pub struct WatchHub {
     next_watch: AtomicU32,
     viewers: Mutex<HashMap<u32, Viewer>>,
     /// Computers watching this one, each stopped by its notify.
-    sources: Mutex<HashMap<(DeviceId, u32), Arc<Notify>>>,
+    sources: Mutex<Sources>,
+    /// Told whenever `sources` changes.
+    watched_sink: Mutex<Option<WatchedSink>>,
     /// The windows each other computer last said could be watched.
     windows: Mutex<HashMap<DeviceId, Vec<WindowInfo>>>,
     /// Computers this one is listing its windows for right now, so a slow
@@ -107,6 +115,7 @@ impl WatchHub {
             next_watch: AtomicU32::new(1),
             viewers: Mutex::new(HashMap::new()),
             sources: Mutex::new(HashMap::new()),
+            watched_sink: Mutex::new(None),
             windows: Mutex::new(HashMap::new()),
             listing: Mutex::new(HashSet::new()),
         })
@@ -144,6 +153,61 @@ impl WatchHub {
             );
         }
         watch
+    }
+
+    /// Tells keyboard and mouse sharing who is watching this computer, now and
+    /// whenever that changes, so it takes input from their Watch windows.
+    pub fn tell_watched_to(&self, sink: WatchedSink) {
+        *lock(&self.watched_sink) = Some(sink);
+        self.tell_watched();
+    }
+
+    fn tell_watched(&self) {
+        let watched = lock(&self.sources)
+            .iter()
+            .map(|((peer, watch), (_, target))| WatchedBy {
+                peer: *peer,
+                watch: *watch,
+                target: match *target {
+                    Target::Screen(screen) => WatchedTarget::Screen(screen),
+                    Target::Window(window) => WatchedTarget::Window(window),
+                },
+            })
+            .collect();
+        if let Some(sink) = lock(&self.watched_sink).as_ref() {
+            sink(watched);
+        }
+    }
+
+    /// Whether the window for `watch` may send input from itself: the
+    /// computer it shows takes that.
+    pub fn takes_view_input(&self, watch: u32) -> bool {
+        lock(&self.viewers)
+            .get(&watch)
+            .is_some_and(|v| self.node.takes_view_input(&v.peer))
+    }
+
+    /// The system of the computer the window for `watch` shows.
+    pub fn peer_os(&self, watch: u32) -> Option<deskmesh_core::Os> {
+        let peer = lock(&self.viewers).get(&watch).map(|v| v.peer)?;
+        self.node
+            .connections()
+            .into_iter()
+            .find(|c| c.id == peer)
+            .map(|c| deskmesh_core::Os::from_name(&c.device.os))
+    }
+
+    /// Sends input from the window for `watch` to the computer it shows,
+    /// if that computer takes it. Only [`Session::is_view_input`] messages
+    /// for that same watch go.
+    pub fn send_view_input(&self, msg: Session) -> bool {
+        let Some(watch) = msg.view_input_watch() else {
+            return false;
+        };
+        let Some(peer) = lock(&self.viewers).get(&watch).map(|v| v.peer) else {
+            return false;
+        };
+        self.node.takes_view_input(&peer) && self.node.send(&peer, msg)
     }
 
     /// Whether pictures of `peer` are coming or asked for.
@@ -233,8 +297,10 @@ impl WatchHub {
                 id,
                 msg: Session::WatchStop { watch },
             } => {
-                if let Some(stop) = lock(&self.sources).remove(&(id, watch)) {
+                let stopped = lock(&self.sources).remove(&(id, watch));
+                if let Some((stop, _)) = stopped {
                     stop.notify_one();
+                    self.tell_watched();
                 }
             }
             NodeEvent::Session {
@@ -275,12 +341,13 @@ impl WatchHub {
         for watch in ended {
             (self.sink)(watch, ViewerUpdate::Ended(format!("{name} disconnected.")));
         }
-        lock(&self.sources).retain(|(peer, _), stop| {
+        lock(&self.sources).retain(|(peer, _), (stop, _)| {
             if *peer == id {
                 stop.notify_one();
             }
             *peer != id
         });
+        self.tell_watched();
         lock(&self.windows).remove(&id);
     }
 
@@ -314,11 +381,23 @@ impl WatchHub {
         quality: WatchQuality,
     ) {
         let stop = Arc::new(Notify::new());
-        lock(&self.sources).insert((id, watch), Arc::clone(&stop));
+        lock(&self.sources).insert((id, watch), (Arc::clone(&stop), target));
+        self.tell_watched();
         let hub = Arc::clone(self);
         tokio::spawn(async move {
             let result = hub.run_source(id, watch, target, quality, &stop).await;
-            lock(&hub.sources).remove(&(id, watch));
+            // Only this run's own entry: the watcher may have asked again
+            // under the same number since.
+            let ended = {
+                let mut sources = lock(&hub.sources);
+                let ours = sources
+                    .get(&(id, watch))
+                    .is_some_and(|(s, _)| Arc::ptr_eq(s, &stop));
+                ours && sources.remove(&(id, watch)).is_some()
+            };
+            if ended {
+                hub.tell_watched();
+            }
             if let Err(reason) = result {
                 hub.node.send(&id, Session::WatchEnded { watch, reason });
             }

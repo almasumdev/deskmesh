@@ -9,6 +9,7 @@ pub mod engine;
 pub mod layout;
 pub mod runtime;
 pub mod view;
+pub mod view_input;
 
 pub use engine::{
     ARRIVAL_GUARD, Action, Engine, Inject, LocalInput, Mode, Os, PeerInfo, WindowFrame, WindowProbe,
@@ -16,3 +17,4 @@ pub use engine::{
 pub use layout::{Layout, Reach};
 pub use runtime::{Kvm, KvmEvent, KvmOptions, KvmStatus};
 pub use view::{Rect, Shown, ViewArea};
+pub use view_input::{WatchedBy, WatchedTarget};

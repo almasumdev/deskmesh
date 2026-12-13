@@ -42,10 +42,8 @@ const LONGEST_TITLE: usize = 200;
 const IN_FLIGHT: u32 = 2;
 /// How often the watcher hears how it's going.
 const STATS_EVERY: Duration = Duration::from_secs(1);
-/// How often a watched window is checked for having closed. The system's
-/// capture just goes quiet then, which would leave the watcher looking at the
-/// last picture.
-const CLOSED_CHECK_EVERY: Duration = Duration::from_millis(500);
+/// How often a capture is asked whether it ended by itself.
+const CHECK_ENDED_EVERY: Duration = Duration::from_millis(500);
 
 /// What a window showing another computer's screen hears.
 pub enum ViewerUpdate {
@@ -426,8 +424,6 @@ impl WatchHub {
             CaptureTarget::Window(id) => Some(id),
             CaptureTarget::Screen { .. } => None,
         };
-        let mut closed_check = tokio::time::interval(CLOSED_CHECK_EVERY);
-        closed_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         let (frames, mut encoded) = mpsc::channel::<Result<VideoFrame, String>>(1);
         let encoder_pump = Arc::clone(&pump);
@@ -436,8 +432,21 @@ impl WatchHub {
             .spawn(move || encode_pictures(&encoder_pump, &frames))
             .map_err(|e| e.to_string())?;
 
+        // Where the system says why pictures stopped coming, or a watched
+        // window is gone (its capture just goes quiet on macOS and Windows),
+        // the watcher is told rather than left looking at the last picture.
+        let mut check = tokio::time::interval(CHECK_ENDED_EVERY);
+        check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let result = loop {
             tokio::select! {
+                _ = check.tick() => {
+                    if let Some(reason) = capture.as_ref().and_then(Capture::ended) {
+                        break Err(reason);
+                    }
+                    if window.is_some_and(deskmesh_watch::window_closed) {
+                        break Err("That window was closed.".into());
+                    }
+                }
                 frame = encoded.recv() => match frame {
                     Some(Ok(frame)) => if let Err(e) = out.send(&frame).await {
                         break Err(format!("The pictures stopped: {e}"));
@@ -461,11 +470,6 @@ impl WatchHub {
                     Err(_) => break Ok(()),
                 },
                 () = stop.notified() => break Ok(()),
-                _ = closed_check.tick(), if window.is_some() => {
-                    if window.is_some_and(deskmesh_watch::window_closed) {
-                        break Err("That window was closed.".into());
-                    }
-                }
             }
         };
         drop(capture);

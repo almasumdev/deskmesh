@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use deskmesh_net::DeviceId;
 use deskmesh_proto::{Button, Screen, Session};
 
-use crate::engine::{Inject, Os};
+use crate::engine::{Inject, Os, WindowFrame};
 
 /// The most notches one scroll message can turn, as with sharing.
 const LONGEST_SCROLL: f32 = 100.0;
@@ -40,6 +40,8 @@ pub struct ViewInputContext<'a> {
     pub screens: &'a [Screen],
     /// The sender may drive this computer now, and this computer can take input.
     pub allowed: bool,
+    /// Where one of this computer's windows is, for watches of a single window.
+    pub window_frame: Option<WindowFrame>,
 }
 
 type Key = (DeviceId, u32);
@@ -128,11 +130,15 @@ impl ViewInputs {
         let live = ctx.allowed && target.is_some();
         match *msg {
             Session::ViewPointer { x, y, .. } if live => {
-                let Some(WatchedTarget::Screen(screen)) = target else {
-                    // A window's place on the desktop isn't known here yet.
-                    return Vec::new();
+                let spot = match target {
+                    Some(WatchedTarget::Screen(screen)) => point_on(ctx.screens, screen, x, y),
+                    Some(WatchedTarget::Window(window)) => ctx
+                        .window_frame
+                        .and_then(|frame| frame(window))
+                        .and_then(|frame| point_in(frame, x, y)),
+                    None => None,
                 };
-                match point_on(ctx.screens, screen, x, y) {
+                match spot {
                     Some((x, y)) => vec![Inject::MoveTo(x, y)],
                     None => Vec::new(),
                 }
@@ -202,6 +208,22 @@ impl ViewInputs {
 
 /// The spot `x` and `y` along screen `index` (fractions, 0.0 to 1.0), in this
 /// computer's desktop coordinates. `None` for a screen that isn't there.
+/// The desktop spot at `x` and `y` (0.0 to 1.0) along a window's frame,
+/// kept inside it.
+fn point_in(
+    (left, top, width, height): (f64, f64, f64, f64),
+    x: f64,
+    y: f64,
+) -> Option<(f64, f64)> {
+    if !(x.is_finite() && y.is_finite()) || width < 1.0 || height < 1.0 {
+        return None;
+    }
+    Some((
+        left + x.clamp(0.0, 1.0) * (width - 1.0),
+        top + y.clamp(0.0, 1.0) * (height - 1.0),
+    ))
+}
+
 pub fn point_on(screens: &[Screen], index: u32, x: f64, y: f64) -> Option<(f64, f64)> {
     let screen = screens.get(usize::try_from(index).ok()?)?;
     let part = |f: f64| {
@@ -269,6 +291,7 @@ mod tests {
             os: Os::Linux,
             screens: &screens,
             allowed: true,
+            window_frame: None,
         };
         let msg = |x, y| Session::ViewPointer { watch: 3, x, y };
         assert_eq!(
@@ -294,6 +317,7 @@ mod tests {
         );
         let refused = ViewInputContext {
             allowed: false,
+            window_frame: None,
             ..ctx
         };
         assert!(
@@ -312,6 +336,7 @@ mod tests {
             os: Os::Linux,
             screens: &screens,
             allowed: true,
+            window_frame: None,
         };
         let msg = Session::ViewPointer {
             watch: 3,
@@ -319,6 +344,31 @@ mod tests {
             y: 0.5,
         };
         assert!(inputs.on_session(laptop, &msg, &ctx).is_empty());
+    }
+
+    #[test]
+    fn a_window_watch_moves_the_pointer_into_that_window() {
+        fn frame(id: u64) -> Option<(f64, f64, f64, f64)> {
+            (id == 77).then_some((100.0, 50.0, 801.0, 401.0))
+        }
+        let laptop = id("laptop");
+        let mut inputs = watching(laptop, WatchedTarget::Window(77));
+        let screens = screens();
+        let ctx = ViewInputContext {
+            os: Os::Linux,
+            screens: &screens,
+            allowed: true,
+            window_frame: Some(frame),
+        };
+        let msg = Session::ViewPointer {
+            watch: 3,
+            x: 0.5,
+            y: 0.25,
+        };
+        assert_eq!(
+            inputs.on_session(laptop, &msg, &ctx),
+            vec![Inject::MoveTo(500.0, 150.0)]
+        );
     }
 
     #[test]
@@ -330,6 +380,7 @@ mod tests {
             os: Os::Linux,
             screens: &screens,
             allowed: true,
+            window_frame: None,
         };
         let shift = keys::linux::from_hid(keys::usage::LEFT_SHIFT).unwrap();
         let key = |usage, pressed| Session::ViewKey {
@@ -377,6 +428,7 @@ mod tests {
             os: Os::Mac,
             screens: &screens,
             allowed: true,
+            window_frame: None,
         };
         let a = keys::mac::from_hid(0x04).unwrap();
         let key = |pressed| Session::ViewKey {
@@ -390,6 +442,7 @@ mod tests {
         );
         let refused = ViewInputContext {
             allowed: false,
+            window_frame: None,
             ..ctx
         };
         assert_eq!(
@@ -423,6 +476,7 @@ mod tests {
             os: Os::Windows,
             screens: &screens,
             allowed: true,
+            window_frame: None,
         };
         let press = |button| Session::ViewButton {
             watch: 1,
@@ -450,6 +504,7 @@ mod tests {
             os: Os::Linux,
             screens: &screens,
             allowed: true,
+            window_frame: None,
         };
         let scroll = |dx, dy| Session::ViewScroll { watch: 3, dx, dy };
         assert_eq!(

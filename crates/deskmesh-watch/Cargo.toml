@@ -34,4 +34,4 @@ ashpd = { version = "0.13.13", default-features = false, features = ["tokio", "s
 libc = "0.2.191"
 pipewire = "0.10.1"
 tokio = { version = "1.54.1", features = ["rt-multi-thread"] }
-x11rb = { version = "0.13.2", default-features = false, features = ["randr", "shm", "xfixes"] }
+x11rb = { version = "0.13.2", default-features = false, features = ["composite", "randr", "shm", "xfixes"] }

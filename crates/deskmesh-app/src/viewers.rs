@@ -484,12 +484,16 @@ fn picture_of(window: &WatchWindow) -> Picture {
     }
 }
 
-/// Whether a window sends what happens over it to the computer it shows now.
-/// Only a screen's picture: where a window is on the other computer's desktop
-/// isn't known there yet.
+/// Whether a window sends what happens over it to the computer it shows now:
+/// a screen's picture, or a single window's from a version that can find
+/// where that window is.
 fn takes_input(watch: u32, viewer: &Viewer, hub: &WatchHub) -> bool {
     let window = &viewer.window;
-    matches!(viewer.target, Target::Screen(_))
+    let target_ok = match viewer.target {
+        Target::Screen(_) => true,
+        Target::Window(_) => hub.can_point_into_windows(&viewer.peer),
+    };
+    target_ok
         && WINDOW_INPUT.load(Ordering::Relaxed)
         && !window.get_view_only()
         && !window.get_menu_open()

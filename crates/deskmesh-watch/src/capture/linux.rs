@@ -1,16 +1,25 @@
-//! Screen pictures on Linux. Wayland and X11 sessions work very differently:
+//! Screen and window pictures on Linux. Wayland and X11 sessions work very
+//! differently:
 //!
 //! - Wayland: programs can't read the screen themselves. The desktop's portal
-//!   asks the user which screens to share, then sends pictures over PipeWire.
-//!   Its "remember this" answer is kept, so it asks only once.
+//!   asks the user which screens, or which window, to share, then sends
+//!   pictures over PipeWire. Its "remember this" answer is kept, so it asks
+//!   only once. Programs can't list the windows either, so the window list
+//!   offers one entry, [`PICK_WINDOW`], and the desktop's dialog does the rest.
 //! - X11: any program may read the screen, so pictures are copied from the
 //!   root window at the asked rate, through shared memory where the X server
-//!   offers it.
+//!   offers it. A single window is copied from its own off-screen picture
+//!   (Composite), so windows in front of it don't get in the way.
 
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::{CaptureOptions, OnFrame, fit_within};
+use super::{CaptureOptions, CaptureTarget, OnFrame, ShareableWindow, fit_within};
 use crate::{Picture, Result, WatchError};
+
+/// The one window a Wayland session lists: watching it has the desktop ask
+/// there which window to show. X11 never numbers a window 0.
+pub const PICK_WINDOW: u64 = 0;
 
 /// Wayland sessions also answer on an X11 connection for older apps, but that
 /// only sees those apps' windows, not the screen.
@@ -19,32 +28,87 @@ fn wayland_session() -> bool {
         || std::env::var("XDG_SESSION_TYPE").is_ok_and(|s| s.eq_ignore_ascii_case("wayland"))
 }
 
+/// Why a capture stopped by itself, set once by its thread.
+#[derive(Clone, Default)]
+struct Ended(Arc<Mutex<Option<String>>>);
+
+impl Ended {
+    fn set(&self, reason: impl Into<String>) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert_with(|| reason.into());
+    }
+
+    fn get(&self) -> Option<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
 /// Held only to be dropped: that's what stops it.
 pub enum Capture {
-    Wayland { _capture: wayland::Capture },
-    X11 { _capture: x11::Capture },
+    Wayland { capture: wayland::Capture },
+    X11 { capture: x11::Capture },
 }
 
 impl Capture {
     pub fn start(options: &CaptureOptions, on_frame: OnFrame) -> Result<Self> {
-        if screen_origin(options).is_none() {
-            return Err(WatchError(
-                "Watching a single window of a Linux computer isn't possible yet".into(),
-            ));
-        }
         if wayland_session() {
-            wayland::Capture::start(options, on_frame).map(|c| Self::Wayland { _capture: c })
+            wayland::Capture::start(options, on_frame).map(|capture| Self::Wayland { capture })
         } else {
-            x11::Capture::start(options, on_frame).map(|c| Self::X11 { _capture: c })
+            x11::Capture::start(options, on_frame).map(|capture| Self::X11 { capture })
+        }
+    }
+
+    /// Why the pictures stopped by themselves, as when the window closed or
+    /// the desktop stopped sharing. `None` while they still come.
+    pub fn ended(&self) -> Option<String> {
+        match self {
+            Self::Wayland { capture } => capture.ended.get(),
+            Self::X11 { capture } => capture.ended.get(),
         }
     }
 }
 
-/// The top left of the screen asked for, or `None` for a single window.
-fn screen_origin(options: &CaptureOptions) -> Option<(f64, f64)> {
-    match options.target {
-        super::CaptureTarget::Screen { origin } => Some(origin),
-        super::CaptureTarget::Window(_) => None,
+/// The windows that can be watched. On Wayland, only [`PICK_WINDOW`], where
+/// the desktop offers to share windows at all.
+pub fn list_windows() -> Result<Vec<ShareableWindow>> {
+    if wayland_session() {
+        return Ok(if wayland::offers_windows() {
+            vec![pick_window()]
+        } else {
+            Vec::new()
+        });
+    }
+    Ok(super::offered_windows(
+        x11::candidates()?,
+        std::process::id(),
+    ))
+}
+
+/// The list entry that has the Wayland desktop ask which window to show.
+fn pick_window() -> ShareableWindow {
+    ShareableWindow {
+        id: PICK_WINDOW,
+        app: "Chosen on that computer".into(),
+        title: "Pick a window…".into(),
+        width: 0,
+        height: 0,
+    }
+}
+
+/// Where a window is now, as x, y, width and height on the root window (the
+/// coordinates `deskmesh_proto::Screen` uses on X11): the part a capture of
+/// it shows. `None` once it's closed, and always on Wayland, where programs
+/// can't know where windows are.
+pub fn window_frame(id: u64) -> Option<(f64, f64, f64, f64)> {
+    if wayland_session() {
+        None
+    } else {
+        x11::window_frame(id)
     }
 }
 
@@ -65,12 +129,6 @@ pub fn has_permission() -> bool {
     } else {
         x11::available()
     }
-}
-
-/// Where a window is now, in the desktop's coordinates. Single windows can't
-/// be watched here yet, so never known.
-pub fn window_frame(_id: u64) -> Option<(f64, f64, f64, f64)> {
-    None
 }
 
 /// Where blue, green and red sit in each four-byte pixel. The fourth byte is
@@ -328,80 +386,121 @@ mod wayland {
         }
     }
 
-    /// Whether the desktop offers to share whole screens. A yes stands; a no
-    /// is asked again after a while.
-    pub fn available() -> bool {
-        static KNOWN: Mutex<Option<(bool, Instant)>> = Mutex::new(None);
+    /// What the desktop offers to share: screens, windows or both. Something
+    /// stands; nothing is asked again after a while.
+    fn source_types() -> BitFlags<SourceType> {
+        static KNOWN: Mutex<Option<(BitFlags<SourceType>, Instant)>> = Mutex::new(None);
         let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((available, at)) = *known
-            && (available || at.elapsed() < ASK_AGAIN_AFTER)
+        if let Some((types, at)) = *known
+            && (!types.is_empty() || at.elapsed() < ASK_AGAIN_AFTER)
         {
-            return available;
+            return types;
         }
-        let available = wait_for(Duration::from_secs(5), async {
+        let types = wait_for(Duration::from_secs(5), async {
             say_who_this_is().await;
             let portal = Screencast::new().await.map_err(portal_error)?;
-            let types = portal
-                .available_source_types()
-                .await
-                .map_err(portal_error)?;
-            Ok(types.contains(SourceType::Monitor))
+            portal.available_source_types().await.map_err(portal_error)
         })
-        .unwrap_or(false);
-        *known = Some((available, Instant::now()));
-        available
+        .unwrap_or_default();
+        *known = Some((types, Instant::now()));
+        types
     }
 
-    /// Where the desktop's "remember this" answer is kept. The same folder as
-    /// the rest of DeskMesh's settings, found the same way.
-    pub fn token_file() -> PathBuf {
+    /// Whether the desktop offers to share whole screens.
+    pub fn available() -> bool {
+        source_types().contains(SourceType::Monitor)
+    }
+
+    /// Whether the desktop offers to share single windows.
+    pub fn offers_windows() -> bool {
+        source_types().contains(SourceType::Window)
+    }
+
+    /// What to ask the desktop for.
+    #[derive(Debug, Clone, Copy)]
+    enum Wanted {
+        /// The screen with its top left here.
+        Screen((f64, f64)),
+        /// Whichever window the user picks.
+        Window,
+    }
+
+    impl Wanted {
+        fn token_file(self) -> PathBuf {
+            match self {
+                Self::Screen(_) => token_file(),
+                Self::Window => window_token_file(),
+            }
+        }
+    }
+
+    /// A file in the same folder as the rest of DeskMesh's settings, found
+    /// the same way.
+    fn settings_file(name: &str) -> PathBuf {
         let env = |name| std::env::var_os(name).map(PathBuf::from);
         let folder = env("DESKMESH_CONFIG_DIR").unwrap_or_else(|| {
             env("XDG_CONFIG_HOME")
                 .or_else(|| env("HOME").map(|home| home.join(".config")))
                 .map_or_else(|| PathBuf::from("deskmesh-config"), |c| c.join("deskmesh"))
         });
-        folder.join("wayland-screen-cast-token")
+        folder.join(name)
     }
 
-    fn save_token(token: &str) {
-        let file = token_file();
+    /// Where the desktop's "remember this" answer for screens is kept.
+    pub fn token_file() -> PathBuf {
+        settings_file("wayland-screen-cast-token")
+    }
+
+    /// The same for the window picked last, kept apart so that watching a
+    /// window doesn't forget which screens were shared, or the other way.
+    fn window_token_file() -> PathBuf {
+        settings_file("wayland-window-cast-token")
+    }
+
+    fn save_token(file: PathBuf, token: &str) {
         if let Some(folder) = file.parent() {
             let _ = std::fs::create_dir_all(folder);
         }
         let _ = std::fs::write(file, token);
     }
 
-    /// A screen the desktop agreed to share, and where to get its pictures.
+    /// A screen or window the desktop agreed to share, and where to get its
+    /// pictures.
     struct Shared {
         session: Session<Screencast>,
         node: u32,
         remote: OwnedFd,
     }
 
-    /// Asks the desktop for the screen at `origin`. With a remembered answer
-    /// that doesn't include that screen, asks the user again.
-    async fn share(origin: (f64, f64), show_pointer: bool) -> Result<Shared> {
+    /// Asks the desktop for what's wanted. With a remembered answer that
+    /// doesn't include it, asks the user again.
+    async fn share(wanted: Wanted, show_pointer: bool) -> Result<Shared> {
         say_who_this_is().await;
         let portal = Screencast::new().await.map_err(portal_error)?;
-        let token = std::fs::read_to_string(token_file()).ok();
+        let file = wanted.token_file();
+        let token = std::fs::read_to_string(&file).ok();
         if token.is_some() {
-            if let Some(shared) = try_share(&portal, origin, show_pointer, token.as_deref()).await?
+            if let Some(shared) = try_share(&portal, wanted, show_pointer, token.as_deref()).await?
             {
                 return Ok(shared);
             }
-            let _ = std::fs::remove_file(token_file());
+            let _ = std::fs::remove_file(&file);
         }
-        try_share(&portal, origin, show_pointer, None)
+        try_share(&portal, wanted, show_pointer, None)
             .await?
-            .ok_or_else(|| WatchError("the desktop shared no screen".into()))
+            .ok_or_else(|| {
+                WatchError(match wanted {
+                    Wanted::Screen(_) => "the desktop shared no screen".into(),
+                    Wanted::Window => "the desktop shared no window".into(),
+                })
+            })
     }
 
     /// One session with the desktop. `None` if a remembered answer was used
-    /// and it doesn't include the screen at `origin`.
+    /// and it doesn't include what's wanted.
     async fn try_share(
         portal: &Screencast,
-        origin: (f64, f64),
+        wanted: Wanted,
         show_pointer: bool,
         token: Option<&str>,
     ) -> Result<Option<Shared>> {
@@ -410,10 +509,15 @@ mod wayland {
             .await
             .map_err(portal_error)?;
         // Several screens may be chosen at once, so a later Watch of another
-        // screen needn't ask again.
-        let mut sources = SelectSourcesOptions::default()
-            .set_sources(BitFlags::from(SourceType::Monitor))
-            .set_multiple(true);
+        // screen needn't ask again. A window is one at a time.
+        let mut sources = match wanted {
+            Wanted::Screen(_) => SelectSourcesOptions::default()
+                .set_sources(BitFlags::from(SourceType::Monitor))
+                .set_multiple(true),
+            Wanted::Window => SelectSourcesOptions::default()
+                .set_sources(BitFlags::from(SourceType::Window))
+                .set_multiple(false),
+        };
         let cursor = if show_pointer {
             CursorMode::Embedded
         } else {
@@ -447,12 +551,15 @@ mod wayland {
             .response()
             .map_err(portal_error)?;
         if let Some(token) = streams.restore_token() {
-            save_token(token);
+            save_token(wanted.token_file(), token);
         }
         let positions: Vec<_> = streams.streams().iter().map(|s| s.position()).collect();
-        let picked = pick_stream(&positions, origin)
-            // The user just chose, and what they chose is what to show.
-            .or_else(|| (token.is_none() && !positions.is_empty()).then_some(0));
+        let picked = match wanted {
+            Wanted::Screen(origin) => pick_stream(&positions, origin)
+                // The user just chose, and what they chose is what to show.
+                .or_else(|| (token.is_none() && !positions.is_empty()).then_some(0)),
+            Wanted::Window => (!positions.is_empty()).then_some(0),
+        };
         let Some(index) = picked else {
             let _ = session.close().await;
             return Ok(None);
@@ -473,17 +580,25 @@ mod wayland {
         stop: pw::channel::Sender<()>,
         thread: Option<JoinHandle<()>>,
         session: Option<Session<Screencast>>,
+        pub(super) ended: Ended,
     }
 
     impl Capture {
         pub fn start(options: &CaptureOptions, on_frame: OnFrame) -> Result<Self> {
-            let (origin, show_pointer) = (
-                super::screen_origin(options).unwrap_or_default(),
-                options.show_pointer,
-            );
+            let wanted = match options.target {
+                CaptureTarget::Screen { origin } => Wanted::Screen(origin),
+                CaptureTarget::Window(PICK_WINDOW) => Wanted::Window,
+                CaptureTarget::Window(_) => {
+                    return Err(WatchError(
+                        "that window was closed (on this desktop, the window is picked here)"
+                            .into(),
+                    ));
+                }
+            };
+            let show_pointer = options.show_pointer;
             let (reply, answer) = mpsc::channel();
             runtime()?.spawn(async move {
-                let shared = share(origin, show_pointer).await;
+                let shared = share(wanted, show_pointer).await;
                 // Too late: nobody waits for this screen any more.
                 if let Err(mpsc::SendError(Ok(late))) = reply.send(shared) {
                     let _ = late.session.close().await;
@@ -498,11 +613,17 @@ mod wayland {
                 .map_err(|_| WatchError("the desktop didn't answer in time".into()))??;
             let (stop, stopped) = pw::channel::channel();
             let (ready, started) = mpsc::channel();
+            let ended = Ended::default();
             let receiving = Receiving {
                 max_size: options.max_size,
                 fps: options.fps,
                 on_frame,
                 ready,
+                ended: ended.clone(),
+                what: match wanted {
+                    Wanted::Screen(_) => "screen",
+                    Wanted::Window => "window",
+                },
             };
             let thread = std::thread::Builder::new()
                 .name("deskmesh-watch-pipewire".into())
@@ -511,6 +632,7 @@ mod wayland {
                 stop,
                 thread: None,
                 session: Some(session),
+                ended,
             };
             capture.thread = Some(thread.map_err(|e| {
                 WatchError(format!("couldn't start the screen sharing thread: {e}"))
@@ -547,6 +669,10 @@ mod wayland {
         on_frame: OnFrame,
         /// Told once pictures flow, or why they won't.
         ready: mpsc::Sender<Result<()>>,
+        /// Told why, when the pictures stop without being asked to.
+        ended: Ended,
+        /// "screen" or "window", to say what stopped.
+        what: &'static str,
     }
 
     /// The PipeWire thread: receives pictures until told to stop or the
@@ -558,8 +684,14 @@ mod wayland {
         stopped: pw::channel::Receiver<()>,
     ) {
         let ready = receiving.ready.clone();
-        if let Err(e) = receive_until_stopped(remote, node, receiving, stopped) {
-            let _ = ready.send(Err(e));
+        let (ended, what) = (receiving.ended.clone(), receiving.what);
+        match receive_until_stopped(remote, node, receiving, stopped) {
+            Err(e) => {
+                ended.set(e.0.clone());
+                let _ = ready.send(Err(e));
+            }
+            // Also after being told to stop, when nobody asks any more.
+            Ok(()) => ended.set(format!("Sharing the {what} was stopped on that computer.")),
         }
     }
 
@@ -824,11 +956,18 @@ mod wayland {
         #[test]
         fn the_token_lives_with_the_other_settings() {
             assert!(token_file().ends_with("wayland-screen-cast-token"));
+            assert!(
+                Wanted::Window
+                    .token_file()
+                    .ends_with("wayland-window-cast-token")
+            );
+            assert_eq!(token_file().parent(), window_token_file().parent());
         }
     }
 }
 
-/// X11: copies of the root window, at the asked rate, on a thread.
+/// X11: copies of the root window, or of one window, at the asked rate, on a
+/// thread.
 mod x11 {
     use std::os::fd::AsRawFd;
     use std::ptr::NonNull;
@@ -836,25 +975,63 @@ mod x11 {
     use std::thread::JoinHandle;
 
     use x11rb::connection::{Connection, RequestConnection};
+    use x11rb::errors::{ConnectionError, ReplyError};
+    use x11rb::protocol::composite::{self, ConnectionExt as _};
     use x11rb::protocol::randr::ConnectionExt as _;
     use x11rb::protocol::shm::{self, ConnectionExt as _};
     use x11rb::protocol::xfixes::{self, ConnectionExt as _};
-    use x11rb::protocol::xproto::{self, ConnectionExt as _, ImageFormat, ImageOrder};
+    use x11rb::protocol::xproto::{
+        self, AtomEnum, ConnectionExt as _, ImageFormat, ImageOrder, MapState, WindowClass,
+    };
     use x11rb::rust_connection::RustConnection;
 
     use super::*;
+    use crate::capture::Candidate;
+
+    x11rb::atom_manager! {
+        Atoms: AtomsCookie {
+            _NET_CLIENT_LIST,
+            _NET_WM_NAME,
+            _NET_WM_PID,
+            _NET_WM_STATE,
+            _NET_WM_STATE_HIDDEN,
+            _NET_WM_WINDOW_TYPE,
+            _NET_WM_WINDOW_TYPE_NORMAL,
+            _NET_WM_WINDOW_TYPE_DIALOG,
+            _GTK_FRAME_EXTENTS,
+            UTF8_STRING,
+        }
+    }
+
+    const CLOSED: &str = "That window was closed.";
+    const SERVER_GONE: &str = "The X server stopped answering.";
+    /// How often a watched window's frame and margins are worked out again:
+    /// a window manager may give it a new frame, and an app may change its
+    /// margins, as when it's maximized.
+    const LOOK_AGAIN: Duration = Duration::from_secs(1);
+
+    fn connect() -> Result<(RustConnection, usize)> {
+        x11rb::connect(None).map_err(|e| WatchError(format!("couldn't reach the X server: {e}")))
+    }
 
     pub fn available() -> bool {
         x11rb::connect(None).is_ok_and(|(conn, screen)| pixel_order(&conn, screen).is_some())
     }
 
-    /// Part of the root window: one screen.
-    #[derive(Debug, Clone, Copy)]
+    /// Part of a window or pixmap: a screen of the root window, or the part
+    /// of a window's own picture that is shown.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct Area {
         x: i16,
         y: i16,
         width: u16,
         height: u16,
+    }
+
+    impl Area {
+        fn bytes(self) -> usize {
+            usize::from(self.width) * usize::from(self.height) * 4
+        }
     }
 
     /// The pixel order for an X server's image byte order and its colour
@@ -869,27 +1046,37 @@ mod x11 {
         }
     }
 
-    /// How the screen's pixels are laid out, if as four bytes each.
-    fn pixel_order(conn: &RustConnection, screen: usize) -> Option<Order> {
+    /// How pixels of this visual and depth are laid out, if as four bytes
+    /// each.
+    fn visual_order(
+        conn: &RustConnection,
+        screen: usize,
+        visual: xproto::Visualid,
+        depth: u8,
+    ) -> Option<Order> {
         let setup = conn.setup();
         let root = setup.roots.get(screen)?;
-        let format = setup
-            .pixmap_formats
-            .iter()
-            .find(|f| f.depth == root.root_depth)?;
+        let format = setup.pixmap_formats.iter().find(|f| f.depth == depth)?;
         if format.bits_per_pixel != 32 {
             return None;
         }
         let visual = root
             .allowed_depths
             .iter()
+            .filter(|d| d.depth == depth)
             .flat_map(|d| &d.visuals)
-            .find(|v| v.visual_id == root.root_visual)?;
+            .find(|v| v.visual_id == visual)?;
         order_for(
             setup.image_byte_order == ImageOrder::LSB_FIRST,
             visual.red_mask,
             visual.blue_mask,
         )
+    }
+
+    /// How the screen's pixels are laid out, if as four bytes each.
+    fn pixel_order(conn: &RustConnection, screen: usize) -> Option<Order> {
+        let root = conn.setup().roots.get(screen)?;
+        visual_order(conn, screen, root.root_visual, root.root_depth)
     }
 
     /// The screen at `origin`, as `deskmesh_platform` lists them: RandR's
@@ -929,52 +1116,394 @@ mod x11 {
         })
     }
 
+    /// Whether the pointer can be drawn in: XFixes answers nothing before
+    /// it's told which version is spoken.
+    fn pointer_available(conn: &RustConnection) -> bool {
+        conn.extension_information(xfixes::X11_EXTENSION_NAME)
+            .is_ok_and(|info| info.is_some())
+            && conn
+                .xfixes_query_version(4, 0)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .is_some()
+    }
+
+    // Windows.
+
+    /// Why a window can't be followed any more.
+    #[derive(Debug)]
+    enum Lost {
+        /// It was closed.
+        Window,
+        /// Its frame went, though the window may still be there: the window
+        /// manager may have given it a new one.
+        Frame,
+        /// The X server went away.
+        Connection,
+    }
+
+    impl From<ReplyError> for Lost {
+        fn from(error: ReplyError) -> Self {
+            match error {
+                ReplyError::X11Error(_) => Self::Window,
+                ReplyError::ConnectionError(_) => Self::Connection,
+            }
+        }
+    }
+
+    impl From<ConnectionError> for Lost {
+        fn from(_: ConnectionError) -> Self {
+            Self::Connection
+        }
+    }
+
+    fn property(
+        conn: &RustConnection,
+        window: xproto::Window,
+        property: impl Into<xproto::Atom>,
+        kind: impl Into<xproto::Atom>,
+    ) -> Option<xproto::GetPropertyReply> {
+        conn.get_property(false, window, property, kind, 0, 4096)
+            .ok()?
+            .reply()
+            .ok()
+    }
+
+    /// A property of 32-bit values: windows, atoms or numbers.
+    fn numbers(
+        conn: &RustConnection,
+        window: xproto::Window,
+        name: impl Into<xproto::Atom>,
+        kind: impl Into<xproto::Atom>,
+    ) -> Vec<u32> {
+        property(conn, window, name, kind)
+            .and_then(|reply| reply.value32().map(Iterator::collect))
+            .unwrap_or_default()
+    }
+
+    /// Bytes as Latin-1, which the older text properties mostly are.
+    fn latin1(bytes: &[u8]) -> String {
+        bytes.iter().map(|&b| char::from(b)).collect()
+    }
+
+    /// The window's title: `_NET_WM_NAME`, or the older `WM_NAME`.
+    fn title_of(conn: &RustConnection, atoms: &Atoms, window: xproto::Window) -> String {
+        let text = |reply: Option<xproto::GetPropertyReply>| {
+            reply.filter(|r| r.format == 8 && !r.value.is_empty())
+        };
+        if let Some(name) = text(property(
+            conn,
+            window,
+            atoms._NET_WM_NAME,
+            atoms.UTF8_STRING,
+        )) {
+            return String::from_utf8_lossy(&name.value).into_owned();
+        }
+        text(property(conn, window, AtomEnum::WM_NAME, AtomEnum::ANY))
+            .map(|name| {
+                if name.type_ == atoms.UTF8_STRING {
+                    String::from_utf8_lossy(&name.value).into_owned()
+                } else {
+                    latin1(&name.value)
+                }
+            })
+            .unwrap_or_default()
+    }
+
+    /// The app's name from `WM_CLASS`, which holds two: the program's, then
+    /// its class, like "xterm" and "XTerm". The class reads better.
+    pub(super) fn class_name(value: &[u8]) -> String {
+        let mut names = value.split(|&b| b == 0).filter(|name| !name.is_empty());
+        let (program, class) = (names.next(), names.next());
+        class.or(program).map(latin1).unwrap_or_default()
+    }
+
+    /// The app windows: the window manager's list, or, with no window
+    /// manager, whatever sits on the root window.
+    fn clients(conn: &RustConnection, root: xproto::Window, atoms: &Atoms) -> Vec<xproto::Window> {
+        let listed = numbers(conn, root, atoms._NET_CLIENT_LIST, AtomEnum::WINDOW);
+        if !listed.is_empty() {
+            return listed;
+        }
+        conn.query_tree(root)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|tree| tree.children)
+            .unwrap_or_default()
+    }
+
+    /// The window holding `window` as a child of the root: the window
+    /// manager's frame with its title bar, or the window itself without one.
+    fn top_level(
+        conn: &RustConnection,
+        root: xproto::Window,
+        window: xproto::Window,
+    ) -> std::result::Result<xproto::Window, Lost> {
+        let mut at = window;
+        for _ in 0..32 {
+            let tree = conn.query_tree(at)?.reply()?;
+            if tree.parent == root || tree.parent == x11rb::NONE {
+                break;
+            }
+            at = tree.parent;
+        }
+        Ok(at)
+    }
+
+    /// Left, right, top and bottom: the see-through margin where an app that
+    /// draws its own title bar (GTK) draws its shadow. Not worth sending.
+    fn margin_of(conn: &RustConnection, atoms: &Atoms, window: xproto::Window) -> [u16; 4] {
+        match *numbers(conn, window, atoms._GTK_FRAME_EXTENTS, AtomEnum::CARDINAL).as_slice() {
+            [left, right, top, bottom] => [left, right, top, bottom].map(|n| n.min(512) as u16),
+            _ => [0; 4],
+        }
+    }
+
+    /// Where a window can be seen now.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Seen {
+        /// The part shown, in the frame's own picture, its border included.
+        in_frame: Area,
+        /// That part's top left on the root window.
+        left: i32,
+        top: i32,
+    }
+
+    impl Seen {
+        /// The same part as it appears on the root window, cut to the root's
+        /// size; `None` if it's all off the screen.
+        fn on_root(self, root_size: (u16, u16)) -> Option<Area> {
+            let (width, height) = (i32::from(root_size.0), i32::from(root_size.1));
+            let (left, top) = (self.left.max(0), self.top.max(0));
+            let right = (self.left + i32::from(self.in_frame.width)).min(width);
+            let bottom = (self.top + i32::from(self.in_frame.height)).min(height);
+            (right > left && bottom > top).then(|| Area {
+                x: left as i16,
+                y: top as i16,
+                width: (right - left) as u16,
+                height: (bottom - top) as u16,
+            })
+        }
+    }
+
+    /// One app window being followed: which frame holds it, and how to read
+    /// that frame's picture.
+    #[derive(Debug, Clone, Copy)]
+    struct Tracked {
+        client: xproto::Window,
+        frame: xproto::Window,
+        margin: [u16; 4],
+        /// How the frame's own picture is laid out; `None` if Watch can't
+        /// read it, and the screen is copied instead.
+        order: Option<Order>,
+        found: Instant,
+    }
+
+    impl Tracked {
+        fn find(
+            conn: &RustConnection,
+            screen: usize,
+            atoms: &Atoms,
+            client: xproto::Window,
+        ) -> std::result::Result<Self, Lost> {
+            let root = conn.setup().roots[screen].root;
+            let frame = top_level(conn, root, client)?;
+            // A window manager's frame has no margin of its own; it shows
+            // the app's window whole.
+            let margin = if frame == client {
+                margin_of(conn, atoms, client)
+            } else {
+                [0; 4]
+            };
+            let attributes = conn.get_window_attributes(frame)?;
+            let geometry = conn.get_geometry(frame)?;
+            let (visual, depth) = (attributes.reply()?.visual, geometry.reply()?.depth);
+            Ok(Self {
+                client,
+                frame,
+                margin,
+                order: visual_order(conn, screen, visual, depth),
+                found: Instant::now(),
+            })
+        }
+
+        /// Where the window can be seen now; `None` while it's minimized or
+        /// on another desktop.
+        fn now(
+            &self,
+            conn: &RustConnection,
+            root: xproto::Window,
+        ) -> std::result::Result<Option<Seen>, Lost> {
+            let client = conn.get_window_attributes(self.client)?;
+            let geometry = conn.get_geometry(self.frame)?;
+            let place = conn.translate_coordinates(self.frame, root, 0, 0)?;
+            // The app's window gone means closed; only its frame gone means
+            // it may have a new one.
+            let client = client.reply()?;
+            let (Ok(geometry), Ok(place)) = (geometry.reply(), place.reply()) else {
+                return Err(Lost::Frame);
+            };
+            if client.map_state != MapState::VIEWABLE {
+                return Ok(None);
+            }
+            let [left, right, top, bottom] = self.margin.map(u32::from);
+            let border = u32::from(geometry.border_width);
+            let width = u32::from(geometry.width).saturating_sub(left + right);
+            let height = u32::from(geometry.height).saturating_sub(top + bottom);
+            if width == 0 || height == 0 {
+                return Ok(None);
+            }
+            let fit = |n: u32| i16::try_from(n).unwrap_or(i16::MAX);
+            Ok(Some(Seen {
+                in_frame: Area {
+                    x: fit(border + left),
+                    y: fit(border + top),
+                    width: width.min(u32::from(u16::MAX)) as u16,
+                    height: height.min(u32::from(u16::MAX)) as u16,
+                },
+                left: i32::from(place.dst_x) + left as i32,
+                top: i32::from(place.dst_y) + top as i32,
+            }))
+        }
+    }
+
+    /// Every top-level window, for [`super::super::offered_windows`] to
+    /// choose from.
+    pub fn candidates() -> Result<Vec<Candidate>> {
+        let (conn, screen) = connect()?;
+        let root = conn.setup().roots[screen].root;
+        let atoms = Atoms::new(&conn)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .ok_or_else(|| WatchError("couldn't ask the X server about windows".into()))?;
+        Ok(clients(&conn, root, &atoms)
+            .into_iter()
+            .filter_map(|window| candidate(&conn, screen, &atoms, window))
+            .collect())
+    }
+
+    fn candidate(
+        conn: &RustConnection,
+        screen: usize,
+        atoms: &Atoms,
+        window: xproto::Window,
+    ) -> Option<Candidate> {
+        let root = conn.setup().roots[screen].root;
+        let attributes = conn.get_window_attributes(window).ok()?.reply().ok()?;
+        let seen = Tracked::find(conn, screen, atoms, window)
+            .ok()?
+            .now(conn, root)
+            .ok()?;
+        let types = numbers(conn, window, atoms._NET_WM_WINDOW_TYPE, AtomEnum::ATOM);
+        let ordinary = !attributes.override_redirect
+            && attributes.class != WindowClass::INPUT_ONLY
+            && (types.is_empty()
+                || types.iter().any(|&t| {
+                    t == atoms._NET_WM_WINDOW_TYPE_NORMAL || t == atoms._NET_WM_WINDOW_TYPE_DIALOG
+                }));
+        let state = numbers(conn, window, atoms._NET_WM_STATE, AtomEnum::ATOM);
+        let size = seen.map_or((0, 0), |s| (s.in_frame.width, s.in_frame.height));
+        Some(Candidate {
+            window: ShareableWindow {
+                id: u64::from(window),
+                app: property(conn, window, AtomEnum::WM_CLASS, AtomEnum::STRING)
+                    .map(|reply| class_name(&reply.value))
+                    .unwrap_or_default(),
+                title: title_of(conn, atoms, window),
+                width: u32::from(size.0),
+                height: u32::from(size.1),
+            },
+            process: numbers(conn, window, atoms._NET_WM_PID, AtomEnum::CARDINAL)
+                .first()
+                .copied()
+                .unwrap_or(0),
+            layer: if ordinary { 0 } else { 1 },
+            visible: seen.is_some() && !state.contains(&atoms._NET_WM_STATE_HIDDEN),
+        })
+    }
+
+    /// Where a window is shown now, on the root window. One connection is
+    /// kept for asking this often, and made again if the server went.
+    pub fn window_frame(id: u64) -> Option<(f64, f64, f64, f64)> {
+        static HELD: Mutex<Option<(RustConnection, usize, Atoms)>> = Mutex::new(None);
+        let client = xproto::Window::try_from(id).ok().filter(|&w| w != 0)?;
+        let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.is_none() {
+            let (conn, screen) = connect().ok()?;
+            let atoms = Atoms::new(&conn).ok()?.reply().ok()?;
+            *held = Some((conn, screen, atoms));
+        }
+        let (conn, screen, atoms) = held.as_ref()?;
+        let root = conn.setup().roots[*screen].root;
+        match Tracked::find(conn, *screen, atoms, client).and_then(|t| t.now(conn, root)) {
+            Ok(seen) => seen.map(|s| {
+                (
+                    f64::from(s.left),
+                    f64::from(s.top),
+                    f64::from(s.in_frame.width),
+                    f64::from(s.in_frame.height),
+                )
+            }),
+            Err(Lost::Connection) => {
+                *held = None;
+                None
+            }
+            Err(_) => None,
+        }
+    }
+
+    // Capturing.
+
     pub struct Capture {
         /// Dropped to stop the thread.
         stop: Option<mpsc::Sender<()>>,
         thread: Option<JoinHandle<()>>,
+        pub(super) ended: Ended,
     }
 
     impl Capture {
         pub fn start(options: &CaptureOptions, on_frame: OnFrame) -> Result<Self> {
-            let (conn, screen) = x11rb::connect(None)
-                .map_err(|e| WatchError(format!("couldn't reach the X server: {e}")))?;
+            let (conn, screen) = connect()?;
             let root = conn.setup().roots[screen].root;
-            let order = pixel_order(&conn, screen).ok_or_else(|| {
-                WatchError("this screen's colours aren't laid out in a way Watch can read".into())
-            })?;
-            let area = area_at(
-                &conn,
-                root,
-                super::screen_origin(options).unwrap_or_default(),
-            )?;
-            // XFixes answers nothing before it's told which version is spoken.
-            let pointer = options.show_pointer
-                && conn
-                    .extension_information(xfixes::X11_EXTENSION_NAME)
-                    .is_ok_and(|info| info.is_some())
-                && conn
-                    .xfixes_query_version(4, 0)
-                    .ok()
-                    .and_then(|cookie| cookie.reply().ok())
-                    .is_some();
-            let copying = Copying {
-                conn,
-                root,
-                area,
-                order,
-                max_size: options.max_size,
-                every: Duration::from_secs_f64(1.0 / f64::from(options.fps.max(1))),
-                pointer,
-            };
+            let pointer = options.show_pointer && pointer_available(&conn);
+            let every = Duration::from_secs_f64(1.0 / f64::from(options.fps.max(1)));
+            let ended = Ended::default();
             let (stop, stopped) = mpsc::channel();
+            let work: Box<dyn FnOnce() + Send> = match options.target {
+                CaptureTarget::Screen { origin } => {
+                    let order = pixel_order(&conn, screen).ok_or_else(unreadable)?;
+                    let area = area_at(&conn, root, origin)?;
+                    let copying = Copying {
+                        conn,
+                        root,
+                        area,
+                        order,
+                        max_size: options.max_size,
+                        every,
+                        pointer,
+                    };
+                    let ended = ended.clone();
+                    Box::new(move || copy(copying, on_frame, &stopped, &ended))
+                }
+                CaptureTarget::Window(id) => {
+                    let window = WindowCopying::new(conn, screen, id)?;
+                    let looks = Looks {
+                        max_size: options.max_size,
+                        every,
+                        pointer,
+                    };
+                    let ended = ended.clone();
+                    Box::new(move || copy_window(window, looks, on_frame, &stopped, &ended))
+                }
+            };
             let thread = std::thread::Builder::new()
                 .name("deskmesh-watch-x11".into())
-                .spawn(move || copy(copying, on_frame, stopped))
+                .spawn(work)
                 .map_err(|e| WatchError(format!("couldn't start watching: {e}")))?;
             Ok(Self {
                 stop: Some(stop),
                 thread: Some(thread),
+                ended,
             })
         }
     }
@@ -985,6 +1514,49 @@ mod x11 {
             if let Some(thread) = self.thread.take() {
                 let _ = thread.join();
             }
+        }
+    }
+
+    fn unreadable() -> WatchError {
+        WatchError("this screen's colours aren't laid out in a way Watch can read".into())
+    }
+
+    /// Waits until the next picture is due. False once the capture is
+    /// dropped.
+    fn wait(next: &mut Instant, every: Duration, stopped: &mpsc::Receiver<()>) -> bool {
+        match stopped.recv_timeout(next.saturating_duration_since(Instant::now())) {
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            _ => return false,
+        }
+        *next = (*next + every).max(Instant::now());
+        true
+    }
+
+    /// The pointer's picture and place, if it's to be drawn.
+    fn pointer_now(conn: &RustConnection, wanted: bool) -> Option<xfixes::GetCursorImageReply> {
+        wanted
+            .then(|| conn.xfixes_get_cursor_image().ok()?.reply().ok())
+            .flatten()
+    }
+
+    /// Draws the pointer, if any, into a picture whose top left is at
+    /// `left`, `top` on the root window.
+    fn draw_pointer_at(
+        bytes: &mut [u8],
+        size: (usize, usize),
+        order: Order,
+        cursor: Option<&xfixes::GetCursorImageReply>,
+        (left, top): (i32, i32),
+    ) {
+        if let Some(c) = cursor {
+            let pointer = Pointer {
+                pixels: &c.cursor_image,
+                width: usize::from(c.width),
+                height: usize::from(c.height),
+                left: i32::from(c.x) - i32::from(c.xhot) - left,
+                top: i32::from(c.y) - i32::from(c.yhot) - top,
+            };
+            draw_pointer(bytes, size.0, size.1, order, &pointer);
         }
     }
 
@@ -1000,7 +1572,7 @@ mod x11 {
 
     /// The thread: a copy of the screen every so often, sent on only when
     /// something changed, until the capture is dropped or the X server goes.
-    fn copy(copying: Copying, mut on_frame: OnFrame, stopped: mpsc::Receiver<()>) {
+    fn copy(copying: Copying, mut on_frame: OnFrame, stopped: &mpsc::Receiver<()>, ended: &Ended) {
         let Copying {
             conn,
             root,
@@ -1011,17 +1583,11 @@ mod x11 {
             pointer,
         } = copying;
         let (width, height) = (usize::from(area.width), usize::from(area.height));
-        let mut source =
-            SharedImage::new(&conn, width * height * 4).map_or(Source::Plain, Source::Shared);
+        let mut source = Source::new(&conn, area.bytes());
         let (mut bytes, mut last, mut scratch) = (Vec::new(), Vec::new(), Vec::new());
         let mut last_pointer = None;
         let mut next = Instant::now();
-        loop {
-            match stopped.recv_timeout(next.saturating_duration_since(Instant::now())) {
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                _ => return,
-            }
-            next = (next + every).max(Instant::now());
+        while wait(&mut next, every, stopped) {
             if source.read(&conn, root, area, &mut bytes).is_err() {
                 // Shared memory can fail where plain copies work, as over a
                 // network. A plain copy failing means the screen is gone.
@@ -1029,27 +1595,23 @@ mod x11 {
                     source = Source::Plain;
                     continue;
                 }
+                ended.set("That screen can't be read any more.");
                 return;
             }
-            let cursor = pointer
-                .then(|| conn.xfixes_get_cursor_image().ok()?.reply().ok())
-                .flatten();
+            let cursor = pointer_now(&conn, pointer);
             let place = cursor.as_ref().map(|c| (c.x, c.y, c.cursor_serial));
             if bytes == last && place == last_pointer {
                 continue;
             }
             last.clone_from(&bytes);
             last_pointer = place;
-            if let Some(c) = &cursor {
-                let pointer = Pointer {
-                    pixels: &c.cursor_image,
-                    width: usize::from(c.width),
-                    height: usize::from(c.height),
-                    left: i32::from(c.x) - i32::from(c.xhot) - i32::from(area.x),
-                    top: i32::from(c.y) - i32::from(c.yhot) - i32::from(area.y),
-                };
-                draw_pointer(&mut bytes, width, height, order, &pointer);
-            }
+            draw_pointer_at(
+                &mut bytes,
+                (width, height),
+                order,
+                cursor.as_ref(),
+                (i32::from(area.x), i32::from(area.y)),
+            );
             let frame = Frame {
                 bytes: &bytes,
                 width,
@@ -1063,6 +1625,258 @@ mod x11 {
         }
     }
 
+    /// How a capture should look, whatever it's of.
+    struct Looks {
+        max_size: (usize, usize),
+        every: Duration,
+        pointer: bool,
+    }
+
+    /// One copy of a window's picture.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Grabbed {
+        width: usize,
+        height: usize,
+        order: Order,
+        /// Its top left on the root window.
+        left: i32,
+        top: i32,
+    }
+
+    /// Copies one window: from its own off-screen picture where the server
+    /// has Composite, so windows in front of it don't matter, else from the
+    /// screen where it shows.
+    struct WindowCopying {
+        conn: RustConnection,
+        screen: usize,
+        atoms: Atoms,
+        client: xproto::Window,
+        /// `None` until worked out again.
+        tracked: Option<Tracked>,
+        /// Composite is there, and this is the name its pictures get.
+        composite: Option<xproto::Pixmap>,
+        /// The frame asked to be kept off-screen.
+        redirected: Option<xproto::Window>,
+        /// How the root window's pixels are laid out, for copies from it.
+        root_order: Option<Order>,
+        source: Source,
+    }
+
+    impl WindowCopying {
+        fn new(conn: RustConnection, screen: usize, id: u64) -> Result<Self> {
+            let closed = || WatchError("that window was closed".into());
+            let client = xproto::Window::try_from(id)
+                .ok()
+                .filter(|&w| w != 0)
+                .ok_or_else(closed)?;
+            let atoms = Atoms::new(&conn)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .ok_or_else(|| WatchError("couldn't ask the X server about windows".into()))?;
+            let tracked =
+                Tracked::find(&conn, screen, &atoms, client).map_err(|lost| match lost {
+                    Lost::Connection => WatchError(SERVER_GONE.into()),
+                    Lost::Window | Lost::Frame => closed(),
+                })?;
+            // Composite answers nothing before it's told which version is
+            // spoken. Naming a window's picture came with version 0.2.
+            let composite = conn
+                .extension_information(composite::X11_EXTENSION_NAME)
+                .is_ok_and(|info| info.is_some())
+                && conn
+                    .composite_query_version(0, 4)
+                    .ok()
+                    .and_then(|cookie| cookie.reply().ok())
+                    .is_some_and(|v| (v.major_version, v.minor_version) >= (0, 2));
+            let composite = if composite {
+                conn.generate_id().ok()
+            } else {
+                None
+            };
+            let root_order = pixel_order(&conn, screen);
+            if tracked.order.is_none() && root_order.is_none() {
+                return Err(unreadable());
+            }
+            Ok(Self {
+                conn,
+                screen,
+                atoms,
+                client,
+                tracked: Some(tracked),
+                composite,
+                redirected: None,
+                root_order,
+                source: Source::Plain,
+            })
+        }
+
+        /// Copies the window's picture into `out` as it is now. `None` while
+        /// it can't be seen, as when minimized.
+        fn grab(&mut self, out: &mut Vec<u8>) -> std::result::Result<Option<Grabbed>, Lost> {
+            let tracked = match self.tracked {
+                Some(t) if t.found.elapsed() < LOOK_AGAIN => t,
+                _ => {
+                    let found = Tracked::find(&self.conn, self.screen, &self.atoms, self.client);
+                    // Not even its frame is there any more: it's closed.
+                    let found = found.map_err(|lost| match lost {
+                        Lost::Frame => Lost::Window,
+                        other => other,
+                    })?;
+                    *self.tracked.insert(found)
+                }
+            };
+            let root = self.conn.setup().roots[self.screen].root;
+            let seen = match tracked.now(&self.conn, root) {
+                Ok(Some(seen)) => seen,
+                Ok(None) => return Ok(None),
+                Err(Lost::Frame) => {
+                    self.tracked = None;
+                    return Ok(None);
+                }
+                Err(lost) => return Err(lost),
+            };
+            if let (Some(pixmap), Some(order)) = (self.composite, tracked.order)
+                && self.read_own_picture(tracked.frame, pixmap, seen.in_frame, out)
+            {
+                return Ok(Some(Grabbed {
+                    width: usize::from(seen.in_frame.width),
+                    height: usize::from(seen.in_frame.height),
+                    order,
+                    left: seen.left,
+                    top: seen.top,
+                }));
+            }
+            // Without Composite: what of it is on the screen, windows in
+            // front included.
+            let root_screen = &self.conn.setup().roots[self.screen];
+            let size = (root_screen.width_in_pixels, root_screen.height_in_pixels);
+            let (Some(order), Some(area)) = (self.root_order, seen.on_root(size)) else {
+                return Ok(None);
+            };
+            if !self.source.fits(area.bytes()) {
+                self.source.release(&self.conn);
+                self.source = Source::new(&self.conn, area.bytes());
+            }
+            if self.source.read(&self.conn, root, area, out).is_err() {
+                if matches!(self.source, Source::Shared(_)) {
+                    self.source.release(&self.conn);
+                    self.source = Source::Plain;
+                    return Ok(None);
+                }
+                return Err(Lost::Connection);
+            }
+            Ok(Some(Grabbed {
+                width: usize::from(area.width),
+                height: usize::from(area.height),
+                order,
+                left: i32::from(area.x),
+                top: i32::from(area.y),
+            }))
+        }
+
+        /// Copies the part of the frame's own picture that is shown. False
+        /// if the server wouldn't, and the screen should be copied instead.
+        fn read_own_picture(
+            &mut self,
+            frame: xproto::Window,
+            pixmap: xproto::Pixmap,
+            area: Area,
+            out: &mut Vec<u8>,
+        ) -> bool {
+            let conn = &self.conn;
+            if self.redirected != Some(frame) {
+                // Kept off-screen, and so whole, only while this connection
+                // lasts: closing it hands the window back as it was.
+                let redirected = conn
+                    .composite_redirect_window(frame, composite::Redirect::AUTOMATIC)
+                    .ok()
+                    .and_then(|cookie| cookie.check().ok());
+                if redirected.is_none() {
+                    return false;
+                }
+                self.redirected = Some(frame);
+            }
+            // A new name each time: a window made bigger gets a new picture.
+            let named = conn
+                .composite_name_window_pixmap(frame, pixmap)
+                .ok()
+                .and_then(|cookie| cookie.check().ok());
+            if named.is_none() {
+                return false;
+            }
+            if !self.source.fits(area.bytes()) {
+                self.source.release(conn);
+                self.source = Source::new(conn, area.bytes());
+            }
+            let mut read = self.source.read(conn, pixmap, area, out);
+            if read.is_err() && matches!(self.source, Source::Shared(_)) {
+                self.source.release(conn);
+                self.source = Source::Plain;
+                read = self.source.read(conn, pixmap, area, out);
+            }
+            if let Ok(cookie) = conn.free_pixmap(pixmap) {
+                cookie.ignore_error();
+            }
+            read.is_ok()
+        }
+    }
+
+    /// The thread for one window: like [`copy`], until the window closes.
+    fn copy_window(
+        mut window: WindowCopying,
+        looks: Looks,
+        mut on_frame: OnFrame,
+        stopped: &mpsc::Receiver<()>,
+        ended: &Ended,
+    ) {
+        let (mut bytes, mut last, mut scratch) = (Vec::new(), Vec::new(), Vec::new());
+        let mut last_seen = None;
+        let mut next = Instant::now();
+        while wait(&mut next, looks.every, stopped) {
+            let grabbed = match window.grab(&mut bytes) {
+                Ok(Some(grabbed)) => grabbed,
+                // Minimized or on another desktop: the last picture stays.
+                Ok(None) => continue,
+                Err(Lost::Connection) => {
+                    ended.set(SERVER_GONE);
+                    return;
+                }
+                Err(Lost::Window | Lost::Frame) => {
+                    ended.set(CLOSED);
+                    return;
+                }
+            };
+            let cursor = pointer_now(&window.conn, looks.pointer);
+            let seen = (
+                grabbed,
+                cursor.as_ref().map(|c| (c.x, c.y, c.cursor_serial)),
+            );
+            if bytes == last && last_seen == Some(seen) {
+                continue;
+            }
+            last.clone_from(&bytes);
+            last_seen = Some(seen);
+            let size = (grabbed.width, grabbed.height);
+            draw_pointer_at(
+                &mut bytes,
+                size,
+                grabbed.order,
+                cursor.as_ref(),
+                (grabbed.left, grabbed.top),
+            );
+            let frame = Frame {
+                bytes: &bytes,
+                width: size.0,
+                height: size.1,
+                stride: size.0 * 4,
+                order: grabbed.order,
+            };
+            if let Some(picture) = picture_from(frame, looks.max_size, &mut scratch) {
+                on_frame(picture);
+            }
+        }
+    }
+
     enum Source {
         /// The X server writes straight into memory this program can read.
         Shared(SharedImage),
@@ -1071,17 +1885,39 @@ mod x11 {
     }
 
     impl Source {
+        /// Shared memory of `len` bytes where the server offers it.
+        fn new(conn: &RustConnection, len: usize) -> Self {
+            SharedImage::new(conn, len).map_or(Self::Plain, Self::Shared)
+        }
+
+        /// Whether a copy of `len` bytes fits.
+        fn fits(&self, len: usize) -> bool {
+            match self {
+                Self::Shared(shared) => shared.len >= len,
+                Self::Plain => true,
+            }
+        }
+
+        /// Lets the server forget the shared memory before it's replaced.
+        fn release(&self, conn: &RustConnection) {
+            if let Self::Shared(shared) = self
+                && let Ok(cookie) = conn.shm_detach(shared.segment)
+            {
+                cookie.ignore_error();
+            }
+        }
+
         fn read(
             &self,
             conn: &RustConnection,
-            root: xproto::Window,
+            drawable: xproto::Drawable,
             area: Area,
             out: &mut Vec<u8>,
         ) -> std::result::Result<(), Box<dyn std::error::Error>> {
             match self {
                 Self::Shared(shared) => {
                     conn.shm_get_image(
-                        root,
+                        drawable,
                         area.x,
                         area.y,
                         area.width,
@@ -1093,13 +1929,13 @@ mod x11 {
                     )?
                     .reply()?;
                     out.clear();
-                    out.extend_from_slice(shared.bytes());
+                    out.extend_from_slice(shared.bytes(area.bytes()));
                 }
                 Self::Plain => {
                     *out = conn
                         .get_image(
                             ImageFormat::Z_PIXMAP,
-                            root,
+                            drawable,
                             area.x,
                             area.y,
                             area.width,
@@ -1121,6 +1957,9 @@ mod x11 {
         memory: NonNull<libc::c_void>,
         len: usize,
     }
+
+    // SAFETY: the mapping is only read, and only by whoever owns this.
+    unsafe impl Send for SharedImage {}
 
     impl SharedImage {
         fn new(conn: &RustConnection, len: usize) -> Option<Self> {
@@ -1151,7 +1990,9 @@ mod x11 {
                 )
             };
             if memory == libc::MAP_FAILED {
-                let _ = conn.shm_detach(segment);
+                if let Ok(cookie) = conn.shm_detach(segment) {
+                    cookie.ignore_error();
+                }
                 return None;
             }
             Some(Self {
@@ -1161,10 +2002,13 @@ mod x11 {
             })
         }
 
-        fn bytes(&self) -> &[u8] {
-            // SAFETY: mapped for `len` bytes until drop. The server has
+        /// The first `len` bytes, or all there are.
+        fn bytes(&self, len: usize) -> &[u8] {
+            // SAFETY: mapped for `self.len` bytes until drop. The server has
             // finished writing, as its answer to the request came.
-            unsafe { std::slice::from_raw_parts(self.memory.as_ptr().cast::<u8>(), self.len) }
+            unsafe {
+                std::slice::from_raw_parts(self.memory.as_ptr().cast::<u8>(), len.min(self.len))
+            }
         }
     }
 
@@ -1180,7 +2024,41 @@ mod x11 {
 
     #[cfg(test)]
     mod tests {
+        use x11rb::wrapper::ConnectionExt as _;
+
         use super::*;
+
+        #[test]
+        fn the_class_names_the_app() {
+            assert_eq!(class_name(b"xterm\0XTerm\0"), "XTerm");
+            assert_eq!(class_name(b"xmessage\0"), "xmessage");
+            assert_eq!(class_name(b""), "");
+        }
+
+        #[test]
+        fn a_window_partly_off_the_screen_is_cut_to_it() {
+            let seen = Seen {
+                in_frame: Area {
+                    x: 0,
+                    y: 0,
+                    width: 400,
+                    height: 300,
+                },
+                left: -100,
+                top: 900,
+            };
+            assert_eq!(
+                seen.on_root((1920, 1080)),
+                Some(Area {
+                    x: 0,
+                    y: 900,
+                    width: 300,
+                    height: 180
+                })
+            );
+            let gone = Seen { left: 2000, ..seen };
+            assert_eq!(gone.on_root((1920, 1080)), None);
+        }
 
         /// Needs an X server; CI runs it under Xvfb.
         #[test]
@@ -1188,7 +2066,7 @@ mod x11 {
         fn copies_an_x11_screen() {
             let (frames, came) = mpsc::sync_channel(4);
             let options = CaptureOptions {
-                target: crate::capture::CaptureTarget::Screen { origin: (0.0, 0.0) },
+                target: CaptureTarget::Screen { origin: (0.0, 0.0) },
                 scale: 1.0,
                 max_size: (1280, 720),
                 fps: 10,
@@ -1207,6 +2085,167 @@ mod x11 {
             drop(capture);
             assert!(size.0 <= 1280 && size.1 <= 720, "{size:?}");
             assert!(size.0 > 0 && size.1 > 0);
+        }
+
+        /// A plain window filled with one colour, shown at once.
+        fn show_window(
+            conn: &RustConnection,
+            screen: usize,
+            place: (i16, i16, u16, u16),
+            colour: u32,
+            title: &[u8],
+        ) -> xproto::Window {
+            let root = &conn.setup().roots[screen];
+            let window = conn.generate_id().expect("an id");
+            conn.create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                window,
+                root.root,
+                place.0,
+                place.1,
+                place.2,
+                place.3,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                x11rb::COPY_FROM_PARENT,
+                &xproto::CreateWindowAux::new().background_pixel(colour),
+            )
+            .expect("sent")
+            .check()
+            .expect("made");
+            conn.change_property8(
+                xproto::PropMode::REPLACE,
+                window,
+                AtomEnum::WM_NAME,
+                AtomEnum::STRING,
+                title,
+            )
+            .expect("sent");
+            conn.change_property8(
+                xproto::PropMode::REPLACE,
+                window,
+                AtomEnum::WM_CLASS,
+                AtomEnum::STRING,
+                b"deskmesh-test\0DeskMeshTest\0",
+            )
+            .expect("sent");
+            conn.map_window(window).expect("sent");
+            conn.sync().expect("shown");
+            window
+        }
+
+        /// The colour at the middle of a grabbed picture, as 0xRRGGBB.
+        fn middle(bytes: &[u8], grabbed: Grabbed) -> u32 {
+            let at = ((grabbed.height / 2) * grabbed.width + grabbed.width / 2) * 4;
+            let o = grabbed.order;
+            u32::from(bytes[at + o.r]) << 16
+                | u32::from(bytes[at + o.g]) << 8
+                | u32::from(bytes[at + o.b])
+        }
+
+        const RED: u32 = 0x00c0_2020;
+        const BLUE: u32 = 0x0020_20c0;
+
+        /// Lists, places and copies one window, also behind another one and
+        /// after it's made bigger, and notices when it's closed.
+        #[test]
+        #[ignore = "needs an X11 display"]
+        fn copies_one_x11_window_until_it_closes() {
+            let (conn, screen) = x11rb::connect(None).expect("an X server");
+            let window = show_window(&conn, screen, (140, 90, 320, 200), RED, b"Red test window");
+            let id = u64::from(window);
+
+            let listed = crate::capture::list_windows().expect("a list");
+            let found = listed.iter().find(|w| w.id == id).expect("listed");
+            assert_eq!(
+                (found.app.as_str(), found.title.as_str()),
+                ("DeskMeshTest", "Red test window")
+            );
+            assert_eq!((found.width, found.height), (320, 200));
+            assert_eq!(
+                super::super::window_frame(id),
+                Some((140.0, 90.0, 320.0, 200.0))
+            );
+
+            let (copier, _) = x11rb::connect(None).expect("an X server");
+            let mut copying = WindowCopying::new(copier, screen, id).expect("found");
+            let composite = copying.composite;
+            let mut bytes = Vec::new();
+            let grabbed = copying.grab(&mut bytes).expect("there").expect("seen");
+            assert_eq!((grabbed.width, grabbed.height), (320, 200));
+            assert_eq!((grabbed.left, grabbed.top), (140, 90));
+            assert_eq!(middle(&bytes, grabbed), RED);
+
+            // From the screen, as without Composite.
+            copying.composite = None;
+            let grabbed = copying.grab(&mut bytes).expect("there").expect("seen");
+            assert_eq!(middle(&bytes, grabbed), RED);
+            copying.composite = composite;
+
+            // Another window in front.
+            let cover = show_window(&conn, screen, (100, 50, 400, 300), BLUE, b"Blue cover");
+            let grabbed = copying.grab(&mut bytes).expect("there").expect("seen");
+            if composite.is_some() {
+                assert_eq!(
+                    middle(&bytes, grabbed),
+                    RED,
+                    "the window, not the one in front"
+                );
+            }
+            conn.destroy_window(cover).expect("sent");
+
+            // Made bigger.
+            conn.configure_window(
+                window,
+                &xproto::ConfigureWindowAux::new().width(400).height(260),
+            )
+            .expect("sent");
+            conn.sync().expect("done");
+            let grabbed = copying.grab(&mut bytes).expect("there").expect("seen");
+            assert_eq!((grabbed.width, grabbed.height), (400, 260));
+            assert_eq!(bytes.len(), 400 * 260 * 4);
+            assert_eq!(middle(&bytes, grabbed), RED);
+
+            conn.destroy_window(window).expect("sent");
+            conn.sync().expect("done");
+            assert!(matches!(copying.grab(&mut bytes), Err(Lost::Window)));
+            assert_eq!(super::super::window_frame(id), None);
+        }
+
+        /// The whole way: pictures of a window come, and the capture says so
+        /// when the window closes.
+        #[test]
+        #[ignore = "needs an X11 display"]
+        fn a_window_capture_ends_when_the_window_closes() {
+            let (conn, screen) = x11rb::connect(None).expect("an X server");
+            let window = show_window(&conn, screen, (600, 400, 256, 144), BLUE, b"Closing soon");
+            let (frames, came) = mpsc::sync_channel(4);
+            let options = CaptureOptions {
+                target: CaptureTarget::Window(u64::from(window)),
+                scale: 1.0,
+                max_size: (1920, 1080),
+                fps: 20,
+                show_pointer: true,
+            };
+            let capture = super::super::Capture::start(
+                &options,
+                Box::new(move |picture| {
+                    let _ = frames.try_send(picture.size());
+                }),
+            )
+            .expect("capture starts");
+            let size = came
+                .recv_timeout(Duration::from_secs(5))
+                .expect("a picture comes");
+            assert_eq!(size, (256, 144));
+            assert_eq!(capture.ended(), None);
+            conn.destroy_window(window).expect("sent");
+            conn.sync().expect("done");
+            let start = Instant::now();
+            while capture.ended().is_none() && start.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(capture.ended().as_deref(), Some(CLOSED));
         }
     }
 }

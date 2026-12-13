@@ -479,6 +479,11 @@ impl Engine {
         self.window_frame = Some(frame);
     }
 
+    /// How this computer finds where one of its windows is, once set.
+    pub fn window_frame(&self) -> Option<WindowFrame> {
+        self.window_frame
+    }
+
     /// The pictures in Watch windows here, sent whenever one opens, closes,
     /// moves or changes. A picture taken away while control went through it
     /// brings the pointer back.

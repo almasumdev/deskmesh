@@ -1529,6 +1529,7 @@ impl Parts {
             allowed: self.engine.may_be_driven_by(id)
                 && self.can_inject.load(Ordering::SeqCst)
                 && !self.was_blocked,
+            window_frame: self.engine.window_frame(),
         };
         let injects = self.view_inputs.on_session(id, msg, &ctx);
         inject_all(&self.inject, injects);

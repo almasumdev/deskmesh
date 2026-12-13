@@ -2,6 +2,14 @@
 
 All notable changes to DeskMesh. Versions follow [semantic versioning](https://semver.org) while in 0.x: a new minor version may need every computer updated, and a patch version never does.
 
+## 0.1.30 (13 December 2026)
+
+- **The full-screen Watch bar holds still.** Pointing at one of its buttons counted as leaving the bar, so it slid away under the click and came back. It now stays while the pointer is anywhere on it or in one of its menus, and goes a moment after the pointer leaves.
+- **Leaving full screen gives the Watch window its size back.** On the Mac it came back a little smaller each time.
+- **Typing while watching: the log now counts key presses.** When control ends, each computer writes how many key presses it sent, received and typed (only the number, never which keys), to find where typing goes missing while a Watch window is open.
+- **Test copies of DeskMesh leave the installed one alone.** A copy started from a build folder or with its own settings folder no longer takes over the login item.
+- Works with 0.1.14 and newer (protocol 14, compatible with 9).
+
 ## 0.1.29 (13 December 2026)
 
 - **Windows: DeskMesh starts again.** 0.1.28 didn't open on Windows ("The procedure entry point GetWindowSubclass could not be located"): keeping the Watch window's shape used a Windows function only offered to programs that ask for the newer system controls. It now uses one every Windows has, and every release is started on Windows before it's published.

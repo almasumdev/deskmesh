@@ -404,6 +404,16 @@ pub fn run_viewer(dir: &str) -> Result<(), Box<dyn Error>> {
             w.window().set_size(slint::LogicalSize::new(520.0, 480.0));
         }),
         (1800, "4-narrow", |_| {}),
+        // The bar should go a moment after full screen starts, as the pointer
+        // isn't on it, and the picture fill the screen.
+        (200, "full screen", |w| {
+            w.window().set_fullscreen(true);
+        }),
+        (2500, "5-full-screen", |_| {}),
+        (200, "window again", |w| {
+            w.window().set_fullscreen(false);
+        }),
+        (1800, "6-window-again", |_| {}),
     ];
     fn run_steps(
         steps: Vec<Step>,

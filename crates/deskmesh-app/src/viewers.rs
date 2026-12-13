@@ -41,6 +41,8 @@ const TICK_IDLE: Duration = Duration::from_millis(100);
 const HINT_FOR: Duration = Duration::from_secs(6);
 /// How long the size shows after the user last resized a window.
 const SIZE_NOTE_FOR: Duration = Duration::from_secs(1);
+/// How long leaving full screen takes, animation included.
+const LEFT_FULL_SCREEN: Duration = Duration::from_millis(900);
 /// Resizes this soon after the window was sized here aren't the user's.
 const OWN_RESIZE: Duration = Duration::from_millis(500);
 /// Following moves the picture once the pointer is this close to an edge of
@@ -63,6 +65,8 @@ struct Viewer {
     hint_until: Option<Instant>,
     resized_at: Option<Instant>,
     own_resize_until: Instant,
+    /// The window's size when full screen began, to go back to after.
+    before_full_screen: Option<slint::PhysicalSize>,
 }
 
 /// Keeping the other computer's pointer in view while zoomed in.
@@ -272,6 +276,30 @@ fn open_window(
             if let Some(size) = v.picture {
                 lock_shape(&v.window, size);
             }
+            if v.window.window().is_fullscreen() {
+                v.before_full_screen = Some(v.window.window().size());
+            } else {
+                // Coming back, the desktop fits the old size to the shape kept
+                // during full screen, which shrinks the window. The old size
+                // is put back once it has finished.
+                slint::Timer::single_shot(LEFT_FULL_SCREEN, move || {
+                    with_viewer(watch, |v| {
+                        let w = v.window.window();
+                        if w.is_fullscreen() {
+                            return;
+                        }
+                        v.own_resize_until = Instant::now() + OWN_RESIZE;
+                        if let Some(size) = v.before_full_screen.take()
+                            && size != w.size()
+                        {
+                            w.set_size(size);
+                        }
+                        if let Some(picture) = v.picture {
+                            lock_shape(&v.window, picture);
+                        }
+                    });
+                });
+            }
         });
     });
     {
@@ -300,6 +328,7 @@ fn open_window(
                 hint_until: None,
                 resized_at: None,
                 own_resize_until: Instant::now() + OWN_RESIZE,
+                before_full_screen: None,
             },
         );
     });

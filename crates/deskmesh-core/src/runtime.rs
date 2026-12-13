@@ -1052,8 +1052,9 @@ impl Parts {
                 self.on_view_input(id, &msg);
                 Vec::new()
             }
-            NodeEvent::Session { id, msg } if msg.is_watch() => {
-                // Watching is the app's business, not the keyboard and mouse's.
+            NodeEvent::Session { id, msg } if msg.is_for_app() => {
+                // Watching and prompts for Claude are the app's business, not
+                // the keyboard and mouse's.
                 let _ = self
                     .out
                     .send(KvmEvent::Node(NodeEvent::Session { id, msg }));

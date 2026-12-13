@@ -455,7 +455,7 @@ impl AgentHub {
             .iter()
             .filter(|c| {
                 c.device.name.to_lowercase().starts_with(&wanted)
-                    || c.id.to_hex().starts_with(&wanted)
+                    || c.id.to_hex().to_lowercase().starts_with(&wanted)
             })
             .collect();
         let found = match (exact, starts.as_slice()) {

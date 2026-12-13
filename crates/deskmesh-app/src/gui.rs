@@ -2304,7 +2304,10 @@ pub fn run(hidden: bool) -> Result<()> {
         log: Mutex::new(AppLog::open()),
     });
 
-    if shared.kvm.is_none() {
+    // A copy started without sharing on purpose stays that way: restarting it
+    // to start sharing would only start it without sharing again, every two
+    // seconds.
+    if shared.kvm.is_none() && sharing {
         // On Linux too: started at login, the desktop may only be ready later.
         restart_when_permitted(Arc::clone(&shared));
         if !cfg!(target_os = "macos") {

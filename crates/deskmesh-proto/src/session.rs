@@ -383,6 +383,19 @@ impl Session {
         )
     }
 
+    /// Whether the app handles this rather than keyboard and mouse sharing:
+    /// Watch, and prompts for Claude Code between computers.
+    pub fn is_for_app(&self) -> bool {
+        self.is_watch()
+            || matches!(
+                self,
+                Self::AgentAsk { .. }
+                    | Self::AgentAnswer { .. }
+                    | Self::AgentSessionsRequest { .. }
+                    | Self::AgentSessions { .. }
+            )
+    }
+
     /// Whether this is input sent from a Watch window itself, for the picture
     /// it shows, rather than by keyboard and mouse sharing.
     pub fn is_view_input(&self) -> bool {
@@ -586,6 +599,33 @@ impl Motion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompts_for_claude_go_to_the_app() {
+        let target = AgentTarget::New { folder: None };
+        for msg in [
+            Session::AgentAsk {
+                ask: 1,
+                prompt: "x".into(),
+                target,
+            },
+            Session::AgentAnswer {
+                ask: 1,
+                outcome: AgentOutcome::Refused {
+                    reason: String::new(),
+                },
+            },
+            Session::AgentSessionsRequest { ask: 1 },
+            Session::AgentSessions {
+                ask: 1,
+                sessions: Ok(Vec::new()),
+            },
+            Session::WatchListRequest,
+        ] {
+            assert!(msg.is_for_app(), "{msg:?}");
+        }
+        assert!(!Session::Leave.is_for_app());
+    }
 
     /// Each message travels as its place in the list. 0.1.14 put a new one in
     /// the middle, which made scrolling from 0.1.13 mean something else.

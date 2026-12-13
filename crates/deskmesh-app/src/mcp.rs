@@ -31,6 +31,7 @@ fn send(out: &Out, value: &Value) -> std::io::Result<()> {
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let stdin = std::io::stdin();
     let stdout: Out = std::sync::Arc::new(std::sync::Mutex::new(std::io::stdout()));
+    let mut calls = Vec::new();
     for line in stdin.lock().lines() {
         let line = line?;
         if line.trim().is_empty() {
@@ -51,11 +52,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         // two computers run side by side, and pings still get answered.
         if message["method"] == "tools/call" {
             let stdout = std::sync::Arc::clone(&stdout);
-            std::thread::spawn(move || {
+            calls.retain(|c: &std::thread::JoinHandle<()>| !c.is_finished());
+            calls.push(std::thread::spawn(move || {
                 let answer =
                     json!({"jsonrpc": "2.0", "id": id, "result": call(&message["params"])});
                 let _ = send(&stdout, &answer);
-            });
+            }));
             continue;
         }
         let asked = message["params"]["protocolVersion"].as_str().unwrap_or("");
@@ -79,6 +81,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             Err(error) => json!({"jsonrpc": "2.0", "id": id, "error": error}),
         };
         send(&stdout, &answer)?;
+    }
+    // Input ended: answers still on their way go out before leaving.
+    for call in calls {
+        let _ = call.join();
     }
     Ok(())
 }

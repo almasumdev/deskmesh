@@ -2,6 +2,13 @@
 
 All notable changes to DeskMesh. Versions follow [semantic versioning](https://semver.org) while in 0.x: a new minor version may need every computer updated, and a patch version never does.
 
+## 0.1.34 (14 December 2026)
+
+- **Prompts between computers now arrive.** In 0.1.33 the part of DeskMesh that handles the keyboard and mouse kept prompts for Claude to itself and dropped them, so asking another computer's Claude timed out with no answer. They now reach Claude on the other computer, and the answer comes back.
+- Choosing a computer by the start of its ID works in any letter case.
+- A copy of DeskMesh started without sharing for testing no longer restarts itself every two seconds.
+- Works with 0.1.14 and newer (protocol 15, compatible with 9). Every computer that sends or takes prompts needs 0.1.34.
+
 ## 0.1.33 (14 December 2026)
 
 - **Claude Code on one computer can hand prompts to Claude Code on another.** Add DeskMesh to Claude Code once on each computer, and Claude gets tools to see your other computers and their conversations, send a prompt to one, and get the answer back. The Claude on the other side has the same tools, so it can ask back. No copying prompts between computers.

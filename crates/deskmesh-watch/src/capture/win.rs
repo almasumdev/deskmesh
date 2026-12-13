@@ -3,10 +3,17 @@
 
 use std::time::Duration;
 
-use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
-use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, IsIconic};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClassNameW, GetWindowRect, IsIconic, IsWindow, IsWindowVisible,
+};
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
 use windows_capture::frame::Frame;
 use windows_capture::graphics_capture_api::InternalCaptureControl;
@@ -234,6 +241,68 @@ impl Drop for Capture {
             let _ = control.stop();
         }
     }
+}
+
+fn hwnd_of(id: u64) -> Option<HWND> {
+    let raw = usize::try_from(id).ok().filter(|&raw| raw != 0)?;
+    Some(HWND(raw as *mut std::ffi::c_void))
+}
+
+/// Where a window is now, in physical pixels of the whole desktop, as the
+/// pointer's own place is given: what can be seen of it, without the invisible
+/// borders Windows puts round it for resizing. `None` once it is closed,
+/// minimized, hidden or on another virtual desktop.
+pub fn window_frame(id: u64) -> Option<(f64, f64, f64, f64)> {
+    let hwnd = hwnd_of(id)?;
+    // SAFETY: plain questions about a window; a handle that has closed since
+    // just gets "no".
+    let shown = unsafe {
+        IsWindow(Some(hwnd)).as_bool()
+            && IsWindowVisible(hwnd).as_bool()
+            && !IsIconic(hwnd).as_bool()
+    };
+    if !shown || is_cloaked(hwnd) {
+        return None;
+    }
+    let mut rect = RECT::default();
+    // SAFETY: a correctly sized value for this attribute. It is always in
+    // physical pixels, whatever this program's own scaling.
+    let framed = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&raw mut rect).cast(),
+            size_of::<RECT>() as u32,
+        )
+    };
+    if framed.is_err() {
+        // Without the desktop's compositor, the window's own rectangle, asked
+        // in physical pixels for this thread whatever the program's scaling.
+        // SAFETY: the thread's scaling is put back straight after.
+        unsafe {
+            let before = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let asked = GetWindowRect(hwnd, &mut rect);
+            if !before.is_invalid() {
+                SetThreadDpiAwarenessContext(before);
+            }
+            asked.ok()?;
+        }
+    }
+    let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+    (width > 0 && height > 0).then(|| {
+        (
+            f64::from(rect.left),
+            f64::from(rect.top),
+            f64::from(width),
+            f64::from(height),
+        )
+    })
+}
+
+/// Whether a window is gone for good.
+pub fn window_closed(id: u64) -> bool {
+    // SAFETY: a plain question about a window handle.
+    hwnd_of(id).is_none_or(|hwnd| !unsafe { IsWindow(Some(hwnd)) }.as_bool())
 }
 
 #[cfg(test)]

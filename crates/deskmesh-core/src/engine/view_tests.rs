@@ -42,7 +42,7 @@ fn view_of(mac: DeviceId) -> ViewArea {
     ViewArea {
         id: 7,
         peer: mac,
-        screen: 0,
+        shows: Shown::Screen(0),
         area: picture(),
         picture: picture(),
         window: None,
@@ -609,4 +609,270 @@ fn in_and_out_through_the_picture_loses_no_movement() {
     // counts as reached and not passed, as at any crossing.
     assert!((x - (1000.0 - 3.0 - 20.0)).abs() < 1.5, "x {x}");
     assert!((y - 522.75).abs() < 1.0, "y {y}");
+}
+
+// ---------------------------------------------- a single watched window
+
+thread_local! {
+    /// Where the Mac's watched window is, as the system would say. Each test
+    /// runs on a thread of its own, so each has its own window.
+    static WINDOW: std::cell::Cell<Option<(f64, f64, f64, f64)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+const WATCHED_WINDOW: u64 = 0x4242;
+
+fn window_here(id: u64) -> Option<(f64, f64, f64, f64)> {
+    if id == WATCHED_WINDOW {
+        WINDOW.with(std::cell::Cell::get)
+    } else {
+        None
+    }
+}
+
+/// The Mac, with one of its windows, 800x600 at 200,100, watched by the PC.
+fn mac_window_watched_by_pc() -> (Engine, DeviceId) {
+    let (mut engine, pc) = mac_watched_by_pc();
+    engine.set_window_frame(window_here);
+    WINDOW.with(|w| w.set(Some((200.0, 100.0, 800.0, 600.0))));
+    (engine, pc)
+}
+
+fn enter_window(engine: &mut Engine, pc: DeviceId, x: f64, y: f64) -> Vec<Action> {
+    engine.on_session(
+        pc,
+        Session::EnterWindowView {
+            window: WATCHED_WINDOW,
+            x,
+            y,
+            held: vec![],
+        },
+    )
+}
+
+/// The window moves to `frame` (or goes, for `None`), and enough time passes
+/// for the Mac to look again.
+fn window_becomes(engine: &mut Engine, frame: Option<(f64, f64, f64, f64)>) {
+    WINDOW.with(|w| w.set(frame));
+    if let Some((id, _)) = engine.view_window {
+        let long_ago = Instant::now()
+            .checked_sub(WINDOW_FRAME_EVERY * 2)
+            .unwrap_or_else(Instant::now);
+        engine.view_window = Some((id, long_ago));
+    }
+}
+
+fn motion(seq: u32, dx: f64, dy: f64) -> Motion {
+    Motion {
+        seq,
+        dx: dx as f32,
+        dy: dy as f32,
+    }
+}
+
+#[test]
+fn moving_onto_a_window_s_picture_enters_that_window() {
+    let (mut engine, mac) = pc_watching_mac();
+    let mut view = view_of(mac);
+    view.shows = Shown::Window(WATCHED_WINDOW);
+    engine.set_views(vec![view]);
+    let actions = enter(&mut engine);
+    assert_eq!(engine.mode(), Mode::Sending(mac));
+    match sent(&actions)[..] {
+        [Session::EnterWindowView { window, x, y, held }] => {
+            assert_eq!(*window, WATCHED_WINDOW);
+            assert!(close(*x, 10.0 / 756.0), "x {x}");
+            assert!(close(*y, 0.25), "y {y}");
+            assert!(held.is_empty());
+        }
+        ref other => panic!("expected one EnterWindowView, got {other:?}"),
+    }
+    // Leaving the window comes back beside the picture, as for a screen.
+    engine.on_session(mac, Session::Entered);
+    let actions = engine.on_session(
+        mac,
+        Session::LeftView {
+            edge: Edge::Left,
+            position: 0.5,
+        },
+    );
+    assert_eq!(engine.mode(), Mode::Local);
+    let (x, y) = landed_at(&actions).unwrap();
+    assert!(close(x, 997.0) && close(y, 645.5), "at {x},{y}");
+}
+
+#[test]
+fn the_watched_window_gets_the_pointer_at_the_matching_spot() {
+    let (mut engine, pc) = mac_window_watched_by_pc();
+    let actions = enter_window(&mut engine, pc, 0.5, 0.25);
+    assert_eq!(engine.mode(), Mode::Receiving(pc));
+    assert_eq!(sent(&actions), [&Session::Entered]);
+    let (x, y) = moved_to(&actions).unwrap();
+    assert!(
+        close(x, 200.0 + 0.5 * 799.0) && close(y, 100.0 + 0.25 * 599.0),
+        "at {x},{y}"
+    );
+    // Movement is in fractions of the window, not the screen.
+    let actions = engine.on_motion(pc, motion(1, 0.1, 0.0));
+    let (moved, _) = moved_to(&actions).unwrap();
+    assert!(close(moved, x + 80.0), "x {moved}");
+}
+
+#[test]
+fn a_window_that_can_t_be_found_keeps_the_pointer_with_the_watcher() {
+    let (mut engine, pc) = mac_window_watched_by_pc();
+    WINDOW.with(|w| w.set(None));
+    let actions = enter_window(&mut engine, pc, 0.5, 0.5);
+    assert_eq!(engine.mode(), Mode::Local);
+    assert_eq!(
+        sent(&actions),
+        [&Session::Refused {
+            reason: Refusal::NotReady
+        }]
+    );
+    // Nor without a way to ask where windows are.
+    let (mut engine, pc) = mac_watched_by_pc();
+    enter_window(&mut engine, pc, 0.5, 0.5);
+    assert_eq!(engine.mode(), Mode::Local);
+}
+
+#[test]
+fn leaving_the_watched_window_on_any_side_goes_back_to_the_viewer() {
+    for (edge, dx, dy) in [
+        (Edge::Left, -0.6, 0.0),
+        (Edge::Right, 0.6, 0.0),
+        (Edge::Top, 0.0, -0.6),
+        (Edge::Bottom, 0.0, 0.6),
+    ] {
+        let (mut engine, pc) = mac_window_watched_by_pc();
+        enter_window(&mut engine, pc, 0.5, 0.5);
+        // The screen goes on past the window, but the window is what counts.
+        let actions = engine.on_motion(pc, motion(1, dx, dy));
+        assert_eq!(engine.mode(), Mode::Local, "{edge:?}");
+        assert!(actions.contains(&Action::Inject(Inject::ReleaseAll)));
+        match sent(&actions)[..] {
+            [
+                Session::Overshoot { past },
+                Session::LeftView {
+                    edge: left,
+                    position,
+                },
+            ] => {
+                assert_eq!(*left, edge);
+                assert!(close(*position, 0.5), "{edge:?} position {position}");
+                assert!(close(f64::from(*past), 0.1), "{edge:?} past {past}");
+            }
+            ref other => panic!("{edge:?}: expected Overshoot and LeftView, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn inside_the_window_the_pointer_moves_freely_and_stays_in_it_for_a_drag() {
+    let (mut engine, pc) = mac_window_watched_by_pc();
+    enter_window(&mut engine, pc, 0.5, 0.5);
+    let actions = engine.on_motion(pc, motion(1, 0.3, -0.2));
+    assert_eq!(engine.mode(), Mode::Receiving(pc));
+    let (x, y) = moved_to(&actions).unwrap();
+    assert!(
+        close(x, 599.5 + 240.0) && close(y, 399.5 - 120.0),
+        "at {x},{y}"
+    );
+    engine.on_session(
+        pc,
+        Session::Button {
+            button: Button::Left,
+            pressed: true,
+        },
+    );
+    let actions = engine.on_motion(pc, motion(2, 0.6, 0.0));
+    assert_eq!(engine.mode(), Mode::Receiving(pc));
+    let (x, _) = moved_to(&actions).unwrap();
+    assert!(close(x, 999.0), "x {x}");
+}
+
+#[test]
+fn a_moved_window_is_left_where_it_is_now() {
+    let (mut engine, pc) = mac_window_watched_by_pc();
+    enter_window(&mut engine, pc, 0.5, 0.5);
+    // The pointer is at 599.5,399.5. The window moves 300 right and 50 down,
+    // still under the pointer.
+    window_becomes(&mut engine, Some((500.0, 150.0, 800.0, 600.0)));
+    // 320 units left would still be inside where the window was, but is past
+    // its left side now.
+    let actions = engine.on_motion(pc, motion(1, -0.4, 0.0));
+    assert_eq!(engine.mode(), Mode::Local);
+    match sent(&actions)[..] {
+        [
+            Session::Overshoot { past },
+            Session::LeftView { edge, position },
+        ] => {
+            assert_eq!(*edge, Edge::Left);
+            assert!(
+                close(*position, (399.5 - 150.0) / 599.0),
+                "position {position}"
+            );
+            assert!(
+                close(f64::from(*past), (500.0 - 279.5) / 800.0),
+                "past {past}"
+            );
+        }
+        ref other => panic!("expected Overshoot and LeftView, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_window_moved_out_from_under_the_pointer_takes_it_along() {
+    let (mut engine, pc) = mac_window_watched_by_pc();
+    enter_window(&mut engine, pc, 0.5, 0.5);
+    // The window jumps right, leaving the pointer (599.5) outside it.
+    window_becomes(&mut engine, Some((700.0, 100.0, 800.0, 600.0)));
+    let actions = engine.on_motion(pc, motion(1, 0.01, 0.0));
+    assert_eq!(engine.mode(), Mode::Receiving(pc));
+    let (x, y) = moved_to(&actions).unwrap();
+    assert!(close(x, 708.0) && close(y, 399.5), "at {x},{y}");
+}
+
+#[test]
+fn a_window_that_closes_gives_the_pointer_back_by_its_nearest_side() {
+    let (mut engine, pc) = mac_window_watched_by_pc();
+    enter_window(&mut engine, pc, 0.9, 0.4);
+    window_becomes(&mut engine, None);
+    let actions = engine.on_motion(pc, motion(1, 0.01, 0.0));
+    assert_eq!(engine.mode(), Mode::Local);
+    assert!(actions.contains(&Action::Inject(Inject::ReleaseAll)));
+    match sent(&actions)[..] {
+        [
+            Session::Overshoot { past },
+            Session::LeftView { edge, position },
+        ] => {
+            assert_eq!(*edge, Edge::Right);
+            assert!(close(*position, 0.4), "position {position}");
+            assert!(close(f64::from(*past), 0.0), "past {past}");
+        }
+        ref other => panic!("expected Overshoot and LeftView, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_screen_view_after_a_window_view_forgets_the_window() {
+    let (mut engine, pc) = mac_window_watched_by_pc();
+    enter_window(&mut engine, pc, 0.5, 0.5);
+    engine.on_session(pc, Session::Leave);
+    engine.on_session(
+        pc,
+        Session::EnterView {
+            screen: 0,
+            x: 0.5,
+            y: 0.5,
+            held: vec![],
+        },
+    );
+    // The window going away means nothing to a watched screen.
+    window_becomes(&mut engine, None);
+    assert!(engine.view_window.is_none());
+    let actions = engine.on_motion(pc, motion(1, 0.3, 0.0));
+    assert_eq!(engine.mode(), Mode::Receiving(pc));
+    let (x, _) = moved_to(&actions).unwrap();
+    assert!(close(x, 755.5 + 0.3 * 1512.0), "x {x}");
 }

@@ -11,7 +11,12 @@ use dispatch2::{DispatchQueue, DispatchRetained};
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AllocAnyThread, DefinedClass, define_class, msg_send, sel};
-use objc2_core_graphics::{CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess};
+use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFString, CGRect};
+use objc2_core_graphics::{
+    CGPreflightScreenCaptureAccess, CGRectMakeWithDictionaryRepresentation,
+    CGRequestScreenCaptureAccess, CGWindowID, CGWindowListCopyWindowInfo, CGWindowListOption,
+    kCGWindowBounds, kCGWindowIsOnscreen, kCGWindowNumber,
+};
 use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::{
     kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
@@ -304,5 +309,100 @@ impl Drop for Capture {
     fn drop(&mut self) {
         // SAFETY: stopping a stream this owns; no answer is needed.
         unsafe { self.stream.stopCaptureWithCompletionHandler(None) };
+    }
+}
+
+/// What macOS says about one window now: its bounds, and whether it is on
+/// screen. `None` once it is closed.
+fn window_bounds(id: u64) -> Option<(CGRect, bool)> {
+    let number = CGWindowID::try_from(id).ok()?;
+    let list = CGWindowListCopyWindowInfo(CGWindowListOption::OptionIncludingWindow, number)?;
+    if list.count() < 1 {
+        return None;
+    }
+    // SAFETY: the list holds dictionaries describing windows, alive as long as
+    // the list; the keys are the system's own constants, with the kinds of
+    // values macOS documents for them.
+    unsafe {
+        let about = list.value_at_index(0).cast::<CFDictionary>().as_ref()?;
+        let value = |key: &CFString| about.value((key as *const CFString).cast());
+        let listed = value(kCGWindowNumber).cast::<CFNumber>().as_ref()?;
+        if listed.as_i64() != Some(i64::from(number)) {
+            return None;
+        }
+        let bounds = value(kCGWindowBounds).cast::<CFDictionary>().as_ref()?;
+        let mut rect = CGRect::ZERO;
+        if !CGRectMakeWithDictionaryRepresentation(Some(bounds), &mut rect) {
+            return None;
+        }
+        let on_screen = value(kCGWindowIsOnscreen)
+            .cast::<CFBoolean>()
+            .as_ref()
+            .is_some_and(CFBoolean::as_bool);
+        Some((rect, on_screen))
+    }
+}
+
+/// Where a window is now, in the desktop's points with the top left of the
+/// main screen at 0,0, as the pointer's own place is given. `None` once it is
+/// closed, minimized, hidden or on another desktop.
+pub fn window_frame(id: u64) -> Option<(f64, f64, f64, f64)> {
+    let (rect, on_screen) = window_bounds(id)?;
+    on_screen.then_some((
+        rect.origin.x,
+        rect.origin.y,
+        rect.size.width,
+        rect.size.height,
+    ))
+}
+
+/// Whether a window is gone for good.
+pub fn window_closed(id: u64) -> bool {
+    window_bounds(id).is_none()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_that_isn_t_there_has_no_frame() {
+        for id in [0, u64::from(u32::MAX) - 1, u64::MAX] {
+            assert_eq!(window_frame(id), None, "{id}");
+            assert!(window_closed(id), "{id}");
+        }
+    }
+
+    /// Only reads what macOS already knows; opens nothing. A machine with no
+    /// windows on screen has nothing to check.
+    #[test]
+    fn a_window_on_screen_is_where_macos_lists_it() {
+        let Some(list) = CGWindowListCopyWindowInfo(
+            CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
+            0,
+        ) else {
+            return;
+        };
+        for i in 0..list.count() {
+            // SAFETY: as in `window_bounds`.
+            let id = unsafe {
+                let Some(about) = list.value_at_index(i).cast::<CFDictionary>().as_ref() else {
+                    continue;
+                };
+                let key: *const CFString = kCGWindowNumber;
+                let Some(number) = about.value(key.cast()).cast::<CFNumber>().as_ref() else {
+                    continue;
+                };
+                number.as_i64().and_then(|n| u64::try_from(n).ok())
+            };
+            let Some(id) = id else { continue };
+            let Some((_, _, width, height)) = window_frame(id) else {
+                // It may have closed or moved off screen since.
+                continue;
+            };
+            assert!(width >= 0.0 && height >= 0.0);
+            assert!(!window_closed(id));
+            return;
+        }
     }
 }

@@ -41,6 +41,10 @@ const LONGEST_TITLE: usize = 200;
 const IN_FLIGHT: u32 = 2;
 /// How often the watcher hears how it's going.
 const STATS_EVERY: Duration = Duration::from_secs(1);
+/// How often a watched window is checked for having closed. The system's
+/// capture just goes quiet then, which would leave the watcher looking at the
+/// last picture.
+const CLOSED_CHECK_EVERY: Duration = Duration::from_millis(500);
 
 /// What a window showing another computer's screen hears.
 pub enum ViewerUpdate {
@@ -164,6 +168,15 @@ impl WatchHub {
     /// said.
     pub fn windows_of(&self, peer: &DeviceId) -> Option<Vec<WindowInfo>> {
         lock(&self.windows).get(peer).cloned()
+    }
+
+    /// Whether the pointer can go into a picture of one of `peer`'s windows:
+    /// only a version that knows [`Session::EnterWindowView`] can put it there.
+    pub fn can_point_into_windows(&self, peer: &DeviceId) -> bool {
+        self.node
+            .connections()
+            .iter()
+            .any(|c| c.id == *peer && c.protocol >= deskmesh_proto::WINDOW_VIEW_PROTOCOL)
     }
 
     pub fn is_live(&self, watch: u32) -> bool {
@@ -330,6 +343,12 @@ impl WatchHub {
             .await
             .map_err(|e| format!("Couldn't open a connection for the pictures: {e}"))?;
         let mut replies = out.replies().ok_or("no replies")?;
+        let window = match target {
+            CaptureTarget::Window(id) => Some(id),
+            CaptureTarget::Screen { .. } => None,
+        };
+        let mut closed_check = tokio::time::interval(CLOSED_CHECK_EVERY);
+        closed_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         let (frames, mut encoded) = mpsc::channel::<Result<VideoFrame, String>>(1);
         let encoder_pump = Arc::clone(&pump);
@@ -363,6 +382,11 @@ impl WatchHub {
                     Err(_) => break Ok(()),
                 },
                 () = stop.notified() => break Ok(()),
+                _ = closed_check.tick(), if window.is_some() => {
+                    if window.is_some_and(deskmesh_watch::window_closed) {
+                        break Err("That window was closed.".into());
+                    }
+                }
             }
         };
         drop(capture);

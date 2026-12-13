@@ -10,11 +10,16 @@ use deskmesh_proto::keys::{self, usage};
 use deskmesh_proto::{Button, Course, Edge, Motion, PeerStatus, Refusal, Screen, Session};
 
 use crate::layout::Reach;
-use crate::view::ViewArea;
+use crate::view::{Shown, ViewArea};
 
 /// Asks the system which window is in front at a point of the desktop, by the
 /// id it gives windows. `None` when it can't tell.
 pub type WindowProbe = fn(f64, f64) -> Option<u64>;
+
+/// Asks the system where one of this computer's windows is now, by the id it
+/// gives windows: x, y, width and height in the same desktop coordinates as
+/// the screens. `None` when it is closed, hidden or can't be found.
+pub type WindowFrame = fn(u64) -> Option<(f64, f64, f64, f64)>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Os {
@@ -260,8 +265,14 @@ pub struct Engine {
     /// system takes a moment, so the answer stands for a little while.
     covered: Option<(u32, Instant)>,
     /// Receiving side: the screen being watched by the controller, when control
-    /// came in through its picture. Every edge of it leads back.
+    /// came in through its picture. Every edge of it leads back. When a single
+    /// window is watched, that window's rectangle.
     view_screen: Option<Screen>,
+    /// Receiving side: the window being watched, when control came in through
+    /// its picture, and when the system was last asked where it is.
+    view_window: Option<(u64, Instant)>,
+    /// Tells where a window of this computer is.
+    window_frame: Option<WindowFrame>,
 }
 
 /// How control came in, and so where the pointer goes.
@@ -271,9 +282,15 @@ enum Landing {
     /// By a jump shortcut: where the pointer was, with the edge facing the
     /// controller if there is one.
     Remembered(Option<Edge>),
-    /// Through the picture of one of this computer's screens in a Watch window,
-    /// at the matching spot.
-    View { screen: u32, x: f64, y: f64 },
+    /// Through the picture of one of this computer's screens or windows in a
+    /// Watch window, at the matching spot of `area`. `window` is the window's
+    /// id when it is a window.
+    View {
+        area: Screen,
+        window: Option<u64>,
+        x: f64,
+        y: f64,
+    },
 }
 
 /// Movement this small on a computer being controlled is ignored, so a
@@ -343,6 +360,11 @@ const VIEW_MARGIN: f64 = 3.0;
 /// How long a picture found behind another window stays that way before the
 /// system is asked again.
 const COVERED_FOR: Duration = Duration::from_millis(100);
+
+/// How often a watched window the pointer is in is looked up again, as it can
+/// move, change size, close or be hidden. Asking costs the system a little, so
+/// not on every movement.
+const WINDOW_FRAME_EVERY: Duration = Duration::from_millis(100);
 
 fn refusal_text(reason: Refusal) -> String {
     let missing = match reason {
@@ -439,6 +461,8 @@ impl Engine {
             window_probe: None,
             covered: None,
             view_screen: None,
+            view_window: None,
+            window_frame: None,
         }
     }
 
@@ -446,6 +470,13 @@ impl Engine {
     /// Without one, a picture always counts as in view.
     pub fn set_window_probe(&mut self, probe: WindowProbe) {
         self.window_probe = Some(probe);
+    }
+
+    /// How to find out where one of this computer's windows is, so a computer
+    /// watching it can move the pointer into it. Without one, such a computer
+    /// is told this one isn't ready.
+    pub fn set_window_frame(&mut self, frame: WindowFrame) {
+        self.window_frame = Some(frame);
     }
 
     /// The pictures in Watch windows here, sent whenever one opens, closes,
@@ -1034,11 +1065,9 @@ impl Engine {
         self.let_go_of_local_keys(&mut actions);
         actions.push(Action::Send(
             peer,
-            Session::EnterView {
-                screen: view.screen,
-                x,
-                y,
-                held,
+            match view.shows {
+                Shown::Screen(screen) => Session::EnterView { screen, x, y, held },
+                Shown::Window(window) => Session::EnterWindowView { window, x, y, held },
             },
         ));
         actions.push(Action::ModeChanged(self.mode));
@@ -1332,7 +1361,37 @@ impl Engine {
                 self.take_control(from, Landing::Remembered(facing), held)
             }
             Session::EnterView { screen, x, y, held } => {
-                self.take_control(from, Landing::View { screen, x, y }, held)
+                let area = self.watched_screen(screen);
+                let landing = Landing::View {
+                    area,
+                    window: None,
+                    x,
+                    y,
+                };
+                self.take_control(from, landing, held)
+            }
+            Session::EnterWindowView { window, x, y, held } => {
+                let Some(area) = self.where_window_is(window) else {
+                    return vec![
+                        Action::Log(format!(
+                            "the controller moved onto the picture of window {window}, which \
+                             can't be found here, so its pointer stays there"
+                        )),
+                        Action::Send(
+                            from,
+                            Session::Refused {
+                                reason: Refusal::NotReady,
+                            },
+                        ),
+                    ];
+                };
+                let landing = Landing::View {
+                    area,
+                    window: Some(window),
+                    x,
+                    y,
+                };
+                self.take_control(from, landing, held)
             }
             Session::LeftView { edge, position } if self.mode == Mode::Sending(from) => {
                 self.back_from_view(edge, position)
@@ -1507,6 +1566,9 @@ impl Engine {
         if !dx.is_finite() || !dy.is_finite() {
             return Vec::new();
         }
+        if let Some(actions) = self.follow_view_window(from) {
+            return actions;
+        }
         if let Some(screen) = self.view_screen.clone() {
             return self.moved_in_view(from, &screen, dx, dy);
         }
@@ -1596,9 +1658,30 @@ impl Engine {
                 past / screen.height.max(1.0),
             ),
         };
-        let mut actions = vec![Action::Log(format!(
-            "the pointer left the watched screen through its {edge:?} edge, back to the Watch window"
-        ))];
+        let what = if self.view_window.is_some() {
+            "window"
+        } else {
+            "screen"
+        };
+        let log = format!(
+            "the pointer left the watched {what} through its {edge:?} edge, back to the Watch \
+             window"
+        );
+        Some(self.back_to_viewer(from, edge, position, past, log))
+    }
+
+    /// Gives control back to a controller watching this computer, the pointer
+    /// having left what it watches through `edge` at `position` along it, `past`
+    /// beyond it (both fractions).
+    fn back_to_viewer(
+        &mut self,
+        from: DeviceId,
+        edge: Edge,
+        position: f64,
+        past: f64,
+        log: String,
+    ) -> Vec<Action> {
+        let mut actions = vec![Action::Log(log)];
         actions.extend(
             self.course_in
                 .map(|course| Action::Send(from, Session::HandedBack { course })),
@@ -1620,7 +1703,60 @@ impl Engine {
         ]);
         actions.extend(self.release_remote());
         actions.extend(self.park_pointer());
-        Some(actions)
+        actions
+    }
+
+    /// Where a window of this computer is now, as a screen of its own.
+    fn where_window_is(&self, window: u64) -> Option<Screen> {
+        let (x, y, width, height) = self.window_frame?(window)?;
+        let sane = [x, y, width, height].iter().all(|v| v.is_finite());
+        (sane && width >= 1.0 && height >= 1.0).then_some(Screen {
+            x,
+            y,
+            width,
+            height,
+            scale: 1.0,
+            primary: false,
+        })
+    }
+
+    /// Receiving side, while a controller watches one of this computer's
+    /// windows: looks the window up again now and then, as it can move or
+    /// change size. Should it be gone or hidden, the pointer goes back to the
+    /// controller by the side of it nearest the pointer.
+    fn follow_view_window(&mut self, from: DeviceId) -> Option<Vec<Action>> {
+        let (window, asked) = self.view_window?;
+        if asked.elapsed() < WINDOW_FRAME_EVERY {
+            return None;
+        }
+        self.view_window = Some((window, Instant::now()));
+        if let Some(now) = self.where_window_is(window) {
+            // Where the window went without the pointer, the pointer goes into
+            // it at the nearest spot rather than leaving straight away.
+            if self.remote_buttons.is_empty() {
+                self.pointer = within(&now, self.pointer);
+            }
+            self.view_screen = Some(now);
+            return None;
+        }
+        let area = self.view_screen.clone()?;
+        let (x, y) = within(&area, self.pointer);
+        let along_x = (x - area.x) / (area.width - 1.0).max(1.0);
+        let along_y = (y - area.y) / (area.height - 1.0).max(1.0);
+        let (edge, position) = [
+            (Edge::Left, along_x, along_y),
+            (Edge::Right, 1.0 - along_x, along_y),
+            (Edge::Top, along_y, along_x),
+            (Edge::Bottom, 1.0 - along_y, along_x),
+        ]
+        .into_iter()
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(edge, _, position)| (edge, position))?;
+        let log = format!(
+            "the watched window {window} closed or was hidden, so the pointer went back to the \
+             Watch window by its {edge:?} edge"
+        );
+        Some(self.back_to_viewer(from, edge, position, 0.0, log))
     }
 
     /// The pointer is held at the edge it came in through while it is pushed back
@@ -1920,6 +2056,7 @@ impl Engine {
             Landing::View { .. } => None,
         };
         self.view_screen = None;
+        self.view_window = None;
         self.seq_in = None;
         self.course_in = None;
         self.visit_floor = self.visits_seen.get(&from).map(|seen| seen.wrapping_add(1));
@@ -1939,8 +2076,12 @@ impl Engine {
                 // nothing is set off by being close to it.
                 self.inside(self.point_on_edge(edge, position), edge, LANDING_MARGIN)
             }
-            Landing::View { screen, x, y } => {
-                let screen = self.watched_screen(screen);
+            Landing::View {
+                area: screen,
+                window,
+                x,
+                y,
+            } => {
                 let part = |f: f64| {
                     if f.is_finite() {
                         f.clamp(0.0, 1.0)
@@ -1953,6 +2094,7 @@ impl Engine {
                     screen.y + part(y) * (screen.height - 1.0).max(0.0),
                 );
                 self.view_screen = Some(screen);
+                self.view_window = window.map(|id| (id, Instant::now()));
                 self.clamp_to_screens(at)
             }
             Landing::Remembered(_) if self.pointer_known => self.clamp_to_screens(self.pointer),
@@ -2160,6 +2302,7 @@ impl Engine {
         self.remote_buttons.clear();
         self.edge_push = None;
         self.view_screen = None;
+        self.view_window = None;
         vec![
             Action::Inject(Inject::ReleaseAll),
             Action::ModeChanged(self.mode),

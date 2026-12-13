@@ -33,15 +33,25 @@ impl Rect {
     }
 }
 
+/// What a Watch window's picture shows of the other computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shown {
+    /// One of its screens, by its place in the list it announced.
+    Screen(u32),
+    /// One of its windows, by the id it gave in its list of windows. Only for
+    /// computers that speak [`deskmesh_proto::WINDOW_VIEW_PROTOCOL`].
+    Window(u64),
+}
+
 /// One Watch window's picture, as the pointer sees it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ViewArea {
     /// The window's own number, which stays the same while it is open.
     pub id: u32,
-    /// The computer whose screen it shows.
+    /// The computer whose screen or window it shows.
     pub peer: DeviceId,
-    /// Which of that computer's screens, its place in the list it announced.
-    pub screen: u32,
+    /// Which of that computer's screens or windows.
+    pub shows: Shown,
     /// The part of the window the picture covers and that can be seen. Only
     /// the picture counts: the bars beside a picture that fits the window
     /// aren't that screen.
@@ -126,7 +136,7 @@ mod tests {
         ViewArea {
             id: 1,
             peer: DeviceId::of_certificate(b"mac"),
-            screen: 0,
+            shows: Shown::Screen(0),
             area: picture,
             picture,
             window: None,

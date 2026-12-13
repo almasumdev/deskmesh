@@ -234,6 +234,19 @@ pub enum Session {
         window: u64,
         quality: WatchQuality,
     },
+    /// Controller → target: like [`Session::EnterView`], but the pointer moved
+    /// onto the picture of one of the target's windows, by its `id` in
+    /// [`Session::WatchList`]. `x` and `y` are along the window's width and
+    /// height (0.0 to 1.0), and so is movement until control ends. Leaving the
+    /// window on any side goes back with [`Session::LeftView`], as does the
+    /// window closing or being hidden. Added in protocol 13; only sent to
+    /// computers that speak it.
+    EnterWindowView {
+        window: u64,
+        x: f64,
+        y: f64,
+        held: Vec<u16>,
+    },
 }
 
 /// A window that can be watched, as [`Session::WatchList`] gives it.
@@ -547,6 +560,31 @@ mod tests {
                 quality
             }),
             29
+        );
+        assert_eq!(
+            place(Session::EnterWindowView {
+                window: 0,
+                x: 0.0,
+                y: 0.0,
+                held: Vec::new()
+            }),
+            30
+        );
+    }
+
+    #[test]
+    fn entering_a_watched_window_reads_back_the_same() {
+        let msg = Session::EnterWindowView {
+            window: 0x1234_5678_9abc,
+            x: 0.25,
+            y: 0.75,
+            held: vec![0xE1, 0xE3],
+        };
+        let bytes = postcard::to_stdvec(&msg).unwrap();
+        assert_eq!(postcard::from_bytes::<Session>(&bytes).unwrap(), msg);
+        assert!(
+            !msg.is_watch(),
+            "pointer handoff is the keyboard and mouse's"
         );
     }
 

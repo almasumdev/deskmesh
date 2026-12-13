@@ -67,6 +67,12 @@ pub fn has_permission() -> bool {
     }
 }
 
+/// Where a window is now, in the desktop's coordinates. Single windows can't
+/// be watched here yet, so never known.
+pub fn window_frame(_id: u64) -> Option<(f64, f64, f64, f64)> {
+    None
+}
+
 /// Where blue, green and red sit in each four-byte pixel. The fourth byte is
 /// unused or alpha, and either way ignored: the screen is opaque.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

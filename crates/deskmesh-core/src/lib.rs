@@ -11,8 +11,8 @@ pub mod runtime;
 pub mod view;
 
 pub use engine::{
-    ARRIVAL_GUARD, Action, Engine, Inject, LocalInput, Mode, Os, PeerInfo, WindowProbe,
+    ARRIVAL_GUARD, Action, Engine, Inject, LocalInput, Mode, Os, PeerInfo, WindowFrame, WindowProbe,
 };
 pub use layout::{Layout, Reach};
 pub use runtime::{Kvm, KvmEvent, KvmOptions, KvmStatus};
-pub use view::{Rect, ViewArea};
+pub use view::{Rect, Shown, ViewArea};

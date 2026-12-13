@@ -103,6 +103,39 @@ pub fn list_windows() -> crate::Result<Vec<ShareableWindow>> {
     }
 }
 
+/// Where a window is now, by the system's number for it as [`list_windows`]
+/// gives it: x, y, width and height in this system's desktop coordinates, the
+/// same as [`deskmesh_proto::Screen`]'s and the pointer's (points on macOS,
+/// physical pixels on Windows). `None` when it is closed, minimized, hidden,
+/// on another desktop, or where that can't be told. Cheap enough to ask a few
+/// times a second.
+pub fn window_frame(id: u64) -> Option<(f64, f64, f64, f64)> {
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+    {
+        imp::window_frame(id)
+    }
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+    {
+        let _ = id;
+        None
+    }
+}
+
+/// Whether a window is gone for good, so watching it has ended. Only `true`
+/// where the system can say so: a window merely minimized or hidden is still
+/// there.
+pub fn window_closed(id: u64) -> bool {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        imp::window_closed(id)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = id;
+        false
+    }
+}
+
 /// Whether this computer can be watched at all, asking for permission where
 /// the system wants that.
 pub fn can_be_watched() -> bool {

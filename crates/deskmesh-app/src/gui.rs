@@ -2380,6 +2380,9 @@ pub fn run(hidden: bool) -> Result<()> {
         let hub = crate::viewers::start(node.clone(), shared.info.screens.clone());
         if let Some(kvm) = &shared.kvm {
             crate::viewers::use_sharing(kvm.views_setter());
+            // A computer watching one of this one's windows can move the
+            // pointer into it.
+            kvm.set_window_frame(deskmesh_watch::window_frame);
         }
         runtime.spawn(async move {
             while let Some(event) = out.recv().await {

@@ -21,7 +21,7 @@ use tokio::time::MissedTickBehavior;
 
 use crate::clipboard_sync;
 use crate::engine::{
-    Action, Engine, Inject, LocalInput, Mode, Os, PeerInfo, units_per_logical_by_size,
+    Action, Engine, Inject, LocalInput, Mode, Os, PeerInfo, WindowFrame, units_per_logical_by_size,
 };
 use crate::layout::Reach;
 use crate::view::ViewArea;
@@ -158,6 +158,7 @@ enum Command {
     TakeBack,
     RequestClipboardStatus(DeviceId),
     SetViews(Vec<ViewArea>),
+    SetWindowFrame(WindowFrame),
     Stop,
 }
 
@@ -341,6 +342,12 @@ impl Kvm {
         move |views| {
             let _ = commands.send(Command::SetViews(views));
         }
+    }
+
+    /// How to find where one of this computer's windows is, so a computer
+    /// watching that window can move the pointer into it.
+    pub fn set_window_frame(&self, frame: WindowFrame) {
+        let _ = self.commands.send(Command::SetWindowFrame(frame));
     }
 
     /// Turns sharing off or on.
@@ -1109,6 +1116,7 @@ impl Parts {
             Command::SetReverseScroll(on) => self.engine.set_reverse_scroll(on),
             Command::TakeBack => return self.engine.take_back(),
             Command::SetViews(views) => return self.engine.set_views(views),
+            Command::SetWindowFrame(frame) => self.engine.set_window_frame(frame),
             Command::RequestClipboardStatus(id) => {
                 self.node.send(&id, Session::ClipboardStatusRequest);
             }

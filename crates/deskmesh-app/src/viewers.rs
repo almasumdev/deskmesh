@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use deskmesh_core::{Rect, ViewArea};
+use deskmesh_core::{Rect, Shown, ViewArea};
 use deskmesh_net::{DeviceId, Node};
 use deskmesh_proto::{Screen, WatchQuality};
 use slint::winit_030::WinitWindowAccessor;
@@ -99,21 +99,24 @@ fn tell_sharing() {
 }
 
 /// Where a window's picture is on this computer's desktop, if the pointer
-/// may go into it: it shows a screen, there's a picture, view only is off, and
-/// the window shows. A single window is only watched for now: the pointer
-/// enters another computer by a screen, which a window's picture isn't.
+/// may go into it: there's a picture, view only is off, and the window shows.
+/// A single window takes the pointer only from a version that knows how to
+/// put it into that window.
 fn view_area(watch: u32, viewer: &Viewer) -> Option<ViewArea> {
-    let Target::Screen(screen) = viewer.target else {
-        return None;
-    };
     let window = &viewer.window;
     let shown = window.window().is_visible() && !window.window().is_minimized();
     if window.get_view_only() || !window.get_has_picture() || !shown {
         return None;
     }
-    if !hub().is_some_and(|hub| hub.is_live(watch)) {
+    let hub = hub()?;
+    if !hub.is_live(watch) {
         return None;
     }
+    let shows = match viewer.target {
+        Target::Screen(screen) => Shown::Screen(screen),
+        Target::Window(id) if hub.can_point_into_windows(&viewer.peer) => Shown::Window(id),
+        Target::Window(_) => return None,
+    };
     let (origin, system_scale, id) = window
         .window()
         .with_winit_window(|w| {
@@ -164,7 +167,7 @@ fn view_area(watch: u32, viewer: &Viewer) -> Option<ViewArea> {
     Some(ViewArea {
         id: watch,
         peer: viewer.peer,
-        screen,
+        shows,
         area,
         picture: rect(
             window.get_pic_x(),

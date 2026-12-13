@@ -2414,6 +2414,7 @@ pub fn run(hidden: bool) -> Result<()> {
         let refresh = Arc::clone(&refresh);
         let weak = window.as_weak();
         let hub = crate::viewers::start(node.clone(), shared.info.screens.clone());
+        let agents = crate::agent::start(node.clone());
         // Watch windows here are view only: sharing is never told where their
         // pictures are, and they send no input of their own. The pointer gets
         // to a watched computer the usual way, over the edge of a screen.
@@ -2429,7 +2430,10 @@ pub fn run(hidden: bool) -> Result<()> {
                 // like a window list, change the Watch page.
                 let event = match event {
                     KvmEvent::Node(event) => match hub.on_event(event) {
-                        Some(event) => KvmEvent::Node(event),
+                        Some(event) => match agents.on_event(event) {
+                            Some(event) => KvmEvent::Node(event),
+                            None => continue,
+                        },
                         None => {
                             refresh();
                             continue;
@@ -2640,6 +2644,9 @@ pub fn run(hidden: bool) -> Result<()> {
     slint::Timer::single_shot(Duration::ZERO, deskmesh_platform::stop_raw_keyboard_input);
     // Whatever ends the loop, the other computers still get their goodbye.
     let ran = slint::run_event_loop_until_quit();
+    // Prompts running for other computers stop, rather than keep the app
+    // alive unseen.
+    crate::agent::stop_all();
 
     if !said_goodbye.swap(true, std::sync::atomic::Ordering::SeqCst) {
         if let Some(kvm) = &shared.kvm {

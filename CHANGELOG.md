@@ -2,6 +2,15 @@
 
 All notable changes to DeskMesh. Versions follow [semantic versioning](https://semver.org) while in 0.x: a new minor version may need every computer updated, and a patch version never does.
 
+## 0.1.33 (14 December 2026)
+
+- **Claude Code on one computer can hand prompts to Claude Code on another.** Add DeskMesh to Claude Code once on each computer, and Claude gets tools to see your other computers and their conversations, send a prompt to one, and get the answer back. The Claude on the other side has the same tools, so it can ask back. No copying prompts between computers.
+  - A prompt can start a new conversation in a folder, carry on one, or work in a copy of one that's open in a window, with all its history, leaving the window alone.
+  - It runs with that folder's own Claude Code permission settings. Anything that would need someone to click Allow is refused, never left waiting.
+  - Off until you turn it on, on each computer that should take prompts: `deskmesh agent on "<folder>"`. That also prints the one line that adds DeskMesh to Claude Code there.
+  - Prompts go only between your paired computers, over DeskMesh's own encrypted connection, and are never written to the log.
+- Works with 0.1.14 and newer (protocol 15, compatible with 9). Prompts only go between computers on 0.1.33 or newer.
+
 ## 0.1.32 (14 December 2026)
 
 - **Watching works where a firewall stopped the pictures.** Watching another computer could end at once with "Couldn't open a connection for the pictures: timed out", in any direction. The pictures go on a connection of their own, and a firewall that only lets in what it has already seen (Windows on a network it calls public, or macOS after an update until DeskMesh may use the local network again) dropped it. If that connection gets no answer within half a second, DeskMesh now also tries from the same place as the connection already open between the two computers, which those firewalls let through. One lost packet doesn't count as a firewall, and after ten minutes the pictures' own connection gets another chance.

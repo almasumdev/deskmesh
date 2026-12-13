@@ -269,6 +269,7 @@ impl Kvm {
             can_inject,
             was_blocked: false,
             input_lost_checks: 0,
+            key_counts: KeyCounts::default(),
             last_beat: Instant::now(),
             held_up: None,
             view_inputs: ViewInputs::default(),
@@ -793,6 +794,10 @@ struct Parts {
     was_blocked: bool,
     /// How many checks in a row found forwarded input no longer arriving.
     input_lost_checks: u8,
+    /// Key presses during this spell of control, for the log when it ends:
+    /// how many were sent, how many came in, and how many of those were typed
+    /// here. Only counts, never which keys.
+    key_counts: KeyCounts,
     /// When the last heartbeat tick came.
     last_beat: Instant,
     /// The last tick that came late: when, and how long after the one before.
@@ -1054,7 +1059,12 @@ impl Parts {
                     .send(KvmEvent::Node(NodeEvent::Session { id, msg }));
                 Vec::new()
             }
-            NodeEvent::Session { id, msg } => self.engine.on_session(id, msg),
+            NodeEvent::Session { id, msg } => {
+                if matches!(msg, Session::Key { pressed: true, .. }) {
+                    self.key_counts.arrived += 1;
+                }
+                self.engine.on_session(id, msg)
+            }
             NodeEvent::Motion { id, motion, course } => {
                 if self.engine.mode() == Mode::Receiving(id) {
                     self.heard_controller = Some(Instant::now());
@@ -1553,10 +1563,18 @@ impl Parts {
     fn apply(&mut self, action: Action) {
         match action {
             Action::Send(id, msg) => {
-                self.node.send(&id, msg);
+                let key = matches!(msg, Session::Key { pressed: true, .. });
+                if self.node.send(&id, msg) && key {
+                    self.key_counts.sent += 1;
+                } else if key {
+                    self.key_counts.unsent += 1;
+                }
             }
             Action::Motion(id, motion) => self.send_motion(id, motion),
             Action::Inject(command) => {
+                if matches!(command, Inject::Key(_, true)) {
+                    self.key_counts.typed += 1;
+                }
                 let _ = self.inject.send(command);
             }
             Action::Block(on) => {
@@ -1565,6 +1583,9 @@ impl Parts {
             Action::LandAt(x, y) => self.capture.land_at(x, y),
             Action::HidePointer(on) => self.capture.set_pointer_hidden(on),
             Action::ModeChanged(mode) => {
+                if let Some(line) = std::mem::take(&mut self.key_counts).line() {
+                    let _ = self.out.send(KvmEvent::Log(line));
+                }
                 // Time spent not being controlled is not a network stall.
                 self.last_motion_in = None;
                 self.heard_controller = matches!(mode, Mode::Receiving(_)).then(Instant::now);
@@ -1634,5 +1655,59 @@ mod tests {
             total += scroll.step().1;
         }
         assert!((total - 2.0).abs() < 1e-9, "total {total}");
+    }
+}
+
+/// Key presses during one spell of control. When typing goes missing, the log
+/// then shows on which side: not sent, sent but not arriving, or arriving but
+/// not typed.
+#[derive(Default)]
+struct KeyCounts {
+    sent: u32,
+    unsent: u32,
+    arrived: u32,
+    typed: u32,
+}
+
+impl KeyCounts {
+    fn line(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.sent > 0 || self.unsent > 0 {
+            parts.push(format!("{} sent", self.sent));
+        }
+        if self.unsent > 0 {
+            parts.push(format!("{} not sent (not connected)", self.unsent));
+        }
+        if self.arrived > 0 || self.typed > 0 {
+            parts.push(format!(
+                "{} came in, {} typed here",
+                self.arrived, self.typed
+            ));
+        }
+        (!parts.is_empty()).then(|| format!("key presses: {}", parts.join(", ")))
+    }
+}
+
+#[cfg(test)]
+mod key_count_tests {
+    use super::KeyCounts;
+
+    #[test]
+    fn says_where_key_presses_went() {
+        assert_eq!(KeyCounts::default().line(), None);
+        let sending = KeyCounts {
+            sent: 12,
+            ..KeyCounts::default()
+        };
+        assert_eq!(sending.line().as_deref(), Some("key presses: 12 sent"));
+        let receiving = KeyCounts {
+            arrived: 5,
+            typed: 3,
+            ..KeyCounts::default()
+        };
+        assert_eq!(
+            receiving.line().as_deref(),
+            Some("key presses: 5 came in, 3 typed here")
+        );
     }
 }

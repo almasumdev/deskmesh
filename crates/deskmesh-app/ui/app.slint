@@ -3662,7 +3662,17 @@ export component WatchWindow inherits Window {
     property <length> zoom-wheel;
     property <float> pinch-base: 1;
     property <color> zoom-ink: root.zoomed ? Theme.accent-text : Theme.fg;
-    property <bool> bar-shown: !root.full-screen || reveal.has-hover || bar-touch.has-hover;
+    // In full screen the bar shows while the pointer is at the top, on the bar
+    // (its buttons included) or in one of its menus, and goes a moment after
+    // the pointer leaves, so it never slides away under a click.
+    property <bool> menu-shown;
+    property <bool> bar-wanted: !root.full-screen || reveal.has-hover || bar-touch.has-hover || root.menu-shown;
+    property <bool> bar-shown: true;
+    changed bar-wanted => {
+        if root.bar-wanted {
+            root.bar-shown = true;
+        }
+    }
     title: root.computer + " · " + root.place + " · DeskMesh";
     background: #0F1522;
     always-on-top: root.keep-on-top;
@@ -3773,6 +3783,12 @@ export component WatchWindow inherits Window {
                 }
             }
             touch := TouchArea {
+                // Back on the picture, a menu that was open has closed.
+                changed has-hover => {
+                    if self.has-hover {
+                        root.menu-shown = false;
+                    }
+                }
                 mouse-cursor: root.pannable ? (self.pressed ? MouseCursor.grabbing : MouseCursor.grab) : MouseCursor.default;
                 pointer-event(event) => {
                     if event.kind == PointerEventKind.down {
@@ -4004,137 +4020,149 @@ export component WatchWindow inherits Window {
         height: root.full-screen ? 6px : 0px;
     }
 
+    Timer {
+        interval: 700ms;
+        running: root.bar-shown && !root.bar-wanted;
+        triggered => {
+            root.bar-shown = false;
+        }
+    }
+
     bar := Rectangle {
         y: root.bar-shown ? 0 : -root.bar-height;
         animate y { duration: 150ms; }
         height: root.bar-height;
         background: Theme.dark ? #171F30 : #E9EDF5;
-        bar-touch := TouchArea { }
-        HorizontalLayout {
-            padding-left: 14px;
-            padding-right: 8px;
-            spacing: root.narrow ? 6px : 8px;
+        bar-touch := TouchArea {
             HorizontalLayout {
-                spacing: 8px;
-                horizontal-stretch: 1;
+                padding-left: 14px;
+                padding-right: 8px;
+                spacing: root.narrow ? 6px : 8px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    horizontal-stretch: 1;
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 8px;
+                            height: 8px;
+                            border-radius: 4px;
+                            background: root.has-picture ? Theme.ok-dot : Theme.dot-off;
+                        }
+                    }
+
+                    Text {
+                        text: root.computer;
+                        color: Theme.fg;
+                        font-size: 13px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    Text {
+                        text: root.show-place ? root.place : "";
+                        color: Theme.muted;
+                        font-size: 13px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                }
+
                 VerticalLayout {
                     alignment: center;
-                    Rectangle {
-                        width: 8px;
-                        height: 8px;
-                        border-radius: 4px;
-                        background: root.has-picture ? Theme.ok-dot : Theme.dot-off;
-                    }
-                }
-
-                Text {
-                    text: root.computer;
-                    color: Theme.fg;
-                    font-size: 13px;
-                    font-weight: 600;
-                    vertical-alignment: center;
-                    overflow: elide;
-                }
-
-                Text {
-                    text: root.show-place ? root.place : "";
-                    color: Theme.muted;
-                    font-size: 13px;
-                    vertical-alignment: center;
-                    overflow: elide;
-                    horizontal-stretch: 1;
-                }
-            }
-
-            VerticalLayout {
-                alignment: center;
-                horizontal-stretch: 0;
-                zoom-group := Rectangle {
                     horizontal-stretch: 0;
-                    height: 30px;
-                    border-radius: 8px;
-                    background: root.zoomed ? Theme.accent-soft : Theme.panel;
-                    HorizontalLayout {
-                        ZoomPart {
-                            width: root.narrow ? 28px : 30px;
-                            commands: Glyph.minus;
-                            label: "Zoom out";
-                            ink: root.zoom-ink;
-                            clicked => {
-                                root.step-zoom(-1, screen.width / 2, screen.height / 2);
+                    zoom-group := Rectangle {
+                        horizontal-stretch: 0;
+                        height: 30px;
+                        border-radius: 8px;
+                        background: root.zoomed ? Theme.accent-soft : Theme.panel;
+                        HorizontalLayout {
+                            ZoomPart {
+                                width: root.narrow ? 28px : 30px;
+                                commands: Glyph.minus;
+                                label: "Zoom out";
+                                ink: root.zoom-ink;
+                                clicked => {
+                                    root.step-zoom(-1, screen.width / 2, screen.height / 2);
+                                }
+                            }
+
+                            ZoomPart {
+                                min-width: root.narrow ? 40px : 58px;
+                                text: root.zoom-names[root.zoom];
+                                label: "Zoom: " + root.zoom-names[root.zoom];
+                                menu: !root.narrow;
+                                ink: root.zoom-ink;
+                                clicked => {
+                                    root.menu-shown = true;
+                                    zoom-menu.show();
+                                }
+                            }
+
+                            ZoomPart {
+                                width: root.narrow ? 28px : 30px;
+                                commands: Glyph.plus;
+                                label: "Zoom in";
+                                ink: root.zoom-ink;
+                                clicked => {
+                                    root.step-zoom(1, screen.width / 2, screen.height / 2);
+                                }
                             }
                         }
+                    }
+                }
 
-                        ZoomPart {
-                            min-width: root.narrow ? 40px : 58px;
-                            text: root.zoom-names[root.zoom];
-                            label: "Zoom: " + root.zoom-names[root.zoom];
-                            menu: !root.narrow;
-                            ink: root.zoom-ink;
-                            clicked => {
-                                zoom-menu.show();
-                            }
-                        }
-
-                        ZoomPart {
-                            width: root.narrow ? 28px : 30px;
-                            commands: Glyph.plus;
-                            label: "Zoom in";
-                            ink: root.zoom-ink;
-                            clicked => {
-                                root.step-zoom(1, screen.width / 2, screen.height / 2);
-                            }
+                if !root.narrow: VerticalLayout {
+                    alignment: center;
+                    ToolBtn {
+                        commands: Glyph.tune;
+                        text: root.quality-names[root.quality];
+                        label: "Quality: " + root.quality-names[root.quality];
+                        menu: true;
+                        clicked => {
+                            root.menu-shown = true;
+                            quality-menu.show();
                         }
                     }
                 }
-            }
 
-            if !root.narrow: VerticalLayout {
-                alignment: center;
-                ToolBtn {
-                    commands: Glyph.tune;
-                    text: root.quality-names[root.quality];
-                    label: "Quality: " + root.quality-names[root.quality];
-                    menu: true;
-                    clicked => {
-                        quality-menu.show();
+                if !root.narrow: VerticalLayout {
+                    alignment: center;
+                    ToolBtn {
+                        commands: Glyph.pin;
+                        label: "Keep on top";
+                        flat: true;
+                        on: root.keep-on-top;
+                        clicked => {
+                            root.keep-on-top = !root.keep-on-top;
+                        }
                     }
                 }
-            }
 
-            if !root.narrow: VerticalLayout {
-                alignment: center;
-                ToolBtn {
-                    commands: Glyph.pin;
-                    label: "Keep on top";
-                    flat: true;
-                    on: root.keep-on-top;
-                    clicked => {
-                        root.keep-on-top = !root.keep-on-top;
+                if root.narrow: VerticalLayout {
+                    alignment: center;
+                    ToolBtn {
+                        commands: Glyph.more;
+                        filled: true;
+                        label: "More: quality, keep on top";
+                        clicked => {
+                            root.menu-shown = true;
+                            quality-menu.show();
+                        }
                     }
                 }
-            }
 
-            if root.narrow: VerticalLayout {
-                alignment: center;
-                ToolBtn {
-                    commands: Glyph.more;
-                    filled: true;
-                    label: "More: quality, keep on top";
-                    clicked => {
-                        quality-menu.show();
-                    }
-                }
-            }
-
-            VerticalLayout {
-                alignment: center;
-                ToolBtn {
-                    commands: root.full-screen ? Glyph.shrink : Glyph.expand;
-                    label: root.full-screen ? "Exit full screen" : "Full screen";
-                    flat: true;
-                    clicked => {
-                        root.full-screen = !root.full-screen;
+                VerticalLayout {
+                    alignment: center;
+                    ToolBtn {
+                        commands: root.full-screen ? Glyph.shrink : Glyph.expand;
+                        label: root.full-screen ? "Exit full screen" : "Full screen";
+                        flat: true;
+                        clicked => {
+                            root.full-screen = !root.full-screen;
+                        }
                     }
                 }
             }

@@ -300,8 +300,12 @@ impl WatchHub {
                 id,
                 msg: Session::WatchList { windows },
             } => {
-                note(format!("watch: {id:?} listed {} window(s)", windows.len()));
-                lock(&self.windows).insert(id, windows);
+                let mut known = lock(&self.windows);
+                // The Watch page asks every few seconds; only changes are news.
+                if known.get(&id).map(Vec::len) != Some(windows.len()) {
+                    note(format!("watch: {id:?} listed {} window(s)", windows.len()));
+                }
+                known.insert(id, windows);
             }
             NodeEvent::Session {
                 id,
@@ -400,7 +404,9 @@ impl WatchHub {
                     return;
                 }
             };
-            note(format!("watch: sent {id:?} {} window(s)", windows.len()));
+            if changed_count(id, windows.len()) {
+                note(format!("watch: sent {id:?} {} window(s)", windows.len()));
+            }
             hub.node.send(&id, Session::WatchList { windows });
         });
     }
@@ -917,6 +923,14 @@ fn decode_pictures(
             }
         }
     }
+}
+
+/// Whether the number of windows listed for `id` differs from last time, so
+/// the log tells of changes only, not of every list the Watch page asks for.
+fn changed_count(id: DeviceId, count: usize) -> bool {
+    static SENT: Mutex<Option<HashMap<DeviceId, usize>>> = Mutex::new(None);
+    let mut sent = SENT.lock().unwrap_or_else(PoisonError::into_inner);
+    sent.get_or_insert_with(HashMap::new).insert(id, count) != Some(count)
 }
 
 #[cfg(test)]

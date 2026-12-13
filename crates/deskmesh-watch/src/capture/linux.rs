@@ -446,15 +446,57 @@ mod wayland {
         folder.join(name)
     }
 
+    /// The app the desktop's portal sees this copy as, when that isn't DeskMesh
+    /// itself, from the systemd unit it runs in: "" for DeskMesh (or when it
+    /// can't be told), else a short name for that unit. GNOME takes a remembered
+    /// answer only from the app it was given to, so a copy started from another
+    /// app's terminal keeps its answer in a file of its own instead of
+    /// overwriting the app's, and neither asks again every time.
+    fn portal_identity(cgroup: &str) -> String {
+        let unit = cgroup
+            .lines()
+            .find_map(|line| line.strip_prefix("0::"))
+            .and_then(|path| path.rsplit('/').next())
+            .unwrap_or("");
+        if unit.is_empty() || unit.to_ascii_lowercase().contains("deskmesh") {
+            return String::new();
+        }
+        let unit = unit.trim_end_matches(".scope").trim_end_matches(".service");
+        let unit = unit.split('@').next().unwrap_or(unit);
+        // Leave out the number or id that changes with every start.
+        let name: Vec<&str> = unit
+            .split('-')
+            .take_while(|part| !part.bytes().any(|b| b.is_ascii_digit()))
+            .collect();
+        name.join("-")
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            .take(48)
+            .collect()
+    }
+
+    /// `name`, or `name-<identity>` for a copy the portal sees as another app.
+    fn per_identity(name: &str) -> String {
+        static IDENTITY: OnceLock<String> = OnceLock::new();
+        let identity = IDENTITY.get_or_init(|| {
+            portal_identity(&std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default())
+        });
+        if identity.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{name}-{identity}")
+        }
+    }
+
     /// Where the desktop's "remember this" answer for screens is kept.
     pub fn token_file() -> PathBuf {
-        settings_file("wayland-screen-cast-token")
+        settings_file(&per_identity("wayland-screen-cast-token"))
     }
 
     /// The same for the window picked last, kept apart so that watching a
     /// window doesn't forget which screens were shared, or the other way.
     fn window_token_file() -> PathBuf {
-        settings_file("wayland-window-cast-token")
+        settings_file(&per_identity("wayland-window-cast-token"))
     }
 
     fn save_token(file: PathBuf, token: &str) {
@@ -954,13 +996,24 @@ mod wayland {
         }
 
         #[test]
+        fn each_app_identity_keeps_its_own_remembered_answer() {
+            let deskmesh = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-app.deskmesh.DeskMesh-4242.scope\n";
+            assert_eq!(portal_identity(deskmesh), "");
+            assert_eq!(portal_identity(""), "");
+            let code = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/snap.code.code-2f6e81c4-77aa-4b1e.scope\n";
+            assert_eq!(portal_identity(code), "snap.code.code");
+            let terminal = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-org.gnome.Terminal-9876.scope";
+            assert_eq!(portal_identity(terminal), "app-gnome-org.gnome.Terminal");
+            // The same app started again gets the same name.
+            let again = terminal.replace("9876", "12");
+            assert_eq!(portal_identity(&again), portal_identity(terminal));
+        }
+
+        #[test]
         fn the_token_lives_with_the_other_settings() {
-            assert!(token_file().ends_with("wayland-screen-cast-token"));
-            assert!(
-                Wanted::Window
-                    .token_file()
-                    .ends_with("wayland-window-cast-token")
-            );
+            let name = |file: PathBuf| file.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(name(token_file()).starts_with("wayland-screen-cast-token"));
+            assert!(name(Wanted::Window.token_file()).starts_with("wayland-window-cast-token"));
             assert_eq!(token_file().parent(), window_token_file().parent());
         }
     }

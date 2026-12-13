@@ -1841,6 +1841,19 @@ fn app_starter() -> std::io::Result<std::path::PathBuf> {
     Ok(if starter.exists() { starter } else { exe })
 }
 
+/// Whether this is the copy the user installed, not one being tested or
+/// built: tests give their own settings folder, and builds run from the
+/// project's target or dist folders.
+fn installed_copy() -> bool {
+    if std::env::var_os("DESKMESH_CONFIG_DIR").is_some() {
+        return false;
+    }
+    std::env::current_exe().is_ok_and(|exe| {
+        let path = exe.to_string_lossy().replace('\\', "/");
+        !path.contains("/target/") && !path.contains("/dist/")
+    })
+}
+
 fn autostart() -> Option<AutoLaunch> {
     let starter = app_starter().ok()?;
     let starter = starter.to_str()?;
@@ -2211,8 +2224,11 @@ pub fn run(hidden: bool) -> Result<()> {
     };
     let info = netcmd::device_info();
     let layout = Layout::load(&Layout::path_in(&dir), node.id(), &info.name)?;
+    // DESKMESH_NO_SHARING opens the app without its keyboard and mouse
+    // hooks, for looking at its windows beside a copy that is in use.
+    let sharing = std::env::var_os("DESKMESH_NO_SHARING").is_none();
     let (kvm, mut out) =
-        netcmd::start_sharing(&node, events, layout.edges(&node.id()), true, false)?;
+        netcmd::start_sharing(&node, events, layout.edges(&node.id()), sharing, false)?;
 
     let mut saved = Settings::load();
     // A version being installed at the last stop: this is how it went.
@@ -2242,8 +2258,13 @@ pub fn run(hidden: bool) -> Result<()> {
     let start_at_login = login_item
         .as_ref()
         .is_some_and(|a| a.is_enabled().unwrap_or(false));
-    // An entry from an older version opens the window at every login.
-    if start_at_login && let Some(item) = &login_item {
+    // An entry from an older version opens the window at every login. Only
+    // an installed copy rewrites it: the entry names the program that writes
+    // it, and a test or development copy would take over the login.
+    if start_at_login
+        && installed_copy()
+        && let Some(item) = &login_item
+    {
         let _ = item.enable();
     }
     let layout_note = reach_sentence(&layout, &node.id());

@@ -239,7 +239,8 @@ const TOP_RIGHT: u32 = 5;
 const BOTTOM: u32 = 6;
 #[cfg(any(windows, test))]
 const BOTTOM_LEFT: u32 = 7;
-#[cfg(any(windows, test))]
+// The other corner falls under "anything else" in `sizing_rect`.
+#[cfg(test)]
 const BOTTOM_RIGHT: u32 = 8;
 
 /// A window rectangle in physical pixels, borders included.

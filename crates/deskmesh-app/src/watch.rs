@@ -177,37 +177,6 @@ impl WatchHub {
         }
     }
 
-    /// Whether the window for `watch` may send input from itself: the
-    /// computer it shows takes that.
-    pub fn takes_view_input(&self, watch: u32) -> bool {
-        lock(&self.viewers)
-            .get(&watch)
-            .is_some_and(|v| self.node.takes_view_input(&v.peer))
-    }
-
-    /// The system of the computer the window for `watch` shows.
-    pub fn peer_os(&self, watch: u32) -> Option<deskmesh_core::Os> {
-        let peer = lock(&self.viewers).get(&watch).map(|v| v.peer)?;
-        self.node
-            .connections()
-            .into_iter()
-            .find(|c| c.id == peer)
-            .map(|c| deskmesh_core::Os::from_name(&c.device.os))
-    }
-
-    /// Sends input from the window for `watch` to the computer it shows,
-    /// if that computer takes it. Only [`Session::is_view_input`] messages
-    /// for that same watch go.
-    pub fn send_view_input(&self, msg: Session) -> bool {
-        let Some(watch) = msg.view_input_watch() else {
-            return false;
-        };
-        let Some(peer) = lock(&self.viewers).get(&watch).map(|v| v.peer) else {
-            return false;
-        };
-        self.node.takes_view_input(&peer) && self.node.send(&peer, msg)
-    }
-
     /// Whether pictures of `peer` are coming or asked for.
     pub fn watching(&self, peer: &DeviceId) -> bool {
         lock(&self.viewers).values().any(|v| v.peer == *peer)
@@ -232,13 +201,12 @@ impl WatchHub {
         lock(&self.windows).get(peer).cloned()
     }
 
-    /// Whether the pointer can go into a picture of one of `peer`'s windows:
-    /// only a version that knows [`Session::EnterWindowView`] can put it there.
-    pub fn can_point_into_windows(&self, peer: &DeviceId) -> bool {
-        self.node
-            .connections()
-            .iter()
-            .any(|c| c.id == *peer && c.protocol >= deskmesh_proto::WINDOW_VIEW_PROTOCOL)
+    // STUB pointer: replaced by the watch-pointer branch
+    /// Where the watched computer's pointer is on the picture for `watch`, as
+    /// fractions of its width and height (0.0 to 1.0), or `None` when unknown.
+    pub fn pointer(&self, watch: u32) -> Option<(f64, f64)> {
+        let _ = watch;
+        None
     }
 
     pub fn is_live(&self, watch: u32) -> bool {

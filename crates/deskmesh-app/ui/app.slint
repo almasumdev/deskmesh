@@ -143,6 +143,12 @@ export global Glyph {
     out property <string> pin: "M9 3h6l-1 6 3 3H7l3-3z M12 12v9";
     out property <string> expand: "M3 9V3h6 M15 3h6v6 M21 15v6h-6 M9 21H3v-6";
     out property <string> shrink: "M9 3v6H3 M21 9h-6V3 M15 21v-6h6 M3 15h6v6";
+    out property <string> minus: "M4 12h16";
+    out property <string> plus: "M4 12h16 M12 4v16";
+    // Two sliders, for picture quality.
+    out property <string> tune: "M3.4 6.9h10.3 M18.9 6.9h1.7 M3.4 17.1h1.7 M10.3 17.1h10.3 M13.7 6.9a2.6 2.6 0 1 0 5.2 0a2.6 2.6 0 1 0 -5.2 0 M5.1 17.1a2.6 2.6 0 1 0 5.2 0a2.6 2.6 0 1 0 -5.2 0";
+    // Three dots, drawn filled.
+    out property <string> more: "M2.9 12a2.2 2.2 0 1 0 4.4 0a2.2 2.2 0 1 0 -4.4 0 M9.8 12a2.2 2.2 0 1 0 4.4 0a2.2 2.2 0 1 0 -4.4 0 M16.7 12a2.2 2.2 0 1 0 4.4 0a2.2 2.2 0 1 0 -4.4 0";
 }
 
 export global Backend {
@@ -319,6 +325,7 @@ component Glyphic {
     in property <color> color: Theme.muted;
     in property <length> size: 19px;
     in property <length> weight: 1.8px;
+    in property <brush> fill: transparent;
     width: root.size;
     height: root.size;
     Path {
@@ -327,7 +334,7 @@ component Glyphic {
         commands: root.commands;
         viewbox-width: 24;
         viewbox-height: 24;
-        fill: transparent;
+        fill: root.fill;
         stroke: root.color;
         stroke-width: root.weight;
     }
@@ -3229,16 +3236,21 @@ export component TrayPanel inherits Window {
     }
 }
 
-// A button in the Watch window's bar: words, a picture, or both.
+// A button in the Watch window's bar: words, a picture, or both. A flat one
+// has no tile behind it until it's on or under the pointer.
 component ToolBtn {
     in property <string> text;
     in property <string> commands;
     in property <string> label;
     in property <bool> on;
     in property <bool> menu;
+    in property <bool> flat;
+    // The picture is filled in rather than drawn in lines, as the ⋯ dots.
+    in property <bool> filled;
     callback clicked();
-    min-height: 32px;
-    min-width: 32px;
+    property <color> ink: root.on ? Theme.accent-text : root.flat ? Theme.soft-fg : Theme.fg;
+    height: 30px;
+    min-width: 30px;
     horizontal-stretch: 0;
     accessible-role: button;
     accessible-label: root.label != "" ? root.label : root.text;
@@ -3247,11 +3259,11 @@ component ToolBtn {
     }
     Rectangle {
         border-radius: 8px;
-        background: root.on ? Theme.accent-soft : touch.has-hover ? Theme.tile.brighter(0.12) : Theme.tile;
+        background: root.on ? Theme.accent-soft : touch.has-hover ? Theme.panel.brighter(0.18) : root.flat ? transparent : Theme.panel;
     }
 
     HorizontalLayout {
-        padding-left: root.text == "" ? 9px : 10px;
+        padding-left: root.text == "" ? 8px : 10px;
         padding-right: self.padding-left;
         spacing: 6px;
         alignment: center;
@@ -3260,15 +3272,16 @@ component ToolBtn {
             Glyphic {
                 commands: root.commands;
                 size: 14px;
-                weight: 1.8px;
-                color: root.on ? Theme.accent-text : Theme.fg;
+                weight: 1.4px;
+                color: root.ink;
+                fill: root.filled ? root.ink : transparent;
             }
         }
         if root.text != "": Text {
             text: root.text;
             font-size: 12px;
             font-weight: 600;
-            color: root.on ? Theme.accent-text : Theme.fg;
+            color: root.ink;
             vertical-alignment: center;
         }
         if root.menu: VerticalLayout {
@@ -3276,8 +3289,79 @@ component ToolBtn {
             Glyphic {
                 commands: Glyph.down;
                 size: 10px;
-                weight: 2.4px;
-                color: root.on ? Theme.accent-text : Theme.fg;
+                weight: 1.5px;
+                color: root.ink;
+            }
+        }
+    }
+
+    focus := PressKeys {
+        pressed => {
+            root.clicked();
+        }
+    }
+
+    FocusRing {
+        shown: focus.has-focus;
+        border-radius: 8px;
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// One part of the zoom group in the Watch window's bar: out, the level, in.
+component ZoomPart {
+    in property <string> text;
+    in property <string> commands;
+    in property <string> label;
+    in property <bool> menu;
+    in property <color> ink;
+    callback clicked();
+    height: 30px;
+    horizontal-stretch: 0;
+    accessible-role: button;
+    accessible-label: root.label != "" ? root.label : root.text;
+    accessible-action-default => {
+        root.clicked();
+    }
+    Rectangle {
+        border-radius: 8px;
+        background: touch.has-hover ? (Theme.dark ? #FFFFFF14 : #14203A10) : transparent;
+    }
+
+    HorizontalLayout {
+        padding-left: root.text == "" ? 0px : 8px;
+        padding-right: self.padding-left;
+        spacing: 5px;
+        alignment: center;
+        if root.commands != "": VerticalLayout {
+            alignment: center;
+            Glyphic {
+                commands: root.commands;
+                size: 12px;
+                weight: 1.6px;
+                color: root.ink;
+            }
+        }
+        if root.text != "": Text {
+            text: root.text;
+            font-size: 12px;
+            font-weight: 600;
+            color: root.ink;
+            vertical-alignment: center;
+        }
+        if root.menu: VerticalLayout {
+            alignment: center;
+            Glyphic {
+                commands: Glyph.down;
+                size: 10px;
+                weight: 1.5px;
+                color: root.ink;
             }
         }
     }
@@ -3365,7 +3449,146 @@ component MenuHeading inherits Text {
     font-weight: 600;
 }
 
-// A window showing another computer's screen.
+component CheckMark {
+    in property <bool> on;
+    width: 16px;
+    height: 16px;
+    Rectangle {
+        border-radius: 4px;
+        background: root.on ? Theme.accent : transparent;
+        border-width: root.on ? 0px : 1.5px;
+        border-color: Theme.input-line;
+        if root.on: Glyphic {
+            commands: Glyph.check;
+            size: 12px;
+            weight: 2.2px;
+            color: Theme.on-accent;
+        }
+    }
+}
+
+// A label and a switch, in a Watch window menu.
+component MenuSwitch {
+    in property <string> text;
+    in property <bool> on;
+    callback toggled(bool);
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 6px;
+        padding-top: 4px;
+        padding-bottom: 4px;
+        Text {
+            text: root.text;
+            color: Theme.fg;
+            font-size: 13px;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+
+        Switch {
+            on: root.on;
+            toggled(on) => {
+                root.toggled(on);
+            }
+        }
+    }
+}
+
+// The Watch window's quality menu. A narrow window has no room for the
+// quality and keep on top buttons, so its ⋯ menu holds this with keep on top.
+component QualityMenuBody {
+    in-out property <int> quality;
+    in-out property <int> fps;
+    in-out property <bool> show-pointer;
+    in-out property <bool> show-stats;
+    in-out property <bool> keep-on-top;
+    in property <bool> with-keep-on-top;
+    in property <[string]> names;
+    callback changed();
+    VerticalLayout {
+        padding: 8px;
+        spacing: 2px;
+        MenuHeading {
+            text: "Picture";
+        }
+
+        for name[i] in root.names: MenuChoice {
+            text: name;
+            detail: ["Follows the Wi-Fi, pointer first", "Best for text and code", "Good picture, less Wi-Fi", "For video and fast motion"][i];
+            chosen: root.quality == i;
+            clicked => {
+                root.quality = i;
+                root.changed();
+            }
+        }
+        MenuHeading {
+            text: "Frame rate";
+        }
+
+        HorizontalLayout {
+            padding-left: 6px;
+            padding-right: 6px;
+            spacing: 6px;
+            for rate in [15, 30, 60]: Rectangle {
+                height: 28px;
+                border-radius: 7px;
+                background: root.fps == rate ? Theme.accent : Theme.tile;
+                accessible-role: button;
+                accessible-label: rate + " pictures a second";
+                Text {
+                    text: rate;
+                    color: root.fps == rate ? Theme.on-accent : Theme.fg;
+                    font-size: 12px;
+                    font-weight: root.fps == rate ? 600 : 400;
+                }
+
+                TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.fps = rate;
+                        root.changed();
+                    }
+                }
+            }
+        }
+
+        MenuHeading {
+            text: "Show";
+        }
+
+        MenuSwitch {
+            text: "Its own pointer";
+            on: root.show-pointer;
+            toggled(on) => {
+                root.show-pointer = on;
+                root.changed();
+            }
+        }
+
+        MenuSwitch {
+            text: "Speed and frame rate";
+            on: root.show-stats;
+            toggled(on) => {
+                root.show-stats = on;
+            }
+        }
+
+        if root.with-keep-on-top: MenuHeading {
+            text: "Window";
+        }
+        if root.with-keep-on-top: MenuSwitch {
+            text: "Keep on top";
+            on: root.keep-on-top;
+            toggled(on) => {
+                root.keep-on-top = on;
+            }
+        }
+    }
+}
+
+// A window showing another computer's screen or window. It is only to look
+// at: the pointer and keyboard stay with this computer over it, and get to
+// the computer shown the usual way, over the edge of a screen.
 export component WatchWindow inherits Window {
     in property <string> computer;
     in property <string> place; // "Screen 1"
@@ -3381,79 +3604,209 @@ export component WatchWindow inherits Window {
     in-out property <int> fps: 30;
     in-out property <bool> show-pointer: true;
     in-out property <bool> show-stats: true;
-    // 0 fits the window, 1 actual size, 2 fills it.
-    in-out property <int> fit: 0;
-    in-out property <bool> view-only: false;
     in-out property <bool> keep-on-top: false;
-    callback quality-changed();
-    callback view-only-changed();
-    // Where the picture can take the pointer changed in a way that can't wait
-    // for the next look.
-    callback places-changed();
-    // A menu is open. Menus hang over the picture, and the pointer has to be
-    // able to go into them, so the picture doesn't take it until the menu is
-    // done with. Rust reads it too: a Watch window that sends input itself
-    // stops while a menu is open.
-    out property <bool> menu-open;
+    // 0 Fit, 1 Actual size (one pixel of the picture to one pixel of this
+    // screen), then 125%, 150%, 200% and 300%. Those are of Fit, not of the
+    // actual size: "twice as big as it was" is easy to understand, while twice
+    // the other computer's pixels depends on both screens.
+    in-out property <int> zoom: 0;
+    // The middle of the part of the picture shown, as fractions of it.
+    in-out property <float> view-cx: 0.5;
+    in-out property <float> view-cy: 0.5;
+    // Zoomed in, the part shown moves with the other computer's pointer.
+    in-out property <bool> follow: true;
+    // The other computer's pointer, as fractions of the picture, when known.
+    in property <bool> pointer-known;
+    in property <float> pointer-x;
+    in property <float> pointer-y;
+    // The hint shown the first time a Watch window opens.
+    in-out property <bool> hint;
+    // Shown for a moment while the user resizes the window: "Keeps Office
+    // PC's 16:9 shape".
+    in property <bool> resizing;
+    in property <string> shape-note;
     // For rendering sample images: 0 follows the system, 1 light, 2 dark.
     in property <int> scheme: 0;
+    callback quality-changed();
+    // The user moved the picture by hand; following waits for the pointer.
+    callback dragged();
+    callback zoom-changed();
+    callback resized();
+    callback full-screen-changed();
+    // How much of the picture shows, as fractions of it, and the middle of
+    // that part, held so the picture still fills the window.
+    out property <float> visible-w: min(1, screen.width / max(1px, root.pic-width));
+    out property <float> visible-h: min(1, screen.height / max(1px, root.pic-height));
+    out property <float> shown-cx: root.held(root.view-cx, root.visible-w);
+    out property <float> shown-cy: root.held(root.view-cy, root.visible-h);
+    out property <bool> dragging: touch.pressed && root.pannable;
+    property <length> bar-height: 40px;
+    property <bool> narrow: root.width < 600px;
+    property <bool> show-place: root.width >= 640px;
+    property <bool> zoomed: root.zoom != 0;
+    property <bool> pannable: root.has-picture && (root.visible-w < 0.999 || root.visible-h < 0.999);
+    property <[string]> quality-names: ["Auto", "Sharpest", "Balanced", "Smoothest"];
+    property <[string]> zoom-names: ["Fit", "Actual", "125%", "150%", "200%", "300%"];
+    property <[float]> zoom-factors: [1, 1, 1.25, 1.5, 2, 3];
+    property <length> natural-width: max(1, root.picture.width) * 1phx;
+    property <length> natural-height: max(1, root.picture.height) * 1phx;
+    property <float> fit-scale: min(screen.width / root.natural-width, screen.height / root.natural-height);
+    property <length> pic-width: root.natural-width * root.scale-of(root.zoom);
+    property <length> pic-height: root.natural-height * root.scale-of(root.zoom);
+    // Where the picture is drawn, in the area under the bar.
+    property <length> pic-x: screen.width / 2 - root.shown-cx * root.pic-width;
+    property <length> pic-y: screen.height / 2 - root.shown-cy * root.pic-height;
+    // Where a drag began, and Ctrl and scrolling not yet made into a step.
+    property <float> drag-cx;
+    property <float> drag-cy;
+    property <length> zoom-wheel;
+    property <float> pinch-base: 1;
+    property <color> zoom-ink: root.zoomed ? Theme.accent-text : Theme.fg;
+    property <bool> bar-shown: !root.full-screen || reveal.has-hover || bar-touch.has-hover;
+    title: root.computer + " · " + root.place + " · DeskMesh";
+    background: #0F1522;
+    always-on-top: root.keep-on-top;
+    preferred-width: 1040px;
+    preferred-height: 625px;
+    min-width: 480px;
+    min-height: 300px;
+    default-font-family: "Figtree";
     changed scheme => {
         Palette.color-scheme = scheme == 2 ? ColorScheme.dark : scheme == 1 ? ColorScheme.light : ColorScheme.unknown;
     }
-    property <[string]> quality-names: ["Auto", "Sharpest", "Balanced", "Smoothest"];
-    property <[string]> fit-names: ["Fit", "Actual size", "Fill"];
-    property <bool> bar-shown: !root.full-screen || reveal.has-hover || bar-touch.has-hover;
-    // Where the watched screen is drawn in the window, and the part of it that
-    // can be seen. Over that part the pointer goes on to the watched computer,
-    // at the matching spot, so Rust reads these. Actual size is one pixel of
-    // the picture to one pixel of this screen.
-    property <length> natural-width: max(1, root.picture.width) * 1phx;
-    property <length> natural-height: max(1, root.picture.height) * 1phx;
-    property <float> pic-scale: root.fit == 0 ? min(screen.width / root.natural-width, screen.height / root.natural-height) : root.fit == 2 ? max(screen.width / root.natural-width, screen.height / root.natural-height) : 1;
-    out property <length> pic-width: root.natural-width * root.pic-scale;
-    out property <length> pic-height: root.natural-height * root.pic-scale;
-    out property <length> pic-x: (root.width - root.pic-width) / 2;
-    out property <length> pic-y: screen.y + (screen.height - root.pic-height) / 2;
-    // The top, where the bar is or slides down in full screen, stays this
-    // computer's. Once on the other computer, the pointer can still go all the
-    // way up there.
-    out property <length> area-x: max(0px, root.pic-x);
-    out property <length> area-y: max(44px, root.pic-y);
-    out property <length> area-width: root.menu-open ? 0px : min(root.width, root.pic-x + root.pic-width) - root.area-x;
-    out property <length> area-height: min(root.height, root.pic-y + root.pic-height) - root.area-y;
-    title: root.computer + " · " + root.place + " · DeskMesh";
-    background: #0B0F18;
-    always-on-top: root.keep-on-top;
-    preferred-width: 1040px;
-    preferred-height: 680px;
-    min-width: 480px;
-    min-height: 320px;
-    default-font-family: "Figtree";
+    changed width => {
+        root.resized();
+    }
+    changed height => {
+        root.resized();
+    }
+    changed full-screen => {
+        root.full-screen-changed();
+    }
+
+    pure function scale-of(level: int) -> float {
+        return level == 1 ? 1 : root.fit-scale * root.zoom-factors[level];
+    }
+
+    // A middle that keeps a picture bigger than the window filling it, and
+    // one that isn't in the centre.
+    pure function held(middle: float, shown: float) -> float {
+        return shown >= 0.999 ? 0.5 : clamp(middle, shown / 2, 1 - shown / 2);
+    }
+
+    // `best` or `level`, whichever is the nearer step from `now` in the
+    // direction `dir`.
+    pure function nearer(best: int, level: int, dir: int, now: float) -> int {
+        let gain = dir * (root.scale-of(level) - now);
+        return gain <= now * 0.02 ? best : best < 0 ? level : gain < dir * (root.scale-of(best) - now) ? level : best;
+    }
+
+    // Zooms to `level`, keeping the spot of the picture at `ax`, `ay` in the
+    // area under the bar where it is.
+    public function zoom-to(level: int, ax: length, ay: length) {
+        let fx = (ax - root.pic-x) / max(1px, root.pic-width);
+        let fy = (ay - root.pic-y) / max(1px, root.pic-height);
+        let w = max(1px, root.natural-width * root.scale-of(level));
+        let h = max(1px, root.natural-height * root.scale-of(level));
+        root.zoom = level;
+        root.view-cx = root.held((screen.width / 2 - ax) / w + fx, screen.width / w);
+        root.view-cy = root.held((screen.height / 2 - ay) / h + fy, screen.height / h);
+        root.zoom-changed();
+    }
+
+    // One step in (`dir` 1) or out (-1): to the next level that makes the
+    // picture bigger or smaller. Actual size falls wherever its size does.
+    public function step-zoom(dir: int, ax: length, ay: length) {
+        let now = root.scale-of(root.zoom);
+        let best = root.nearer(root.nearer(root.nearer(root.nearer(root.nearer(root.nearer(-1, 0, dir, now), 1, dir, now), 2, dir, now), 3, dir, now), 4, dir, now), 5, dir, now);
+        if best >= 0 {
+            root.zoom-to(best, ax, ay);
+        }
+    }
+
+    // For rendering sample images.
+    public function open-zoom-menu() {
+        zoom-menu.show();
+    }
+
+    public function close-menus() {
+        zoom-menu.close();
+        quality-menu.close();
+    }
+
+    // Shows the part of the picture around `fx`, `fy`.
+    function look-at(fx: float, fy: float) {
+        root.view-cx = root.held(fx, root.visible-w);
+        root.view-cy = root.held(fy, root.visible-h);
+        root.dragged();
+    }
 
     screen := Rectangle {
-        y: root.full-screen ? 0 : 44px;
+        y: root.full-screen ? 0 : root.bar-height;
         height: root.height - self.y;
-        background: #0B0F18;
+        background: #0F1522;
         clip: true;
-        // The pointer back on the picture means any menu has closed.
-        TouchArea {
-            changed has-hover => {
-                if self.has-hover && root.menu-open {
-                    root.menu-open = false;
-                    root.places-changed();
-                }
-            }
-        }
-
         Image {
             x: root.pic-x;
-            y: root.pic-y - screen.y;
+            y: root.pic-y;
             width: root.pic-width;
             height: root.pic-height;
             source: root.picture;
             visible: root.has-picture;
             image-fit: fill;
             image-rendering: smooth;
+        }
+
+        // Zoomed in, dragging moves the picture, scrolling too, and Ctrl and
+        // scrolling or pinching zooms. Nothing here goes to the other computer.
+        ScaleRotateGestureHandler {
+            started => {
+                root.pinch-base = 1;
+            }
+            updated => {
+                if self.scale > root.pinch-base * 1.2 {
+                    root.pinch-base = self.scale;
+                    root.step-zoom(1, self.center.x, self.center.y);
+                } else if self.scale < root.pinch-base / 1.2 {
+                    root.pinch-base = self.scale;
+                    root.step-zoom(-1, self.center.x, self.center.y);
+                }
+            }
+            touch := TouchArea {
+                mouse-cursor: root.pannable ? (self.pressed ? MouseCursor.grabbing : MouseCursor.grab) : MouseCursor.default;
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.down {
+                        root.hint = false;
+                        root.drag-cx = root.shown-cx;
+                        root.drag-cy = root.shown-cy;
+                    }
+                }
+                moved => {
+                    if root.pannable {
+                        root.view-cx = root.held(root.drag-cx - (self.mouse-x - self.pressed-x) / root.pic-width, root.visible-w);
+                        root.view-cy = root.held(root.drag-cy - (self.mouse-y - self.pressed-y) / root.pic-height, root.visible-h);
+                        root.dragged();
+                    }
+                }
+                scroll-event(event) => {
+                    if event.modifiers.control || event.modifiers.meta {
+                        root.zoom-wheel += event.delta-y;
+                        if root.zoom-wheel >= 40px {
+                            root.zoom-wheel = 0;
+                            root.step-zoom(1, self.mouse-x, self.mouse-y);
+                        } else if root.zoom-wheel <= -40px {
+                            root.zoom-wheel = 0;
+                            root.step-zoom(-1, self.mouse-x, self.mouse-y);
+                        }
+                        return accept;
+                    }
+                    if !root.pannable {
+                        return reject;
+                    }
+                    root.look-at(root.shown-cx - event.delta-x / root.pic-width, root.shown-cy - event.delta-y / root.pic-height);
+                    accept
+                }
+            }
         }
 
         if root.message != "": Rectangle {
@@ -3497,11 +3850,149 @@ export component WatchWindow inherits Window {
                     font-size: 11px;
                     vertical-alignment: center;
                 }
-                Text {
-                    text: root.quality-names[root.quality];
-                    color: #8FB0FF;
-                    font-size: 11px;
+            }
+        }
+
+        // Where the part shown is on the whole picture, while zoomed in.
+        if root.zoomed && root.pannable: map := Rectangle {
+            property <float> thumb: min(148px / root.natural-width, 78px / root.natural-height);
+            property <length> tw: root.natural-width * self.thumb;
+            property <length> th: root.natural-height * self.thumb;
+            property <length> tx: 6px + (148px - self.tw) / 2;
+            property <length> ty: 6px + (78px - self.th) / 2;
+            x: parent.width - self.width - 12px;
+            y: parent.height - self.height - 12px;
+            width: 160px;
+            height: 90px;
+            border-radius: 8px;
+            background: #0F1522E6;
+            drop-shadow-blur: 18px;
+            drop-shadow-offset-y: 6px;
+            drop-shadow-color: #00000066;
+            accessible-role: image;
+            accessible-label: "Where you are on " + root.computer + "'s screen";
+            Rectangle {
+                x: 6px;
+                y: 6px;
+                width: 148px;
+                height: 78px;
+                border-radius: 4px;
+                background: #0B0F18;
+            }
+
+            Image {
+                x: map.tx;
+                y: map.ty;
+                width: map.tw;
+                height: map.th;
+                source: root.picture;
+                image-fit: fill;
+                image-rendering: smooth;
+            }
+
+            Rectangle {
+                x: map.tx + (root.shown-cx - root.visible-w / 2) * map.tw;
+                y: map.ty + (root.shown-cy - root.visible-h / 2) * map.th;
+                width: root.visible-w * map.tw;
+                height: root.visible-h * map.th;
+                border-width: 1.5px;
+                border-color: #8FB0FF;
+                border-radius: 3px;
+                background: #8FB0FF22;
+            }
+
+            if root.pointer-known: Rectangle {
+                x: map.tx + root.pointer-x * map.tw - 2.5px;
+                y: map.ty + root.pointer-y * map.th - 2.5px;
+                width: 5px;
+                height: 5px;
+                border-radius: 2.5px;
+                background: #FFFFFF;
+            }
+
+            // Pressing or dragging on it shows that part.
+            TouchArea {
+                mouse-cursor: pointer;
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.down {
+                        root.hint = false;
+                        root.look-at((self.mouse-x - map.tx) / map.tw, (self.mouse-y - map.ty) / map.th);
+                    }
+                }
+                moved => {
+                    root.look-at((self.mouse-x - map.tx) / map.tw, (self.mouse-y - map.ty) / map.th);
+                }
+            }
+        }
+
+        // The first time a Watch window opens: why the pointer doesn't go in.
+        Rectangle {
+            visible: self.opacity > 0.01;
+            opacity: root.hint && root.has-picture ? 1 : 0;
+            animate opacity { duration: 400ms; easing: ease-out; }
+            width: min(parent.width - 24px, hint-row.preferred-width);
+            height: 34px;
+            x: (parent.width - self.width) / 2;
+            y: parent.height - self.height - 14px;
+            border-radius: 10px;
+            background: #0F1522F0;
+            drop-shadow-blur: 24px;
+            drop-shadow-offset-y: 8px;
+            drop-shadow-color: #00000066;
+            accessible-role: text;
+            accessible-label: hint-text.text;
+            hint-row := HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 9px;
+                VerticalLayout {
+                    alignment: center;
+                    Glyphic {
+                        commands: Glyph.eye;
+                        size: 14px;
+                        weight: 1.3px;
+                        color: #8FB0FF;
+                    }
+                }
+
+                hint-text := Text {
+                    text: "Just watching. To use " + root.computer + ", move your pointer onto it as usual.";
+                    color: #E9EDF6;
+                    font-size: 12px;
                     vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+
+        // While resizing: the size, and that the shape stays the picture's.
+        if root.resizing && root.has-picture: Rectangle {
+            width: chip.preferred-width;
+            height: chip.preferred-height;
+            border-radius: 10px;
+            background: #0F1522F0;
+            drop-shadow-blur: 24px;
+            drop-shadow-offset-y: 8px;
+            drop-shadow-color: #00000066;
+            chip := VerticalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                padding-top: 10px;
+                padding-bottom: 10px;
+                spacing: 3px;
+                Text {
+                    text: round(screen.width / 1px) + " × " + round(screen.height / 1px);
+                    color: #E9EDF6;
+                    font-size: 13px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                }
+
+                Text {
+                    text: root.shape-note;
+                    color: #A0AABF;
+                    font-size: 11px;
+                    horizontal-alignment: center;
                 }
             }
         }
@@ -3514,90 +4005,124 @@ export component WatchWindow inherits Window {
     }
 
     bar := Rectangle {
-        y: root.bar-shown ? 0 : -44px;
+        y: root.bar-shown ? 0 : -root.bar-height;
         animate y { duration: 150ms; }
-        height: 44px;
+        height: root.bar-height;
         background: Theme.dark ? #171F30 : #E9EDF5;
         bar-touch := TouchArea { }
         HorizontalLayout {
             padding-left: 14px;
-            padding-right: 10px;
-            spacing: 8px;
-            VerticalLayout {
-                alignment: center;
-                Rectangle {
-                    width: 8px;
-                    height: 8px;
-                    border-radius: 4px;
-                    background: root.has-picture ? Theme.ok-dot : Theme.dot-off;
+            padding-right: 8px;
+            spacing: root.narrow ? 6px : 8px;
+            HorizontalLayout {
+                spacing: 8px;
+                horizontal-stretch: 1;
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 8px;
+                        height: 8px;
+                        border-radius: 4px;
+                        background: root.has-picture ? Theme.ok-dot : Theme.dot-off;
+                    }
+                }
+
+                Text {
+                    text: root.computer;
+                    color: Theme.fg;
+                    font-size: 13px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                Text {
+                    text: root.show-place ? root.place : "";
+                    color: Theme.muted;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
                 }
             }
 
-            Text {
-                text: root.computer;
-                color: Theme.fg;
-                font-size: 13px;
-                font-weight: 600;
-                vertical-alignment: center;
-            }
-
-            Text {
-                text: root.place;
-                color: Theme.muted;
-                font-size: 13px;
-                vertical-alignment: center;
-                overflow: elide;
-                horizontal-stretch: 1;
-            }
-
             VerticalLayout {
                 alignment: center;
-                quality-btn := ToolBtn {
-                    text: "Quality: " + root.quality-names[root.quality];
+                horizontal-stretch: 0;
+                zoom-group := Rectangle {
+                    horizontal-stretch: 0;
+                    height: 30px;
+                    border-radius: 8px;
+                    background: root.zoomed ? Theme.accent-soft : Theme.panel;
+                    HorizontalLayout {
+                        ZoomPart {
+                            width: root.narrow ? 28px : 30px;
+                            commands: Glyph.minus;
+                            label: "Zoom out";
+                            ink: root.zoom-ink;
+                            clicked => {
+                                root.step-zoom(-1, screen.width / 2, screen.height / 2);
+                            }
+                        }
+
+                        ZoomPart {
+                            min-width: root.narrow ? 40px : 58px;
+                            text: root.zoom-names[root.zoom];
+                            label: "Zoom: " + root.zoom-names[root.zoom];
+                            menu: !root.narrow;
+                            ink: root.zoom-ink;
+                            clicked => {
+                                zoom-menu.show();
+                            }
+                        }
+
+                        ZoomPart {
+                            width: root.narrow ? 28px : 30px;
+                            commands: Glyph.plus;
+                            label: "Zoom in";
+                            ink: root.zoom-ink;
+                            clicked => {
+                                root.step-zoom(1, screen.width / 2, screen.height / 2);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !root.narrow: VerticalLayout {
+                alignment: center;
+                ToolBtn {
+                    commands: Glyph.tune;
+                    text: root.quality-names[root.quality];
+                    label: "Quality: " + root.quality-names[root.quality];
                     menu: true;
-                    on: true;
                     clicked => {
-                        root.menu-open = true;
-                        root.places-changed();
                         quality-menu.show();
                     }
                 }
             }
 
-            VerticalLayout {
-                alignment: center;
-                fit-btn := ToolBtn {
-                    text: root.fit-names[root.fit];
-                    menu: true;
-                    clicked => {
-                        root.menu-open = true;
-                        root.places-changed();
-                        fit-menu.show();
-                    }
-                }
-            }
-
-            VerticalLayout {
-                alignment: center;
-                ToolBtn {
-                    text: "View only";
-                    commands: Glyph.eye;
-                    on: root.view-only;
-                    clicked => {
-                        root.view-only = !root.view-only;
-                        root.view-only-changed();
-                    }
-                }
-            }
-
-            VerticalLayout {
+            if !root.narrow: VerticalLayout {
                 alignment: center;
                 ToolBtn {
                     commands: Glyph.pin;
                     label: "Keep on top";
+                    flat: true;
                     on: root.keep-on-top;
                     clicked => {
                         root.keep-on-top = !root.keep-on-top;
+                    }
+                }
+            }
+
+            if root.narrow: VerticalLayout {
+                alignment: center;
+                ToolBtn {
+                    commands: Glyph.more;
+                    filled: true;
+                    label: "More: quality, keep on top";
+                    clicked => {
+                        quality-menu.show();
                     }
                 }
             }
@@ -3607,146 +4132,175 @@ export component WatchWindow inherits Window {
                 ToolBtn {
                     commands: root.full-screen ? Glyph.shrink : Glyph.expand;
                     label: root.full-screen ? "Exit full screen" : "Full screen";
+                    flat: true;
                     clicked => {
                         root.full-screen = !root.full-screen;
                     }
                 }
             }
         }
+    }
 
-        quality-menu := PopupWindow {
-            x: quality-btn.absolute-position.x - root.absolute-position.x + quality-btn.width - 272px;
-            y: 44px;
-            width: 272px;
-            close-policy: PopupClosePolicy.close-on-click-outside;
-            Rectangle {
-                background: Theme.panel;
-                border-radius: 12px;
-                drop-shadow-blur: 24px;
-                drop-shadow-color: #00000080;
-                drop-shadow-offset-y: 8px;
-            }
-
-            VerticalLayout {
-                padding: 8px;
-                spacing: 2px;
-                MenuHeading {
-                    text: "Picture";
-                }
-
-                for name[i] in root.quality-names: MenuChoice {
-                    text: name;
-                    detail: ["Follows the Wi-Fi, pointer first", "Best for text and code", "Good picture, less Wi-Fi", "For video and fast motion"][i];
-                    chosen: root.quality == i;
-                    clicked => {
-                        root.quality = i;
-                        root.quality-changed();
-                    }
-                }
-                MenuHeading {
-                    text: "Frame rate";
-                }
-
-                HorizontalLayout {
-                    padding-left: 6px;
-                    padding-right: 6px;
-                    spacing: 6px;
-                    for rate in [15, 30, 60]: Rectangle {
-                        height: 28px;
-                        border-radius: 7px;
-                        background: root.fps == rate ? Theme.accent : Theme.tile;
-                        accessible-role: button;
-                        accessible-label: rate + " pictures a second";
-                        Text {
-                            text: rate;
-                            color: root.fps == rate ? Theme.on-accent : Theme.fg;
-                            font-size: 12px;
-                            font-weight: root.fps == rate ? 600 : 400;
-                        }
-
-                        TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => {
-                                root.fps = rate;
-                                root.quality-changed();
-                            }
-                        }
-                    }
-                }
-
-                MenuHeading {
-                    text: "Show";
-                }
-
-                HorizontalLayout {
-                    padding-left: 10px;
-                    padding-right: 6px;
-                    padding-top: 4px;
-                    padding-bottom: 4px;
-                    Text {
-                        text: "Its own pointer";
-                        color: Theme.fg;
-                        font-size: 13px;
-                        vertical-alignment: center;
-                        horizontal-stretch: 1;
-                    }
-
-                    Switch {
-                        on: root.show-pointer;
-                        toggled(on) => {
-                            root.show-pointer = on;
-                            root.quality-changed();
-                        }
-                    }
-                }
-
-                HorizontalLayout {
-                    padding-left: 10px;
-                    padding-right: 6px;
-                    padding-top: 4px;
-                    padding-bottom: 4px;
-                    Text {
-                        text: "Speed and frame rate";
-                        color: Theme.fg;
-                        font-size: 13px;
-                        vertical-alignment: center;
-                        horizontal-stretch: 1;
-                    }
-
-                    Switch {
-                        on: root.show-stats;
-                        toggled(on) => {
-                            root.show-stats = on;
-                        }
-                    }
-                }
-            }
+    // Under the quality button, or the ⋯ button in a narrow window. Their
+    // right edges are where the fixed-size buttons right of them leave them.
+    quality-menu := PopupWindow {
+        x: max(8px, (root.narrow ? root.width - 44px : root.width - 84px) - self.width);
+        y: root.bar-height + 4px;
+        width: 272px;
+        close-policy: PopupClosePolicy.close-on-click-outside;
+        Rectangle {
+            background: Theme.panel;
+            border-radius: 12px;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #00000080;
+            drop-shadow-offset-y: 8px;
         }
 
-        fit-menu := PopupWindow {
-            x: fit-btn.absolute-position.x - root.absolute-position.x;
-            y: 44px;
-            width: 200px;
-            Rectangle {
-                background: Theme.panel;
-                border-radius: 12px;
-                drop-shadow-blur: 24px;
-                drop-shadow-color: #00000080;
-                drop-shadow-offset-y: 8px;
+        QualityMenuBody {
+            names: root.quality-names;
+            quality <=> root.quality;
+            fps <=> root.fps;
+            show-pointer <=> root.show-pointer;
+            show-stats <=> root.show-stats;
+            keep-on-top <=> root.keep-on-top;
+            with-keep-on-top: root.narrow;
+            changed => {
+                root.quality-changed();
+            }
+        }
+    }
+
+    zoom-menu := PopupWindow {
+        x: max(8px, zoom-group.absolute-position.x - root.absolute-position.x + zoom-group.width + 15px - self.width);
+        y: root.bar-height + 4px;
+        width: 264px;
+        close-policy: PopupClosePolicy.close-on-click-outside;
+        Rectangle {
+            background: Theme.panel;
+            border-radius: 12px;
+            drop-shadow-blur: 40px;
+            drop-shadow-color: #00000080;
+            drop-shadow-offset-y: 16px;
+        }
+
+        VerticalLayout {
+            padding: 8px;
+            spacing: 2px;
+            MenuChoice {
+                text: "Fit";
+                detail: "The whole screen in the window";
+                chosen: root.zoom == 0;
+                clicked => {
+                    root.zoom-to(0, screen.width / 2, screen.height / 2);
+                    zoom-menu.close();
+                }
             }
 
-            VerticalLayout {
-                padding: 8px;
-                spacing: 2px;
-                for name[i] in root.fit-names: MenuChoice {
-                    text: name;
-                    detail: ["The whole screen, in the window", "One pixel to one pixel", "No bars; edges may be cut"][i];
-                    chosen: root.fit == i;
-                    clicked => {
-                        root.fit = i;
-                        root.menu-open = false;
-                        root.places-changed();
+            MenuChoice {
+                text: "Actual size";
+                detail: "One pixel for one pixel";
+                chosen: root.zoom == 1;
+                clicked => {
+                    root.zoom-to(1, screen.width / 2, screen.height / 2);
+                    zoom-menu.close();
+                }
+            }
+
+            HorizontalLayout {
+                padding-left: 6px;
+                padding-right: 6px;
+                padding-top: 6px;
+                padding-bottom: 4px;
+                spacing: 6px;
+                for level in [2, 3, 4, 5]: Rectangle {
+                    height: 28px;
+                    border-radius: 7px;
+                    background: root.zoom == level ? Theme.accent : step-touch.has-hover ? Theme.tile.brighter(0.15) : Theme.tile;
+                    accessible-role: button;
+                    accessible-label: root.zoom-names[level];
+                    Text {
+                        text: root.zoom-names[level];
+                        color: root.zoom == level ? Theme.on-accent : Theme.fg;
+                        font-size: 12px;
+                        font-weight: root.zoom == level ? 600 : 400;
                     }
+
+                    step-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.zoom-to(level, screen.width / 2, screen.height / 2);
+                            zoom-menu.close();
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                height: 4px;
+            }
+
+            Rectangle {
+                border-radius: 8px;
+                background: follow-touch.has-hover ? Theme.tile : transparent;
+                accessible-role: checkbox;
+                accessible-checkable: true;
+                accessible-checked: root.follow;
+                accessible-label: "Follow its pointer";
+                accessible-action-default => {
+                    root.follow = !root.follow;
+                    root.zoom-changed();
+                }
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    padding-top: 8px;
+                    padding-bottom: 8px;
+                    spacing: 12px;
+                    VerticalLayout {
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+                        Text {
+                            text: "Follow its pointer";
+                            color: Theme.fg;
+                            font-size: 13px;
+                            font-weight: 500;
+                        }
+
+                        Text {
+                            text: "The zoomed part moves with " + root.computer + "'s pointer, so no mouse is needed here";
+                            color: Theme.muted;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        CheckMark {
+                            on: root.follow;
+                        }
+                    }
+                }
+
+                follow-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.follow = !root.follow;
+                        root.zoom-changed();
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                padding-top: 6px;
+                padding-bottom: 4px;
+                Text {
+                    text: "Or drag the picture to look around. Ctrl and scroll, or pinch, to zoom.";
+                    color: Theme.muted;
+                    font-size: 11px;
+                    wrap: word-wrap;
                 }
             }
         }

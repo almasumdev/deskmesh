@@ -1,6 +1,7 @@
 use std::error::Error;
 use std::process::ExitCode;
 
+mod aspect;
 mod cliptest;
 mod gui;
 mod kvmtest;
@@ -17,7 +18,6 @@ mod single_instance;
 mod spike;
 mod tray;
 mod updates;
-mod view_input;
 mod viewers;
 mod watch;
 mod watchtest;

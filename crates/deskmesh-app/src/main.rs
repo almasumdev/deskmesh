@@ -18,7 +18,6 @@ mod single_instance;
 mod spike;
 mod tray;
 mod updates;
-mod view_input;
 mod viewers;
 mod watch;
 mod watchtest;

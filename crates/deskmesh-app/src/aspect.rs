@@ -60,8 +60,6 @@ thread_local! {
 /// shape; a `width` or `height` of 0 lets the window take any shape again.
 ///
 /// The window has to be shown already: before that there's nothing to set.
-// Called by the Watch window once viewers.rs sizes it to the picture.
-#[allow(dead_code)]
 pub fn lock_aspect(window: &slint::Window, width: u32, height: u32, bar: f32) {
     let Some(native) = winit_window(window) else {
         return;
@@ -83,7 +81,8 @@ pub fn lock_aspect(window: &slint::Window, width: u32, height: u32, bar: f32) {
 /// The window's size in logical pixels for showing a `picture` under a `bar`,
 /// `width` wide if that fits in `max` and smaller if it doesn't. A picture of
 /// unknown size is taken to be 16:9.
-// Used by the Watch window once viewers.rs sizes it to the picture.
+// viewers.rs sizes the window with its own shaped_size; kept for the tests
+// of the shape math until the two are folded together.
 #[allow(dead_code)]
 pub fn fit_size(picture: (u32, u32), bar: f32, max: (f32, f32), width: f32) -> (f32, f32) {
     let (pw, ph) = if picture.0 == 0 || picture.1 == 0 {

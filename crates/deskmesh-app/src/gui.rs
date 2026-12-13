@@ -2381,23 +2381,14 @@ pub fn run(hidden: bool) -> Result<()> {
         let refresh = Arc::clone(&refresh);
         let weak = window.as_weak();
         let hub = crate::viewers::start(node.clone(), shared.info.screens.clone());
+        // Watch windows here are view only: sharing is never told where their
+        // pictures are, and they send no input of their own. The pointer gets
+        // to a watched computer the usual way, over the edge of a screen.
         if let Some(kvm) = &shared.kvm {
-            crate::viewers::use_sharing(kvm.views_setter());
-            // A computer watching one of this one's windows can move the
-            // pointer into it.
+            // Older versions watching this computer can still move the
+            // pointer into one of its windows, as before.
             kvm.set_window_frame(deskmesh_watch::window_frame);
             hub.tell_watched_to(Box::new(kvm.watched_setter()));
-        }
-        // Where sharing can't follow the pointer here, Watch windows send
-        // what happens over their pictures themselves.
-        crate::viewers::use_window_input(crate::view_input::wanted(
-            shared.kvm.is_some(),
-            deskmesh_platform::reports_only_edge_arrivals(),
-            std::env::var_os("DESKMESH_WINDOW_INPUT").is_some(),
-        ));
-        {
-            let state = shared.state();
-            crate::viewers::set_input_options(state.swap_ctrl_cmd, state.reverse_scroll);
         }
         runtime.spawn(async move {
             while let Some(event) = out.recv().await {
@@ -2978,12 +2969,7 @@ fn connect_callbacks(
             let mut settings = Settings::load();
             settings.reverse_scroll = on;
             let _ = settings.save();
-            let swap = {
-                let mut state = shared.state();
-                state.reverse_scroll = on;
-                state.swap_ctrl_cmd
-            };
-            crate::viewers::set_input_options(swap, on);
+            shared.state().reverse_scroll = on;
             if let Some(kvm) = &shared.kvm {
                 kvm.set_reverse_scroll(on);
             }
@@ -3265,12 +3251,7 @@ fn connect_callbacks(
             let mut settings = Settings::load();
             settings.swap_ctrl_cmd = on;
             let _ = settings.save();
-            let reverse = {
-                let mut state = shared.state();
-                state.swap_ctrl_cmd = on;
-                state.reverse_scroll
-            };
-            crate::viewers::set_input_options(on, reverse);
+            shared.state().swap_ctrl_cmd = on;
             if let Some(kvm) = &shared.kvm {
                 kvm.set_swap_ctrl_cmd(on);
             }
@@ -3973,7 +3954,19 @@ pub fn snapshot(dir: &str) -> Result<()> {
     let mut card = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(pw, ph);
     for (i, px) in card.make_mut_slice().iter_mut().enumerate() {
         let (x, y) = (i as u32 % pw, i as u32 / pw);
-        *px = if x < 90 {
+        // The other computer's pointer, as it draws it into the picture.
+        let (ax, ay) = (x as f32 - 998.0, y as f32 - 290.0);
+        let arrow = (0.0..34.0).contains(&ay) && ax >= 0.0 && ax <= ay * 0.62;
+        let edge = arrow && (ax < 2.5 || ax > ay * 0.62 - 2.5 || ay > 31.0);
+        *px = if edge {
+            slint::Rgb8Pixel { r: 0, g: 0, b: 0 }
+        } else if arrow {
+            slint::Rgb8Pixel {
+                r: 255,
+                g: 255,
+                b: 255,
+            }
+        } else if x < 90 {
             slint::Rgb8Pixel {
                 r: 44,
                 g: 44,
@@ -4024,7 +4017,50 @@ pub fn snapshot(dir: &str) -> Result<()> {
             height,
         )?;
     }
-    println!("Wrote {} images to {dir}", screens.len() * 2 + 4);
+
+    // The same, as the design shows it: fitted with the first-open hint,
+    // zoomed to 200% with the zoom menu open, and narrow while resized.
+    watch.set_scheme(2);
+    watch.set_place("Screen 1".into());
+    watch.set_stat_delay("18 ms".into());
+    watch.set_stat_rate("3.1 Mb/s".into());
+    watch.set_shape_note("Keeps Office PC's 16:9 shape".into());
+    let states = [
+        ("watch-fit", 1000.0, 602.0),
+        ("watch-zoom", 1000.0, 602.0),
+        ("watch-narrow", 520.0, 333.0),
+    ];
+    for (name, w, h) in states {
+        let (width, height) = ((w * scale) as u32, (h * scale) as u32);
+        surface.set_size(slint::PhysicalSize::new(width, height));
+        watch.set_hint(name == "watch-fit");
+        watch.set_resizing(name == "watch-narrow");
+        let zoomed = name == "watch-zoom";
+        watch.set_zoom(if zoomed { 4 } else { 0 });
+        watch.set_view_cx(0.46);
+        watch.set_view_cy(0.38);
+        watch.set_pointer_known(zoomed);
+        watch.set_pointer_x(0.52);
+        watch.set_pointer_y(0.27);
+        if zoomed {
+            watch.invoke_open_zoom_menu();
+        }
+        let mut pixels = vec![slint::Rgb8Pixel::default(); (width * height) as usize];
+        for _ in 0..4 {
+            slint::platform::update_timers_and_animations();
+            surface.request_redraw();
+            surface.draw_if_needed(|renderer| {
+                renderer.render(&mut pixels, width as usize);
+            });
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        watch.invoke_close_menus();
+        write_png(&format!("{dir}/{name}.png"), &pixels, width, height)?;
+    }
+    println!(
+        "Wrote {} images to {dir}",
+        screens.len() * 2 + 4 + states.len()
+    );
     Ok(())
 }
 

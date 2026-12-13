@@ -1,22 +1,22 @@
 //! The windows showing other computers' screens and windows, on the window
 //! thread.
+//!
+//! They are only to look at. The pointer and keyboard over one stay with this
+//! computer: keyboard and mouse sharing isn't told where the pictures are, and
+//! the windows send nothing of what happens over them. The way to a watched
+//! computer is over the edge of a screen, as always.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use deskmesh_core::{Os, Rect, Shown, ViewArea};
 use deskmesh_net::{DeviceId, Node};
-use deskmesh_proto::{Button, Screen, Session, WatchQuality};
-use slint::winit_030::winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
-use slint::winit_030::winit::platform::scancode::PhysicalKeyExtScancode;
-use slint::winit_030::{EventResult, WinitWindowAccessor};
+use deskmesh_proto::{Screen, WatchQuality};
+use slint::winit_030::WinitWindowAccessor;
 use slint::{CloseRequestResponse, ComponentHandle, Image};
 
 use crate::gui::WatchWindow;
-use crate::view_input::{self, Frame, Options, Picture, WindowInput};
 use crate::watch::{Target, ViewerUpdate, WatchHub};
 
 static HUB: OnceLock<Arc<WatchHub>> = OnceLock::new();
@@ -25,21 +25,30 @@ static HUB: OnceLock<Arc<WatchHub>> = OnceLock::new();
 const AUTO_START_KBPS: u32 = 6000;
 const AUTO_KBPS: (u32, u32) = (1500, 10_000);
 
-/// How often the pictures' places are checked. A window can be moved or
-/// resized at any time, and the pointer has to go into the picture where it is.
-const VIEWS_CHECK: Duration = Duration::from_millis(100);
+/// The bar above the picture, in logical pixels, outside full screen.
+const BAR: f32 = 40.0;
+/// How wide a window opens, the narrowest it gets, and how much of the screen
+/// it may take when it takes the picture's shape.
+const OPEN_WIDTH: f32 = 1040.0;
+const MIN_WIDTH: f32 = 480.0;
+const MOST_OF_SCREEN: f32 = 0.8;
 
-/// Pointer positions from a window that sends input itself go out at most
-/// this often, the same pace as sharing's movement.
-const POINTER_PACE: Duration = Duration::from_millis(8);
-/// Logical pixels of smooth scrolling that make one wheel notch, as Slint
-/// counts them.
-const PIXELS_PER_NOTCH: f64 = 60.0;
-
-/// Watch windows send input themselves: see [`crate::view_input`].
-static WINDOW_INPUT: AtomicBool = AtomicBool::new(false);
-static SWAP_CTRL_CMD: AtomicBool = AtomicBool::new(false);
-static REVERSE_SCROLL: AtomicBool = AtomicBool::new(false);
+/// How often the open windows are looked after: while one follows the
+/// pointer, and otherwise.
+const TICK_BUSY: Duration = Duration::from_millis(16);
+const TICK_IDLE: Duration = Duration::from_millis(100);
+/// How long the hint shows when the first window of a run opens.
+const HINT_FOR: Duration = Duration::from_secs(6);
+/// How long the size shows after the user last resized a window.
+const SIZE_NOTE_FOR: Duration = Duration::from_secs(1);
+/// Resizes this soon after the window was sized here aren't the user's.
+const OWN_RESIZE: Duration = Duration::from_millis(500);
+/// Following moves the picture once the pointer is this close to an edge of
+/// the part shown, as a share of that part.
+const FOLLOW_MARGIN: f64 = 0.15;
+/// Each look moves the picture this share of the rest of the way, so it
+/// eases in rather than jumps.
+const FOLLOW_EASE: f64 = 0.18;
 
 struct Viewer {
     window: WatchWindow,
@@ -48,25 +57,30 @@ struct Viewer {
     target: Target,
     /// What Auto quality is asking for now.
     auto_kbps: u32,
-    /// What the window sent itself and holds on the other computer.
-    input: WindowInput,
-    /// A pointer position waiting for its turn, and when the last one went.
-    pending: Option<Session>,
-    last_pointer: Instant,
-    send_pending: slint::Timer,
+    /// The picture's size in pixels, once one came.
+    picture: Option<(u32, u32)>,
+    follow: Follow,
+    hint_until: Option<Instant>,
+    resized_at: Option<Instant>,
+    own_resize_until: Instant,
 }
 
-/// Where keyboard and mouse sharing hears where the pictures are.
-struct Sharing {
-    tell: Box<dyn Fn(Vec<ViewArea>)>,
-    /// What it was told last, so it is only told about changes.
-    told: Vec<ViewArea>,
-    _check: slint::Timer,
+/// Keeping the other computer's pointer in view while zoomed in.
+#[derive(Default)]
+struct Follow {
+    /// Where the middle of the part shown is easing to, across and down.
+    goal: (Option<f64>, Option<f64>),
+    /// Set by a drag: following waits until the pointer moves from where it
+    /// was then (or turns up, if it wasn't known).
+    paused: Option<Option<(f64, f64)>>,
 }
 
 thread_local! {
     static WINDOWS: RefCell<HashMap<u32, Viewer>> = RefCell::new(HashMap::new());
-    static SHARING: RefCell<Option<Sharing>> = const { RefCell::new(None) };
+    static TICK: slint::Timer = slint::Timer::default();
+    static TICK_FAST: Cell<bool> = const { Cell::new(false) };
+    /// Whether the first-open hint was shown in this run.
+    static HINTED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Starts Watch for this computer: being watched, and watching others.
@@ -84,139 +98,6 @@ pub fn start(node: Node, screens: Vec<Screen>) -> Arc<WatchHub> {
 
 pub fn hub() -> Option<&'static Arc<WatchHub>> {
     HUB.get()
-}
-
-/// Lets the pointer go into the pictures: keyboard and mouse sharing is told
-/// where each one is, and hands control to the computer shown when the pointer
-/// moves onto it. Call it on the window thread.
-pub fn use_sharing(tell: impl Fn(Vec<ViewArea>) + 'static) {
-    let check = slint::Timer::default();
-    check.start(slint::TimerMode::Repeated, VIEWS_CHECK, tell_sharing);
-    SHARING.with(|s| {
-        *s.borrow_mut() = Some(Sharing {
-            tell: Box::new(tell),
-            told: Vec::new(),
-            _check: check,
-        });
-    });
-}
-
-/// Tells sharing where the pictures are now, if that changed.
-fn tell_sharing() {
-    let mut views: Vec<ViewArea> = WINDOWS.with(|w| {
-        w.borrow()
-            .iter()
-            .filter_map(|(watch, viewer)| view_area(*watch, viewer))
-            .collect()
-    });
-    views.sort_by_key(|v| v.id);
-    SHARING.with(|s| {
-        if let Some(sharing) = s.borrow_mut().as_mut()
-            && sharing.told != views
-        {
-            sharing.told = views.clone();
-            (sharing.tell)(views);
-        }
-    });
-}
-
-/// Where a window's picture is on this computer's desktop, if the pointer
-/// may go into it: there's a picture, view only is off, and the window shows.
-/// A single window takes the pointer only from a version that knows how to
-/// put it into that window.
-fn view_area(watch: u32, viewer: &Viewer) -> Option<ViewArea> {
-    // The window takes the pointer itself instead.
-    if WINDOW_INPUT.load(Ordering::Relaxed) {
-        return None;
-    }
-    let window = &viewer.window;
-    let shown = window.window().is_visible() && !window.window().is_minimized();
-    if window.get_view_only() || !window.get_has_picture() || !shown {
-        return None;
-    }
-    let hub = hub()?;
-    if !hub.is_live(watch) {
-        return None;
-    }
-    let shows = match viewer.target {
-        Target::Screen(screen) => Shown::Screen(screen),
-        Target::Window(id) if hub.can_point_into_windows(&viewer.peer) => Shown::Window(id),
-        Target::Window(_) => return None,
-    };
-    let (origin, system_scale, id) = window
-        .window()
-        .with_winit_window(|w| {
-            let origin = w.inner_position().ok()?;
-            Some((
-                (f64::from(origin.x), f64::from(origin.y)),
-                w.scale_factor(),
-                window_id(w),
-            ))
-        })
-        .flatten()?;
-    let scale = f64::from(window.window().scale_factor());
-    // A Mac's desktop is in points, which Slint's lengths are too; elsewhere
-    // it is in physical pixels.
-    let rect = |x: f32, y: f32, width: f32, height: f32| {
-        let (x, y, width, height) = (
-            f64::from(x),
-            f64::from(y),
-            f64::from(width),
-            f64::from(height),
-        );
-        if cfg!(target_os = "macos") {
-            let system_scale = system_scale.max(0.5);
-            Rect {
-                x: origin.0 / system_scale + x,
-                y: origin.1 / system_scale + y,
-                width,
-                height,
-            }
-        } else {
-            Rect {
-                x: origin.0 + x * scale,
-                y: origin.1 + y * scale,
-                width: width * scale,
-                height: height * scale,
-            }
-        }
-    };
-    let area = rect(
-        window.get_area_x(),
-        window.get_area_y(),
-        window.get_area_width(),
-        window.get_area_height(),
-    );
-    if area.width < 1.0 || area.height < 1.0 {
-        return None;
-    }
-    Some(ViewArea {
-        id: watch,
-        peer: viewer.peer,
-        shows,
-        area,
-        picture: rect(
-            window.get_pic_x(),
-            window.get_pic_y(),
-            window.get_pic_width(),
-            window.get_pic_height(),
-        ),
-        window: id,
-    })
-}
-
-/// The id the system gives a window, as `deskmesh_platform::window_at` names
-/// the window in front.
-fn window_id(window: &slint::winit_030::winit::window::Window) -> Option<u64> {
-    use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    match window.window_handle().ok()?.as_raw() {
-        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as usize as u64),
-        #[cfg(target_os = "macos")]
-        RawWindowHandle::AppKit(handle) => {
-            deskmesh_platform::window_number(handle.ns_view.as_ptr())
-        }
-        _ => None,
-    }
 }
 
 /// Whether a window shows `peer` now.
@@ -301,16 +182,6 @@ pub fn watch_main_screen(peer: DeviceId, name: &str, screens: &[Screen]) {
 /// Stops watching `target` on `peer` and closes its window.
 pub fn stop(peer: DeviceId, target: Target) {
     let Some(hub) = hub() else { return };
-    let watches: Vec<u32> = WINDOWS.with(|w| {
-        w.borrow()
-            .iter()
-            .filter(|(_, v)| v.peer == peer && v.target == target)
-            .map(|(watch, _)| *watch)
-            .collect()
-    });
-    for watch in watches {
-        release_window_input(watch);
-    }
     let closed: Vec<Viewer> = WINDOWS.with(|w| {
         let mut windows = w.borrow_mut();
         let watches: Vec<u32> = windows
@@ -329,7 +200,17 @@ pub fn stop(peer: DeviceId, target: Target) {
     for viewer in closed {
         let _ = viewer.window.hide();
     }
-    tell_sharing();
+}
+
+/// Runs `f` on the viewer for `watch`, unless it's gone or busy.
+fn with_viewer(watch: u32, f: impl FnOnce(&mut Viewer)) {
+    WINDOWS.with(|w| {
+        if let Ok(mut windows) = w.try_borrow_mut()
+            && let Some(viewer) = windows.get_mut(&watch)
+        {
+            f(viewer);
+        }
+    });
 }
 
 fn open_window(
@@ -347,36 +228,54 @@ fn open_window(
     {
         let hub = Arc::clone(hub);
         window.on_quality_changed(move || {
-            WINDOWS.with(|w| {
-                if let Some(v) = w.borrow().get(&watch) {
-                    hub.set_quality(watch, quality_of(&v.window, v.auto_kbps));
-                }
+            with_viewer(watch, |v| {
+                hub.set_quality(watch, quality_of(&v.window, v.auto_kbps));
             });
         });
     }
-    // Turning view only on, or opening a menu over the picture, has to keep
-    // the pointer here at once, rather than at the next check.
-    window.on_view_only_changed(move || {
-        release_window_input(watch);
-        tell_sharing();
+    window.on_dragged(move || {
+        with_viewer(watch, |v| {
+            let window = &v.window;
+            let pointer = window
+                .get_pointer_known()
+                .then(|| (window.get_pointer_x().into(), window.get_pointer_y().into()));
+            v.follow = Follow {
+                goal: (None, None),
+                paused: Some(pointer),
+            };
+        });
     });
-    window.on_places_changed(move || {
-        release_window_input(watch);
-        tell_sharing();
+    window.on_zoom_changed(move || {
+        with_viewer(watch, |v| v.follow.goal = (None, None));
+        keep_ticking(true);
     });
-    window
-        .window()
-        .on_winit_window_event(move |window, event| on_window_event(watch, window, event));
+    window.on_resized(move || {
+        with_viewer(watch, |v| {
+            let now = Instant::now();
+            if now < v.own_resize_until || v.window.window().is_fullscreen() {
+                return;
+            }
+            v.resized_at = Some(now);
+            v.window.set_resizing(true);
+        });
+    });
+    window.on_full_screen_changed(move || {
+        with_viewer(watch, |v| {
+            v.own_resize_until = Instant::now() + OWN_RESIZE;
+            v.resized_at = None;
+            v.window.set_resizing(false);
+            if let Some(size) = v.picture {
+                lock_shape(&v.window, size);
+            }
+        });
+    });
     {
         let hub = Arc::clone(hub);
         window.window().on_close_requested(move || {
-            // Before it stops, while the other computer still hears this window.
-            release_window_input(watch);
             hub.stop(watch);
             // Dropped once this callback has returned.
             let _ = slint::invoke_from_event_loop(move || {
                 WINDOWS.with(|w| w.borrow_mut().remove(&watch));
-                tell_sharing();
             });
             CloseRequestResponse::HideWindow
         });
@@ -391,13 +290,15 @@ fn open_window(
                 peer,
                 target,
                 auto_kbps: AUTO_START_KBPS,
-                input: WindowInput::new(watch),
-                pending: None,
-                last_pointer: Instant::now(),
-                send_pending: slint::Timer::default(),
+                picture: None,
+                follow: Follow::default(),
+                hint_until: None,
+                resized_at: None,
+                own_resize_until: Instant::now() + OWN_RESIZE,
             },
         );
     });
+    keep_ticking(false);
     Ok(())
 }
 
@@ -407,13 +308,29 @@ fn on_update(watch: u32, update: ViewerUpdate) {
         let Some(viewer) = windows.get_mut(&watch) else {
             return;
         };
-        let window = &viewer.window;
         match update {
             ViewerUpdate::Picture(buffer) => {
-                window.set_picture(Image::from_rgb8(buffer));
+                let size = (buffer.width(), buffer.height());
+                viewer.window.set_picture(Image::from_rgb8(buffer));
+                if viewer.picture != Some(size) {
+                    let first = viewer.picture.is_none();
+                    viewer.picture = Some(size);
+                    viewer.window.set_shape_note(
+                        shape_note(&viewer.window.get_computer(), viewer.target, size).into(),
+                    );
+                    if first && take_shape(&viewer.window, size) {
+                        viewer.own_resize_until = Instant::now() + OWN_RESIZE;
+                    }
+                    lock_shape(&viewer.window, size);
+                }
+                let window = &viewer.window;
                 if !window.get_has_picture() {
                     window.set_has_picture(true);
                     window.set_message("".into());
+                    if !HINTED.replace(true) {
+                        window.set_hint(true);
+                        viewer.hint_until = Some(Instant::now() + HINT_FOR);
+                    }
                 }
             }
             ViewerUpdate::Stats {
@@ -421,6 +338,7 @@ fn on_update(watch: u32, update: ViewerUpdate) {
                 kbps,
                 round_trip,
             } => {
+                let window = &viewer.window;
                 window.set_stat_delay(format!("{} ms", round_trip.as_millis().max(1)).into());
                 window.set_stat_fps(format!("{fps:.0} fps").into());
                 window.set_stat_rate(format!("{:.1} Mb/s", kbps as f32 / 1000.0).into());
@@ -434,231 +352,225 @@ fn on_update(watch: u32, update: ViewerUpdate) {
                 }
             }
             ViewerUpdate::Ended(reason) => {
-                window.set_message(format!("Watching ended. {reason}").into());
+                viewer
+                    .window
+                    .set_message(format!("Watching ended. {reason}").into());
             }
         }
     });
 }
 
-/// Turns on Watch windows sending input themselves. Call it on the window
-/// thread, before any window opens.
-pub fn use_window_input(on: bool) {
-    WINDOW_INPUT.store(on, Ordering::Relaxed);
-}
-
-/// Sharing's settings that apply to input sent from Watch windows too.
-pub fn set_input_options(swap_ctrl_cmd: bool, reverse_scroll: bool) {
-    SWAP_CTRL_CMD.store(swap_ctrl_cmd, Ordering::Relaxed);
-    REVERSE_SCROLL.store(reverse_scroll, Ordering::Relaxed);
-}
-
-fn input_options() -> Options {
-    Options {
-        swap_ctrl_cmd: SWAP_CTRL_CMD.load(Ordering::Relaxed),
-        reverse_scroll: REVERSE_SCROLL.load(Ordering::Relaxed),
-    }
-}
-
-/// Where the watched screen is drawn in a window, and the part that takes
-/// the pointer, in the window's logical pixels.
-fn picture_of(window: &WatchWindow) -> Picture {
-    let frame = |x: f32, y: f32, width: f32, height: f32| Frame {
-        x: f64::from(x),
-        y: f64::from(y),
-        width: f64::from(width),
-        height: f64::from(height),
-    };
-    Picture {
-        drawn: frame(
-            window.get_pic_x(),
-            window.get_pic_y(),
-            window.get_pic_width(),
-            window.get_pic_height(),
-        ),
-        area: frame(
-            window.get_area_x(),
-            window.get_area_y(),
-            window.get_area_width(),
-            window.get_area_height(),
-        ),
-    }
-}
-
-/// Whether a window sends what happens over it to the computer it shows now:
-/// a screen's picture, or a single window's from a version that can find
-/// where that window is.
-fn takes_input(watch: u32, viewer: &Viewer, hub: &WatchHub) -> bool {
-    let window = &viewer.window;
-    let target_ok = match viewer.target {
-        Target::Screen(_) => true,
-        Target::Window(_) => hub.can_point_into_windows(&viewer.peer),
-    };
-    target_ok
-        && WINDOW_INPUT.load(Ordering::Relaxed)
-        && !window.get_view_only()
-        && !window.get_menu_open()
-        && window.get_has_picture()
-        && hub.is_live(watch)
-        && hub.takes_view_input(watch)
-}
-
-fn to_button(button: MouseButton) -> Option<Button> {
-    match button {
-        MouseButton::Left => Some(Button::Left),
-        MouseButton::Right => Some(Button::Right),
-        MouseButton::Middle => Some(Button::Middle),
-        MouseButton::Back => Some(Button::Back),
-        MouseButton::Forward => Some(Button::Forward),
-        MouseButton::Other(_) => None,
-    }
-}
-
-/// Lets go of everything a window holds on the computer it shows.
-fn release_window_input(watch: u32) {
-    let out = WINDOWS.with(|w| {
-        let Ok(mut windows) = w.try_borrow_mut() else {
-            return Vec::new();
-        };
-        let Some(viewer) = windows.get_mut(&watch) else {
-            return Vec::new();
-        };
-        viewer.pending = None;
-        viewer.send_pending.stop();
-        viewer.input.release_all()
-    });
-    send_all(out);
-}
-
-fn send_all(messages: Vec<Session>) {
-    if let Some(hub) = hub() {
-        for msg in messages {
-            hub.send_view_input(msg);
-        }
-    }
-}
-
-/// Sends the pointer position that waited for its turn.
-fn send_pending_pointer(watch: u32) {
-    let out = WINDOWS.with(|w| {
-        let Ok(mut windows) = w.try_borrow_mut() else {
-            return None;
-        };
-        let viewer = windows.get_mut(&watch)?;
-        let msg = viewer.pending.take()?;
-        viewer.last_pointer = Instant::now();
-        Some(msg)
-    });
-    send_all(out.into_iter().collect());
-}
-
-/// What the window system tells a Watch window, before Slint hears it. A
-/// window that sends input itself passes what happens over its picture to the
-/// computer shown. Keys it sends go no further here; everything else does.
-fn on_window_event(watch: u32, window: &slint::Window, event: &WindowEvent) -> EventResult {
-    if !WINDOW_INPUT.load(Ordering::Relaxed) {
-        return EventResult::Propagate;
-    }
-    let Some(hub) = hub() else {
-        return EventResult::Propagate;
-    };
-    let mut out = Vec::new();
-    let mut taken = false;
-    WINDOWS.with(|w| {
-        let Ok(mut windows) = w.try_borrow_mut() else {
-            return;
-        };
-        let Some(viewer) = windows.get_mut(&watch) else {
-            return;
-        };
-        if !takes_input(watch, viewer, hub) {
-            viewer.pending = None;
-            if viewer.input.holds_anything() {
-                out = viewer.input.release_all();
-            }
-            return;
-        }
-        let scale = f64::from(window.scale_factor()).max(0.1);
-        match event {
-            WindowEvent::CursorMoved { position, .. } => {
-                let point = (position.x / scale, position.y / scale);
-                let picture = picture_of(&viewer.window);
-                let Some(msg) = viewer.input.pointer(&picture, point) else {
-                    return;
-                };
-                let since = viewer.last_pointer.elapsed();
-                if since >= POINTER_PACE {
-                    viewer.pending = None;
-                    viewer.last_pointer = Instant::now();
-                    out.push(msg);
-                } else {
-                    viewer.pending = Some(msg);
-                    if !viewer.send_pending.running() {
-                        viewer.send_pending.start(
-                            slint::TimerMode::SingleShot,
-                            POINTER_PACE - since,
-                            move || send_pending_pointer(watch),
-                        );
-                    }
-                }
-            }
-            WindowEvent::CursorLeft { .. } => viewer.input.pointer_left(),
-            WindowEvent::MouseInput { state, button, .. } => {
-                // A click lands where the pointer went last.
-                out.extend(viewer.pending.take());
-                if let Some(button) = to_button(*button) {
-                    out.extend(viewer.input.button(button, *state == ElementState::Pressed));
-                }
-            }
-            WindowEvent::MouseWheel { delta, .. } => {
-                // The window system's positive x moves the content right, which
-                // is scrolling left.
-                let (dx, dy) = match *delta {
-                    MouseScrollDelta::LineDelta(x, y) => (-f64::from(x), f64::from(y)),
-                    MouseScrollDelta::PixelDelta(p) => (
-                        -p.x / scale / PIXELS_PER_NOTCH,
-                        p.y / scale / PIXELS_PER_NOTCH,
-                    ),
-                };
-                out.extend(viewer.pending.take());
-                out.extend(viewer.input.scroll(dx, dy, input_options()));
-            }
-            WindowEvent::KeyboardInput {
-                event,
-                is_synthetic: false,
-                ..
-            } => {
-                let here = Os::from_name(deskmesh_platform::os_name());
-                let usage = event
-                    .physical_key
-                    .to_scancode()
-                    .and_then(|code| view_input::hid_from_scancode(here, code));
-                if let Some(usage) = usage {
-                    let there = hub.peer_os(watch);
-                    let pressed = event.state == ElementState::Pressed;
-                    out.extend(viewer.pending.take());
-                    if let Some(msg) =
-                        viewer
-                            .input
-                            .key(usage, pressed, (here, there), input_options())
-                    {
-                        out.push(msg);
-                        taken = true;
-                    }
-                }
-            }
-            // Keys let go elsewhere would never be heard of here.
-            WindowEvent::Focused(false) | WindowEvent::CloseRequested | WindowEvent::Destroyed => {
-                viewer.pending = None;
-                out = viewer.input.release_all();
-            }
-            _ => {}
-        }
-    });
-    send_all(out);
-    if taken {
-        EventResult::PreventDefault
+/// Tells the system to keep the window in the picture's shape, with the bar
+/// above it outside full screen.
+fn lock_shape(window: &WatchWindow, (width, height): (u32, u32)) {
+    let bar = if window.window().is_fullscreen() {
+        0.0
     } else {
-        EventResult::Propagate
+        BAR
+    };
+    crate::aspect::lock_aspect(window.window(), width, height, bar);
+}
+
+/// Gives the window the picture's shape at its width, when the first picture
+/// comes. Whether it was resized.
+fn take_shape(window: &WatchWindow, picture: (u32, u32)) -> bool {
+    let w = window.window();
+    if w.is_fullscreen() || w.is_maximized() || picture.0 == 0 || picture.1 == 0 {
+        return false;
+    }
+    let now = w.size().to_logical(w.scale_factor());
+    let screen = w
+        .with_winit_window(|w| {
+            w.current_monitor().map(|m| {
+                let size = m.size().to_logical::<f32>(m.scale_factor());
+                (size.width, size.height)
+            })
+        })
+        .flatten();
+    let (width, height) = shaped_size(now.width, picture, screen);
+    w.set_size(slint::LogicalSize::new(width, height));
+    true
+}
+
+/// The window size, in logical pixels, that gives the picture its own shape
+/// at `width`, kept to most of the screen.
+fn shaped_size(width: f32, (pw, ph): (u32, u32), screen: Option<(f32, f32)>) -> (f32, f32) {
+    let aspect = ph as f32 / pw.max(1) as f32;
+    let mut width = if width >= MIN_WIDTH {
+        width
+    } else {
+        OPEN_WIDTH
+    };
+    if let Some((screen_width, screen_height)) = screen {
+        width = width.min(screen_width * MOST_OF_SCREEN);
+        let most_height = screen_height * MOST_OF_SCREEN;
+        if width * aspect + BAR > most_height {
+            width = (most_height - BAR) / aspect;
+        }
+    }
+    let width = width.max(MIN_WIDTH).round();
+    (width, (width * aspect + BAR).round())
+}
+
+/// A picture's shape as people name it, like "16:9", if it has a usual one.
+fn shape_name((width, height): (u32, u32)) -> Option<String> {
+    const USUAL: [(u32, u32); 8] = [
+        (16, 9),
+        (16, 10),
+        (3, 2),
+        (4, 3),
+        (5, 4),
+        (21, 9),
+        (32, 9),
+        (1, 1),
+    ];
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let ratio = f64::from(width) / f64::from(height);
+    if let Some((a, b)) = USUAL
+        .iter()
+        .find(|(a, b)| (ratio * f64::from(*b) / f64::from(*a) - 1.0).abs() < 0.02)
+    {
+        return Some(format!("{a}:{b}"));
+    }
+    let gcd = {
+        let (mut a, mut b) = (width, height);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    };
+    let (a, b) = (width / gcd, height / gcd);
+    (a <= 21 && b <= 21).then(|| format!("{a}:{b}"))
+}
+
+/// What the window says while it's resized: that it keeps the picture's shape.
+fn shape_note(computer: &str, target: Target, size: (u32, u32)) -> String {
+    let whose = match target {
+        Target::Screen(_) => format!("{computer}'s"),
+        Target::Window(_) => "the window's".to_string(),
+    };
+    match shape_name(size) {
+        Some(shape) => format!("Keeps {whose} {shape} shape"),
+        None => format!("Keeps {whose} shape"),
+    }
+}
+
+/// Keeps the windows looked after: quickly while one is following the
+/// pointer, now and then otherwise, and not at all once none are open.
+fn keep_ticking(fast: bool) {
+    TICK.with(|timer| {
+        if !timer.running() || TICK_FAST.get() != fast {
+            TICK_FAST.set(fast);
+            let every = if fast { TICK_BUSY } else { TICK_IDLE };
+            timer.start(slint::TimerMode::Repeated, every, tick);
+        }
+    });
+}
+
+fn tick() {
+    let now = Instant::now();
+    let (busy, open) = WINDOWS.with(|w| {
+        let Ok(mut windows) = w.try_borrow_mut() else {
+            return (true, true);
+        };
+        let busy = windows.iter_mut().fold(false, |busy, (watch, viewer)| {
+            viewer.look_after(*watch, now) || busy
+        });
+        (busy, !windows.is_empty())
+    });
+    if open {
+        keep_ticking(busy);
+    } else {
+        TICK.with(slint::Timer::stop);
+    }
+}
+
+impl Viewer {
+    /// Hides the hint and the size note when their time is up, and keeps the
+    /// other computer's pointer in view while zoomed in. Whether it's still
+    /// following, and wants looking after again soon.
+    fn look_after(&mut self, watch: u32, now: Instant) -> bool {
+        let window = &self.window;
+        if self.hint_until.is_some_and(|until| now >= until) {
+            self.hint_until = None;
+            window.set_hint(false);
+        }
+        if self
+            .resized_at
+            .is_some_and(|at| now.duration_since(at) >= SIZE_NOTE_FOR)
+        {
+            self.resized_at = None;
+            window.set_resizing(false);
+        }
+        let shown = (
+            f64::from(window.get_visible_w()),
+            f64::from(window.get_visible_h()),
+        );
+        let zoomed = window.get_zoom() != 0 && (shown.0 < 0.999 || shown.1 < 0.999);
+        if !zoomed || !window.get_has_picture() {
+            self.follow.goal = (None, None);
+            return false;
+        }
+        let pointer = hub().and_then(|hub| hub.pointer(watch));
+        window.set_pointer_known(pointer.is_some());
+        if let Some((x, y)) = pointer {
+            window.set_pointer_x(x as f32);
+            window.set_pointer_y(y as f32);
+        }
+        if !window.get_follow() || window.get_dragging() {
+            self.follow.goal = (None, None);
+            return false;
+        }
+        let Some(pointer) = pointer else {
+            return false;
+        };
+        if let Some(at) = self.follow.paused {
+            let moved = at.is_none_or(|(x, y)| {
+                (pointer.0 - x).abs() > 0.001 || (pointer.1 - y).abs() > 0.001
+            });
+            if !moved {
+                return false;
+            }
+            self.follow.paused = None;
+        }
+        let middle = (
+            f64::from(window.get_shown_cx()),
+            f64::from(window.get_shown_cy()),
+        );
+        let (x, goal_x) = follow_step(middle.0, shown.0, pointer.0, self.follow.goal.0);
+        let (y, goal_y) = follow_step(middle.1, shown.1, pointer.1, self.follow.goal.1);
+        self.follow.goal = (goal_x, goal_y);
+        if x != middle.0 {
+            window.set_view_cx(x as f32);
+        }
+        if y != middle.1 {
+            window.set_view_cy(y as f32);
+        }
+        true
+    }
+}
+
+/// One step of following along one side: the new middle of the part shown,
+/// and where it's still easing to. `shown` is how much of the picture shows
+/// and `pointer` where the pointer is, all as fractions of the picture.
+fn follow_step(middle: f64, shown: f64, pointer: f64, goal: Option<f64>) -> (f64, Option<f64>) {
+    if shown >= 0.999 {
+        return (middle, None);
+    }
+    let half = shown / 2.0;
+    let margin = shown * FOLLOW_MARGIN;
+    let near_edge = pointer < middle - half + margin || pointer > middle + half - margin;
+    let goal = if near_edge { Some(pointer) } else { goal };
+    let Some(goal) = goal.map(|g| g.clamp(half, 1.0 - half)) else {
+        return (middle, None);
+    };
+    let next = middle + (goal - middle) * FOLLOW_EASE;
+    if (goal - next).abs() < 0.0005 {
+        (goal, None)
+    } else {
+        (next, Some(goal))
     }
 }
 
@@ -704,5 +616,65 @@ mod tests {
         let two = [screen(false), screen(true)];
         assert_eq!(screen_label(&two, 0), "Screen 1");
         assert_eq!(screen_label(&two, 1), "Screen 2, main");
+    }
+
+    #[test]
+    fn following_waits_until_the_pointer_nears_an_edge_then_eases() {
+        // A quarter of the picture shows, around its middle.
+        assert_eq!(follow_step(0.5, 0.25, 0.5, None), (0.5, None));
+        assert_eq!(follow_step(0.5, 0.25, 0.42, None), (0.5, None));
+        // Close to the right edge of the part shown: it moves part of the way.
+        let (next, goal) = follow_step(0.5, 0.25, 0.61, None);
+        assert_eq!(goal, Some(0.61));
+        assert!(next > 0.5 && next < 0.61, "{next}");
+        // And keeps going once the pointer is back in view.
+        let (later, goal) = follow_step(next, 0.25, 0.61, goal);
+        assert!(later > next && goal.is_some());
+        // Never past where the picture still fills the window.
+        let (mut middle, mut goal) = (0.5, None);
+        for _ in 0..200 {
+            (middle, goal) = follow_step(middle, 0.25, 1.0, goal);
+        }
+        assert_eq!((middle, goal), (0.875, None));
+        // With the whole picture in view there's nothing to follow.
+        assert_eq!(follow_step(0.5, 1.0, 0.99, None), (0.5, None));
+    }
+
+    #[test]
+    fn shapes_have_their_usual_names() {
+        assert_eq!(shape_name((1920, 1080)).as_deref(), Some("16:9"));
+        assert_eq!(shape_name((1366, 768)).as_deref(), Some("16:9"));
+        assert_eq!(shape_name((2560, 1600)).as_deref(), Some("16:10"));
+        assert_eq!(shape_name((3000, 2000)).as_deref(), Some("3:2"));
+        assert_eq!(shape_name((2560, 1080)).as_deref(), Some("21:9"));
+        assert_eq!(shape_name((700, 500)).as_deref(), Some("7:5"));
+        assert_eq!(shape_name((913, 427)), None);
+        assert_eq!(
+            shape_note("Office PC", Target::Screen(0), (1920, 1080)),
+            "Keeps Office PC's 16:9 shape"
+        );
+        assert_eq!(
+            shape_note("Office PC", Target::Window(7), (913, 427)),
+            "Keeps the window's shape"
+        );
+    }
+
+    #[test]
+    fn a_window_takes_the_pictures_shape_within_most_of_the_screen() {
+        assert_eq!(shaped_size(1040.0, (1920, 1080), None), (1040.0, 625.0));
+        assert_eq!(
+            shaped_size(1040.0, (1920, 1080), Some((1280.0, 800.0))),
+            (1024.0, 616.0)
+        );
+        // A square picture is held to most of the screen's height.
+        assert_eq!(
+            shaped_size(1040.0, (1200, 1200), Some((1920.0, 1080.0))),
+            (824.0, 864.0)
+        );
+        // But the window never gets narrower than it can.
+        assert_eq!(
+            shaped_size(1040.0, (600, 1200), Some((1920.0, 1080.0))),
+            (480.0, 1000.0)
+        );
     }
 }

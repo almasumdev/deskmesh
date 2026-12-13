@@ -273,6 +273,7 @@ pub fn download(
         .arg("-o")
         .arg(&path)
         .arg(&download.url)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -325,7 +326,9 @@ pub fn install(file: &Path, cancel: &Cancel) -> Result<AfterInstall, String> {
     #[cfg(windows)]
     {
         // Setup asks Windows for permission itself, then ends this app, so usually
-        // this never gets to see it finish.
+        // this never gets to see it finish. The standard handles are set here because
+        // the ones this app inherited can be invalid when the installer started it,
+        // and spawning with them fails with "The request is not supported" (os error 50).
         let child = Command::new(file)
             .args([
                 "/VERYSILENT",
@@ -333,6 +336,9 @@ pub fn install(file: &Path, cancel: &Cancel) -> Result<AfterInstall, String> {
                 "/NORESTART",
                 "/SELFUPDATE=1",
             ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("couldn't start the installer: {e}"))?;
         if cancel.run(child, || {})? {
@@ -352,6 +358,7 @@ pub fn install(file: &Path, cancel: &Cancel) -> Result<AfterInstall, String> {
         }
         let child = command
             .arg(file)
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()

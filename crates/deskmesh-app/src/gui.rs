@@ -623,7 +623,12 @@ fn open_in_system(target: &str) -> std::io::Result<std::process::Child> {
     } else {
         "xdg-open"
     };
-    std::process::Command::new(opener).arg(target).spawn()
+    std::process::Command::new(opener)
+        .arg(target)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
 }
 
 /// Looks for a newer version now and then, for as long as the app runs.
@@ -1777,6 +1782,9 @@ fn restart_when_permitted(shared: Arc<Shared>) {
             }
             let granted = std::process::Command::new(&exe)
                 .arg("permissions-check")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
                 .status()
                 .is_ok_and(|status| status.success());
             if granted {
@@ -2642,7 +2650,11 @@ pub fn run(hidden: bool) -> Result<()> {
     ran?;
     if shared.state().relaunch {
         single_instance::stop_answering();
-        std::process::Command::new(app_starter()?).spawn()?;
+        std::process::Command::new(app_starter()?)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
     }
     Ok(())
 }

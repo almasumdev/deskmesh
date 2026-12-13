@@ -466,7 +466,17 @@ impl WatchHub {
             .open_video(id, watch)
             .await
             .map_err(|e| format!("Couldn't open a connection for the pictures: {e}"))?;
-        let mut replies = out.replies().ok_or("no replies")?;
+        let mut reply_stream = out.replies().ok_or("no replies")?;
+        // Read whole replies on their own: a read cut short when a picture
+        // goes out first would lose half a message and misread the rest.
+        let (reply_tx, mut replies) = mpsc::channel::<VideoDown>(64);
+        let reader = tokio::spawn(async move {
+            while let Ok(reply) = reply_stream.next().await {
+                if reply_tx.send(reply).await.is_err() {
+                    break;
+                }
+            }
+        });
         let window = match target {
             CaptureTarget::Window(id) => Some(id),
             CaptureTarget::Screen { .. } => None,
@@ -486,10 +496,17 @@ impl WatchHub {
 
         let (frames, mut encoded) = mpsc::channel::<Result<VideoFrame, String>>(1);
         let encoder_pump = Arc::clone(&pump);
-        let encoder = std::thread::Builder::new()
+        let encoder = match std::thread::Builder::new()
             .name("watch-encoder".into())
             .spawn(move || encode_pictures(&encoder_pump, &frames))
-            .map_err(|e| e.to_string())?;
+        {
+            Ok(encoder) => encoder,
+            Err(e) => {
+                pointer_stop.store(true, Ordering::Relaxed);
+                reader.abort();
+                return Err(e.to_string());
+            }
+        };
 
         // Where the system says why pictures stopped coming, or a watched
         // window is gone (its capture just goes quiet on macOS and Windows),
@@ -513,27 +530,34 @@ impl WatchHub {
                     Some(Err(e)) => break Err(e),
                     None => break Ok(()),
                 },
-                reply = replies.next() => match reply {
-                    Ok(VideoDown::Got { frame }) => pump.got(frame),
-                    Ok(VideoDown::Keyframe) => pump.keyframe.store(true, Ordering::Relaxed),
-                    Ok(VideoDown::Quality(new)) => {
+                reply = replies.recv() => match reply {
+                    Some(VideoDown::Got { frame }) => pump.got(frame),
+                    Some(VideoDown::Keyframe) => pump.keyframe.store(true, Ordering::Relaxed),
+                    Some(VideoDown::Quality(new)) => {
                         let old = pump.set_quality(new);
                         let looks_different = (old.max_width, old.max_height, old.fps, old.show_pointer)
                             != (new.max_width, new.max_height, new.fps, new.show_pointer);
                         if looks_different {
                             drop(capture.take());
-                            capture = Some(start_capture(target, scale, new, &pump).await?);
+                            match start_capture(target, scale, new, &pump).await {
+                                Ok(started) => capture = Some(started),
+                                Err(e) => break Err(e),
+                            }
                         }
                     }
                     // The watcher closed the window or went away.
-                    Err(_) => break Ok(()),
+                    None => break Ok(()),
                 },
                 () = stop.notified() => break Ok(()),
             }
         };
         pointer_stop.store(true, Ordering::Relaxed);
+        reader.abort();
         drop(capture);
         pump.stop();
+        // An encoder waiting to hand over a picture is let go, or it would
+        // wait for ever and the join below with it.
+        drop(encoded);
         out.close();
         let _ = tokio::task::spawn_blocking(move || encoder.join()).await;
         result

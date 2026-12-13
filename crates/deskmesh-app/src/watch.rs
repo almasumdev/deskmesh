@@ -41,6 +41,8 @@ const LONGEST_TITLE: usize = 200;
 const IN_FLIGHT: u32 = 2;
 /// How often the watcher hears how it's going.
 const STATS_EVERY: Duration = Duration::from_secs(1);
+/// How often a capture is asked whether it ended by itself.
+const CHECK_ENDED_EVERY: Duration = Duration::from_millis(500);
 
 /// What a window showing another computer's screen hears.
 pub enum ViewerUpdate {
@@ -338,8 +340,17 @@ impl WatchHub {
             .spawn(move || encode_pictures(&encoder_pump, &frames))
             .map_err(|e| e.to_string())?;
 
+        // Where the system says why pictures stopped coming, as when the
+        // window closed, the watcher is told rather than left looking at the
+        // last one.
+        let mut check = tokio::time::interval(CHECK_ENDED_EVERY);
         let result = loop {
             tokio::select! {
+                _ = check.tick() => {
+                    if let Some(reason) = capture.as_ref().and_then(Capture::ended) {
+                        break Err(reason);
+                    }
+                }
                 frame = encoded.recv() => match frame {
                     Some(Ok(frame)) => if let Err(e) = out.send(&frame).await {
                         break Err(format!("The pictures stopped: {e}"));

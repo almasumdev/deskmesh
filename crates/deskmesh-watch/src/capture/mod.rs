@@ -13,6 +13,8 @@ use win as imp;
 mod linux;
 #[cfg(target_os = "linux")]
 use linux as imp;
+#[cfg(target_os = "linux")]
+pub use linux::{PICK_WINDOW, window_frame};
 
 use crate::Picture;
 #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
@@ -80,6 +82,20 @@ impl Capture {
             ))
         }
     }
+
+    /// Why the pictures stopped by themselves, as when the window closed;
+    /// `None` while they may still come. Where the system doesn't say, the
+    /// pictures only stop.
+    pub fn ended(&self) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        {
+            self._inner.ended()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
 }
 
 // Nothing to stop where capturing isn't possible yet; this keeps dropping a
@@ -97,7 +113,11 @@ pub fn list_windows() -> crate::Result<Vec<ShareableWindow>> {
     {
         Ok(offered_windows(imp::candidates()?, std::process::id()))
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(target_os = "linux")]
+    {
+        linux::list_windows()
+    }
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
     {
         Ok(Vec::new())
     }
@@ -141,7 +161,10 @@ pub fn has_permission() -> bool {
 }
 
 /// A window as the system describes it, before deciding whether to offer it.
-#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", windows, target_os = "linux")),
+    allow(dead_code)
+)]
 #[derive(Debug, Clone)]
 pub(crate) struct Candidate {
     pub window: ShareableWindow,
@@ -158,7 +181,10 @@ const SMALLEST_WINDOW: u32 = 50;
 
 /// The candidates worth offering: seen, ordinary, a real size, named, and not
 /// DeskMesh's own (watching the window that shows the watching goes in circles).
-#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", windows, target_os = "linux")),
+    allow(dead_code)
+)]
 pub(crate) fn offered_windows(
     candidates: Vec<Candidate>,
     own_process: u32,

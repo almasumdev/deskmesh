@@ -1191,6 +1191,7 @@ dependencies = [
  "png 0.18.1",
  "ring",
  "serde",
+ "serde_json",
  "slint",
  "slint-build",
  "tokio",

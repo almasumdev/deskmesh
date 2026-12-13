@@ -290,6 +290,67 @@ pub enum Session {
         y: f32,
         shown: bool,
     },
+    /// Asker → runner: give `prompt` to Claude Code on the runner, in the
+    /// way `target` says, and answer with [`Session::AgentAnswer`] of the
+    /// same `ask`. Refused unless the runner's person turned this on. Added
+    /// in protocol 15; only sent to computers that know it.
+    AgentAsk {
+        ask: u64,
+        prompt: String,
+        target: AgentTarget,
+    },
+    /// Runner → asker: how [`Session::AgentAsk`] `ask` went.
+    AgentAnswer {
+        ask: u64,
+        outcome: AgentOutcome,
+    },
+    /// Asker → runner: which Claude Code conversations the runner has, newest
+    /// first, answered with [`Session::AgentSessions`].
+    AgentSessionsRequest {
+        ask: u64,
+    },
+    /// Runner → asker: the conversations, or why not.
+    AgentSessions {
+        ask: u64,
+        sessions: Result<Vec<AgentSession>, String>,
+    },
+}
+
+/// Where on the runner a prompt goes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AgentTarget {
+    /// A new conversation, in `folder` or else the runner's own choice.
+    New { folder: Option<String> },
+    /// More of conversation `session`, which nothing else may be using.
+    Continue { session: String },
+    /// A copy of conversation `session`, with all of its history, leaving
+    /// the conversation itself as it is (it may be open in a window).
+    Copy { session: String },
+}
+
+/// What came of a prompt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AgentOutcome {
+    /// Claude's answer, and the conversation it is in, for more of it.
+    Answered {
+        text: String,
+        session: String,
+        failed: bool,
+    },
+    /// It didn't get to Claude, with why in words for a person.
+    Refused { reason: String },
+}
+
+/// One Claude Code conversation on the runner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSession {
+    pub id: String,
+    /// The folder it works in.
+    pub folder: String,
+    /// The start of its first prompt, to tell it by.
+    pub title: String,
+    /// Seconds since 1970 when it last changed.
+    pub changed: u64,
 }
 
 /// A window that can be watched, as [`Session::WatchList`] gives it.

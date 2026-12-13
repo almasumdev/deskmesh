@@ -16,17 +16,29 @@ Use computers to see which are connected, claude_sessions to see the conversatio
 a prompt and get the answer back. The other Claude has the same tools, so it can ask back. Write prompts that stand \
 on their own: the other Claude sees only what you send, plus its conversation if you continue one.";
 
+/// Versions of the protocol this server speaks; the newest first.
+const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+
+type Out = std::sync::Arc<std::sync::Mutex<std::io::Stdout>>;
+
+fn send(out: &Out, value: &Value) -> std::io::Result<()> {
+    let mut out = out
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    write(&mut *out, value)
+}
+
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout();
+    let stdout: Out = std::sync::Arc::new(std::sync::Mutex::new(std::io::stdout()));
     for line in stdin.lock().lines() {
         let line = line?;
         if line.trim().is_empty() {
             continue;
         }
         let Ok(message) = serde_json::from_str::<Value>(&line) else {
-            write(
-                &mut stdout,
+            send(
+                &stdout,
                 &json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "parse error"}}),
             )?;
             continue;
@@ -35,23 +47,38 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         let Some(id) = message.get("id").cloned() else {
             continue;
         };
+        // A tool call can wait a long time, so each goes on its own: asks to
+        // two computers run side by side, and pings still get answered.
+        if message["method"] == "tools/call" {
+            let stdout = std::sync::Arc::clone(&stdout);
+            std::thread::spawn(move || {
+                let answer =
+                    json!({"jsonrpc": "2.0", "id": id, "result": call(&message["params"])});
+                let _ = send(&stdout, &answer);
+            });
+            continue;
+        }
+        let asked = message["params"]["protocolVersion"].as_str().unwrap_or("");
+        let version = PROTOCOL_VERSIONS
+            .iter()
+            .find(|v| **v == asked)
+            .unwrap_or(&PROTOCOL_VERSIONS[0]);
         let reply = match message["method"].as_str().unwrap_or("") {
             "initialize" => Ok(json!({
-                "protocolVersion": message["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
+                "protocolVersion": version,
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": "deskmesh", "version": env!("CARGO_PKG_VERSION") },
                 "instructions": INSTRUCTIONS,
             })),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": tools() })),
-            "tools/call" => Ok(call(&message["params"])),
             other => Err(json!({"code": -32601, "message": format!("no method {other}")})),
         };
         let answer = match reply {
             Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
             Err(error) => json!({"jsonrpc": "2.0", "id": id, "error": error}),
         };
-        write(&mut stdout, &answer)?;
+        send(&stdout, &answer)?;
     }
     Ok(())
 }

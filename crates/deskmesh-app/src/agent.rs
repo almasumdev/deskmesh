@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -40,6 +40,18 @@ const SESSIONS_LISTED: usize = 30;
 /// How long the asking side waits for a list of conversations.
 const SESSIONS_WAIT: Duration = Duration::from_secs(15);
 pub const BRIDGE_FILE: &str = "agent-bridge.json";
+/// The longest prompt sent: a message bigger than the network takes would
+/// drop the whole connection.
+const LONGEST_PROMPT: usize = 900 * 1024;
+/// How many prompts from other computers run here at once.
+const RUNS_AT_ONCE: usize = 3;
+/// How long an ask or a job nobody collects is kept.
+const KEEP_FOR: Duration = Duration::from_secs(2 * 60 * 60);
+/// How long a computer that dropped has to come back before what was asked
+/// of it counts as lost. A Wi-Fi blip reconnects well within this.
+const BACK_WITHIN: Duration = Duration::from_secs(90);
+/// Set at quit: running prompts stop.
+static QUITTING: AtomicBool = AtomicBool::new(false);
 const SETTINGS_FILE: &str = "agent.toml";
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -83,6 +95,9 @@ impl AgentSettings {
     }
 }
 
+/// An ask sent from here: who to, since when, and where the reply goes.
+type Waiting = (DeviceId, Instant, oneshot::Sender<Reply>);
+
 enum Reply {
     Answer(AgentOutcome),
     Sessions(Result<Vec<AgentSession>, String>),
@@ -92,12 +107,15 @@ pub struct AgentHub {
     node: Node,
     next: AtomicU64,
     /// Asks sent from here, by number: who to and where the reply goes.
-    waiting: Mutex<HashMap<u64, (DeviceId, oneshot::Sender<Reply>)>>,
+    waiting: Mutex<HashMap<u64, Waiting>>,
     /// Asks whose caller stopped waiting before the answer came; a later
     /// `result` picks them up.
-    jobs: Mutex<HashMap<u64, oneshot::Receiver<Reply>>>,
+    jobs: Mutex<HashMap<u64, (Instant, oneshot::Receiver<Reply>)>>,
     /// Conversations a prompt from another computer is running in here.
     busy: Mutex<Vec<String>>,
+    running: AtomicUsize,
+    /// Where `agent-bridge.json` goes.
+    bridge_dir: PathBuf,
     /// Tests: settings used in place of `agent.toml`.
     #[cfg(test)]
     test_settings: Mutex<Option<AgentSettings>>,
@@ -106,12 +124,25 @@ pub struct AgentHub {
 /// Starts listening for `deskmesh mcp` on this computer. Call inside the
 /// runtime.
 pub fn start(node: Node) -> Arc<AgentHub> {
+    start_in(node, deskmesh_net::config_dir())
+}
+
+/// At quit: stops prompts running here and removes the bridge file, so
+/// nothing else can pose as this app on its old port.
+pub fn stop_all() {
+    QUITTING.store(true, Ordering::SeqCst);
+    let _ = std::fs::remove_file(deskmesh_net::config_dir().join(BRIDGE_FILE));
+}
+
+fn start_in(node: Node, bridge_dir: PathBuf) -> Arc<AgentHub> {
     let hub = Arc::new(AgentHub {
         node,
         next: AtomicU64::new(seed()),
         waiting: Mutex::new(HashMap::new()),
         jobs: Mutex::new(HashMap::new()),
         busy: Mutex::new(Vec::new()),
+        running: AtomicUsize::new(0),
+        bridge_dir,
         #[cfg(test)]
         test_settings: Mutex::new(None),
     });
@@ -126,12 +157,14 @@ pub fn start(node: Node) -> Arc<AgentHub> {
 
 /// Ask numbers start somewhere new each run, so an answer to an ask from
 /// before a restart can't be taken for a new one.
+/// Kept under 2^53, as Claude Code reads numbers as JavaScript does and a
+/// bigger job number would come back changed.
 fn seed() -> u64 {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
+        .map(|d| d.subsec_nanos() ^ (d.as_secs() as u32))
         .unwrap_or(1);
-    nanos << 8
+    u64::from(nanos) << 16
 }
 
 impl AgentHub {
@@ -150,7 +183,12 @@ impl AgentHub {
                 let hub = Arc::clone(self);
                 tokio::spawn(async move {
                     let outcome = hub.run_here(id, prompt, target).await;
-                    hub.node.send(&id, Session::AgentAnswer { ask, outcome });
+                    // A computer that dropped for a moment still gets it.
+                    let given_up = Instant::now() + BACK_WITHIN;
+                    let answer = Session::AgentAnswer { ask, outcome };
+                    while !hub.node.send(&id, answer.clone()) && Instant::now() < given_up {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
                 });
                 None
             }
@@ -185,8 +223,14 @@ impl AgentHub {
                 None
             }
             NodeEvent::Disconnected { id, name, reason } => {
-                // Whatever was asked of it won't be answered now.
-                lock(&self.waiting).retain(|_, (to, _)| *to != id);
+                // Whatever was asked of it won't be answered if it stays away.
+                let hub = Arc::clone(self);
+                tokio::spawn(async move {
+                    tokio::time::sleep(BACK_WITHIN).await;
+                    if !hub.node.is_connected(&id) {
+                        lock(&hub.waiting).retain(|_, (to, _, _)| *to != id);
+                    }
+                });
                 Some(NodeEvent::Disconnected { id, name, reason })
             }
             other => Some(other),
@@ -203,8 +247,8 @@ impl AgentHub {
 
     fn reply(&self, from: DeviceId, ask: u64, reply: Reply) {
         let mut waiting = lock(&self.waiting);
-        if waiting.get(&ask).is_some_and(|(to, _)| *to == from)
-            && let Some((_, tx)) = waiting.remove(&ask)
+        if waiting.get(&ask).is_some_and(|(to, _, _)| *to == from)
+            && let Some((_, _, tx)) = waiting.remove(&ask)
         {
             let _ = tx.send(reply);
         }
@@ -217,7 +261,12 @@ impl AgentHub {
     ) -> (u64, oneshot::Receiver<Reply>) {
         let ask = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        lock(&self.waiting).insert(ask, (to, tx));
+        // Asks and jobs nobody came back for go after a while.
+        lock(&self.jobs).retain(|_, (since, _)| since.elapsed() < KEEP_FOR);
+        let mut waiting = lock(&self.waiting);
+        waiting.retain(|_, (_, since, _)| since.elapsed() < KEEP_FOR);
+        waiting.insert(ask, (to, Instant::now(), tx));
+        drop(waiting);
         if !self.node.send(&to, msg(ask)) {
             lock(&self.waiting).remove(&ask);
         }
@@ -234,6 +283,19 @@ impl AgentHub {
         if !settings.enabled {
             return refuse(NOT_ON);
         }
+        if let AgentTarget::Continue { session } | AgentTarget::Copy { session } = &target
+            && !is_session_id(session)
+        {
+            return refuse("That isn't a conversation id.");
+        }
+        let _slot = match RunSlot::take(&self.running) {
+            Some(slot) => slot,
+            None => {
+                return refuse(
+                    "This computer is already answering as many prompts as it takes at once. Try again shortly.",
+                );
+            }
+        };
         let Some(claude) = find_claude(settings.claude.as_deref()) else {
             return refuse(
                 "Claude Code isn't installed here, or DeskMesh can't find it. Put its path in agent.toml as claude = \"…\".",
@@ -305,8 +367,8 @@ impl AgentHub {
     async fn serve_bridge(self: Arc<Self>) -> std::io::Result<()> {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
         let port = listener.local_addr()?.port();
-        let key = new_key();
-        write_bridge_file(port, &key)?;
+        let key = new_key()?;
+        write_bridge_file(&self.bridge_dir, port, &key)?;
         loop {
             let (stream, _) = listener.accept().await?;
             let hub = Arc::clone(&self);
@@ -443,6 +505,13 @@ impl AgentHub {
     async fn ask(&self, request: &Value, wait: Duration) -> Result<Value, String> {
         let to = self.pick(request)?;
         let prompt = request["prompt"].as_str().unwrap_or("").to_string();
+        if prompt.len() > LONGEST_PROMPT {
+            return Err(format!(
+                "The prompt is {} KB; at most {} KB goes over. Put the rest in a file on that computer and name it.",
+                prompt.len() / 1024,
+                LONGEST_PROMPT / 1024
+            ));
+        }
         if prompt.trim().is_empty() {
             return Err("The prompt is empty.".into());
         }
@@ -466,7 +535,7 @@ impl AgentHub {
 
     async fn result(&self, request: &Value, wait: Duration) -> Result<Value, String> {
         let job = request["job"].as_u64().ok_or("Say which job.")?;
-        let rx = lock(&self.jobs)
+        let (_, rx) = lock(&self.jobs)
             .remove(&job)
             .ok_or("No such job: it may have been collected already.")?;
         self.wait_for(job, rx, wait).await
@@ -488,7 +557,7 @@ impl AgentHub {
             Ok(Ok(Reply::Sessions(_))) => Err("an unexpected answer".into()),
             Ok(Err(_)) => Err(GONE.into()),
             Err(_) => {
-                lock(&self.jobs).insert(ask, rx);
+                lock(&self.jobs).insert(ask, (Instant::now(), rx));
                 Ok(json!({ "still_running": true, "job": ask }))
             }
         }
@@ -498,16 +567,47 @@ impl AgentHub {
 const NOT_ON: &str = "That computer doesn't take prompts. On it, run: deskmesh agent on";
 const GONE: &str = "The other computer disconnected before it answered.";
 
-fn new_key() -> String {
-    let mut bytes = [0u8; 24];
-    let rng = ring::rand::SystemRandom::new();
-    let _ = ring::rand::SecureRandom::fill(&rng, &mut bytes);
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+/// Holds one of the [`RUNS_AT_ONCE`] places while a prompt runs.
+struct RunSlot<'a>(&'a AtomicUsize);
+
+impl<'a> RunSlot<'a> {
+    fn take(running: &'a AtomicUsize) -> Option<Self> {
+        running
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < RUNS_AT_ONCE).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Self(running))
+    }
 }
 
-fn write_bridge_file(port: u16, key: &str) -> std::io::Result<()> {
-    let dir = deskmesh_net::config_dir();
-    std::fs::create_dir_all(&dir)?;
+impl Drop for RunSlot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A Claude Code conversation id, as it names its files: letters, digits and
+/// dashes, never starting with one, so it can't pass for an option or a path.
+fn is_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 100
+        && !id.starts_with('-')
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn new_key() -> std::io::Result<String> {
+    let mut bytes = [0u8; 24];
+    let rng = ring::rand::SystemRandom::new();
+    ring::rand::SecureRandom::fill(&rng, &mut bytes)
+        .map_err(|_| std::io::Error::other("no random numbers"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn write_bridge_file(dir: &Path, port: u16, key: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
     let path = dir.join(BRIDGE_FILE);
     let text = json!({ "port": port, "key": key }).to_string();
     let mut options = std::fs::OpenOptions::new();
@@ -550,13 +650,28 @@ pub fn find_claude(set: Option<&str>) -> Option<PathBuf> {
     } else {
         "claude"
     };
+    // On Windows, npm installs it as claude.cmd.
+    let names: &[&str] = if cfg!(windows) {
+        &[exe, "claude.cmd"]
+    } else {
+        &[exe]
+    };
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path) {
-            let candidate = dir.join(exe);
-            if candidate.is_file() {
-                return Some(candidate);
+            for name in names {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
             }
         }
+    }
+    if cfg!(windows)
+        && let Some(npm) =
+            std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("npm/claude.cmd"))
+        && npm.is_file()
+    {
+        return Some(npm);
     }
     let home = home()?;
     for candidate in [
@@ -632,10 +747,10 @@ fn run_claude(
     match target {
         AgentTarget::New { .. } => {}
         AgentTarget::Continue { session } => {
-            command.args(["--resume", session]);
+            command.arg(format!("--resume={session}"));
         }
         AgentTarget::Copy { session } => {
-            command.args(["--resume", session, "--fork-session"]);
+            command.args([format!("--resume={session}"), "--fork-session".into()]);
         }
     }
     if let Some(folder) = folder {
@@ -648,6 +763,11 @@ fn run_claude(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -690,9 +810,8 @@ fn run_claude(
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
-            Ok(None) if started.elapsed() > RUN_FOR_AT_MOST => {
-                let _ = child.kill();
-                let _ = child.wait();
+            Ok(None) if started.elapsed() > RUN_FOR_AT_MOST || QUITTING.load(Ordering::SeqCst) => {
+                stop_tree(&mut child);
                 break None;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(200)),
@@ -703,10 +822,43 @@ fn run_claude(
     let stderr = err.join().unwrap_or_default();
     if status.is_none() {
         return AgentOutcome::Refused {
-            reason: "Claude Code ran for an hour without finishing, so it was stopped.".into(),
+            reason: if QUITTING.load(Ordering::SeqCst) {
+                "DeskMesh on that computer was quit while Claude was answering.".into()
+            } else {
+                "Claude Code ran for an hour without finishing, so it was stopped.".into()
+            },
         };
     }
     answer_from(&stdout, &stderr)
+}
+
+/// Stops Claude and whatever it started.
+fn stop_tree(child: &mut std::process::Child) {
+    let pid = child.id().to_string();
+    #[cfg(unix)]
+    {
+        // It leads its own process group, started so below.
+        let _ = Command::new("kill")
+            .args(["-TERM", &format!("-{pid}")])
+            .status();
+        std::thread::sleep(Duration::from_millis(500));
+        let _ = Command::new("kill")
+            .args(["-KILL", &format!("-{pid}")])
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Claude Code's JSON result, or why there isn't one.
@@ -787,6 +939,9 @@ pub fn list_sessions(at_most: usize) -> Result<Vec<AgentSession>, String> {
 
 /// The folder a conversation works in.
 fn session_folder(session: &str) -> Option<PathBuf> {
+    if !is_session_id(session) {
+        return None;
+    }
     let projects = claude_dir()?.join("projects");
     for dir in std::fs::read_dir(projects).ok()?.flatten() {
         let path = dir.path().join(format!("{session}.jsonl"));
@@ -846,8 +1001,6 @@ mod tests {
     /// its prompt hub. The bridge file goes to a test folder.
     async fn two(root: &Path) -> (Arc<AgentHub>, Arc<AgentHub>, String) {
         use deskmesh_net::{NodeConfig, Peer, PeerPermissions};
-        // SAFETY: only these tests set it, before any thread reads it.
-        unsafe { std::env::set_var("DESKMESH_CONFIG_DIR", root.join("bridge")) };
         let start = |name: &str| {
             let (node, mut events) = Node::start(NodeConfig {
                 dir: root.join(name),
@@ -861,7 +1014,7 @@ mod tests {
                 discovery: false,
             })
             .expect("node");
-            let hub = start(node);
+            let hub = start_in(node, root.join("bridge"));
             let feed = Arc::clone(&hub);
             tokio::spawn(async move {
                 while let Some(event) = events.recv().await {
@@ -962,7 +1115,20 @@ mod tests {
             .bridge_request(&json!({"op": "ask", "computer": runner, "prompt": "more", "mode": "copy", "session": "s-42"}))
             .await;
         let text = more["answer"].as_str().unwrap_or_default();
-        assert!(text.contains("--resume s-42 --fork-session"), "{more}");
+        assert!(text.contains("--resume=s-42 --fork-session"), "{more}");
+        let bad = a
+            .bridge_request(&json!({"op": "ask", "computer": runner, "prompt": "x", "mode": "continue", "session": "--settings={}"}))
+            .await;
+        assert_eq!(bad["error"], "That isn't a conversation id.", "{bad}");
+        let big = a
+            .bridge_request(
+                &json!({"op": "ask", "computer": runner, "prompt": "x".repeat(LONGEST_PROMPT + 1)}),
+            )
+            .await;
+        assert!(
+            big["error"].as_str().unwrap_or("").contains("at most"),
+            "{big}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -993,6 +1159,27 @@ mod tests {
             .await;
         assert_eq!(later["answer"], "late", "{later}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_plain_ids_name_a_conversation() {
+        assert!(is_session_id("b81a2e2c-e4b5-4bc4-a6f4-a4964edbb9e9"));
+        for bad in [
+            "",
+            "--dangerously-skip-permissions",
+            "-x",
+            "../../etc",
+            "a b",
+            "a/b",
+            "a\\b",
+        ] {
+            assert!(!is_session_id(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn job_numbers_survive_javascript() {
+        assert!(seed() < (1u64 << 53));
     }
 
     #[test]

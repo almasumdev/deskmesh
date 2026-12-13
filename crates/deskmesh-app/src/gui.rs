@@ -2644,6 +2644,9 @@ pub fn run(hidden: bool) -> Result<()> {
     slint::Timer::single_shot(Duration::ZERO, deskmesh_platform::stop_raw_keyboard_input);
     // Whatever ends the loop, the other computers still get their goodbye.
     let ran = slint::run_event_loop_until_quit();
+    // Prompts running for other computers stop, rather than keep the app
+    // alive unseen.
+    crate::agent::stop_all();
 
     if !said_goodbye.swap(true, std::sync::atomic::Ordering::SeqCst) {
         if let Some(kvm) = &shared.kvm {

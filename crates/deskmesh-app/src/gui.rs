@@ -485,7 +485,10 @@ fn watch_cards(
                 id: id.to_hex(),
                 name: device.name.clone(),
                 os: device.os.clone(),
-                asks: device.os == "Linux",
+                // A Linux computer that lists windows (X11, or a Wayland
+                // desktop that lets one be picked) gets the usual card; one
+                // that lists none, as before 0.1.25, only asks.
+                asks: device.os == "Linux" && listed.as_ref().is_none_or(Vec::is_empty),
                 screens,
                 windows,
                 windows_note: match &listed {
@@ -4116,6 +4119,32 @@ mod tests {
         assert!(linux.asks, "Linux's desktop asks there");
         assert_eq!(linux.windows_note, "Looking for windows…");
         assert_eq!(app_tint("Mail"), app_tint("Mail"), "same app, same color");
+    }
+
+    #[test]
+    fn a_linux_computer_that_lists_windows_shows_them() {
+        let linux = DeviceId::of_certificate(b"Dev Box");
+        let devices = [(
+            linux,
+            DeviceInfo {
+                name: "Dev Box".into(),
+                os: "Linux".into(),
+                app_version: String::new(),
+                screens: Vec::new(),
+            },
+        )];
+        let terminal = WindowInfo {
+            id: 0x0140_0007,
+            app: "XTerm".into(),
+            title: "build".into(),
+            width: 800,
+            height: 500,
+        };
+        let cards = watch_cards(&devices, |_| Some(vec![terminal.clone()]), |_, _| false);
+        assert!(!cards[0].asks);
+        assert_eq!(cards[0].windows[0].key, "window:20971527");
+        let cards = watch_cards(&devices, |_| Some(Vec::new()), |_, _| false);
+        assert!(cards[0].asks, "lists nothing: its desktop asks");
     }
 
     fn device(name: &str) -> DeviceInfo {

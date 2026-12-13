@@ -1,6 +1,7 @@
 use std::error::Error;
 use std::process::ExitCode;
 
+mod aspect;
 mod cliptest;
 mod gui;
 mod kvmtest;

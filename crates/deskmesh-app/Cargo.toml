@@ -37,6 +37,16 @@ tray-icon = "0.26.1"
 [target.'cfg(target_os = "linux")'.dependencies]
 # Talks to the desktop's tray directly, with no GTK libraries needed.
 ksni = { version = "0.3.7", default-features = false, features = ["blocking", "async-io"] }
+# Size hints that keep the Watch window in the picture's shape on X11.
+x11rb = { version = "0.13.2", default-features = false }
+
+# Keep the Watch window in the picture's shape.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSResponder", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSGeometry"] }
+
+[target."cfg(windows)".dependencies]
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [lints]
 workspace = true

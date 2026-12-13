@@ -2,6 +2,13 @@
 
 All notable changes to DeskMesh. Versions follow [semantic versioning](https://semver.org) while in 0.x: a new minor version may need every computer updated, and a patch version never does.
 
+## 0.1.29 (13 December 2026)
+
+- **Windows: DeskMesh starts again.** 0.1.28 didn't open on Windows ("The procedure entry point GetWindowSubclass could not be located"): keeping the Watch window's shape used a Windows function only offered to programs that ask for the newer system controls. It now uses one every Windows has, and every release is started on Windows before it's published.
+- **Linux computers show their screens on the Watch page** with a Watch button, like any other computer, instead of an "Ask" button. Its desktop asks there, once, when one is watched.
+- **Watch is written to the log** on both computers: asking, being asked, the picture starting, and why a watch ended. If watching shows nothing, the logs now say why.
+- Works with 0.1.14 and newer (protocol 14, compatible with 9).
+
 ## 0.1.28 (13 December 2026)
 
 The Watch window, redone: only for watching, with zoom.

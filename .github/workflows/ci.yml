@@ -51,6 +51,16 @@ jobs:
         name: Watch an X11 screen and window
         run: xvfb-run -a cargo test -p deskmesh-watch -- --ignored
       - run: cargo build --release -p deskmesh-app
+      # The built program has to start. A system function Windows can't find
+      # only shows when Windows loads the program, which tests and clippy
+      # never do (0.1.28 didn't start on Windows at all).
+      - if: runner.os == 'Windows'
+        name: The Windows program starts
+        shell: pwsh
+        run: |
+          $out = & target\release\deskmesh.exe --version | Out-String
+          if ($LASTEXITCODE -ne 0 -or $out -notmatch 'deskmesh') { Write-Error "deskmesh.exe --version failed (exit $LASTEXITCODE): $out"; exit 1 }
+          Write-Output $out
       - if: runner.os == 'Linux'
         run: packaging/linux/test-x11.sh target/release/deskmesh
       # Injects input and captures it, to check both against each other. It needs

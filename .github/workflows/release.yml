@@ -117,6 +117,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace
       - run: cargo build --release -p deskmesh-app
+      # The built program has to start: a system function Windows can't find
+      # only shows when Windows loads it (0.1.28 didn't start at all).
+      - name: The program starts
+        shell: pwsh
+        run: |
+          $out = & target\release\deskmesh.exe --version | Out-String
+          if ($LASTEXITCODE -ne 0 -or $out -notmatch 'deskmesh') { Write-Error "deskmesh.exe --version failed (exit $LASTEXITCODE): $out"; exit 1 }
+          Write-Output $out
       - run: choco install innosetup --no-progress -y
       - name: Build the installer
         shell: pwsh
@@ -124,6 +132,15 @@ jobs:
           $env:DESKMESH_VERSION = $env:TAG.TrimStart('v')
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" packaging\windows\deskmesh.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: The installed program starts
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem dist\*.exe | Select-Object -First 1
+          $dir = Join-Path $env:RUNNER_TEMP 'deskmesh-installed'
+          Start-Process -FilePath $setup.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=$dir" -Wait
+          $out = & (Join-Path $dir 'deskmesh.exe') --version | Out-String
+          if ($LASTEXITCODE -ne 0 -or $out -notmatch 'deskmesh') { Write-Error "installed deskmesh.exe --version failed (exit $LASTEXITCODE): $out"; exit 1 }
+          Write-Output $out
       - name: Upload
         shell: bash
         run: gh release upload "$TAG" dist/*.exe --clobber

@@ -307,51 +307,70 @@ fn sizing_rect(
 #[cfg(windows)]
 mod win32 {
     use super::{Rect, Shape, sizing_rect};
+    use std::cell::RefCell;
+    use std::collections::HashMap;
     use std::ffi::c_void;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
-    use windows::Win32::UI::Shell::{
-        DefSubclassProc, GetWindowSubclass, RemoveWindowSubclass, SetWindowSubclass,
-    };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, GetSystemMetrics, GetWindowRect, MINMAXINFO, SM_CXMINTRACK, SM_CYMINTRACK,
-        SendMessageW, WM_GETMINMAXINFO, WM_NCDESTROY, WM_SIZING,
+        CallWindowProcW, DefWindowProcW, GWLP_WNDPROC, GetClientRect, GetSystemMetrics,
+        GetWindowRect, MINMAXINFO, SM_CXMINTRACK, SM_CYMINTRACK, SendMessageW, SetWindowLongPtrW,
+        WM_GETMINMAXINFO, WM_NCDESTROY, WM_SIZING, WNDPROC,
     };
 
-    /// Tells this subclass apart from any other on the window.
-    const ID: usize = 0x6465_736b;
+    /// A window whose messages pass through `keep_shape` first: the window
+    /// procedure it had before, and the shape to keep, if any now.
+    ///
+    /// This replaces the window procedure itself (SetWindowLongPtrW) rather
+    /// than using comctl32's SetWindowSubclass: without a manifest asking for
+    /// Common Controls 6, Windows loads comctl32 5.82, which only offers
+    /// GetWindowSubclass by number, and 0.1.28 then failed to start at all.
+    struct Kept {
+        before: isize,
+        shape: Option<Shape>,
+    }
 
-    /// Subclasses the window to keep `shape`, or takes the subclass off. True
-    /// when the window keeps the shape from now on.
+    thread_local! {
+        // Windows calls window procedures on the thread that made the window,
+        // the event loop's, which is also the one that sets the shape.
+        static KEPT: RefCell<HashMap<isize, Kept>> = RefCell::new(HashMap::new());
+    }
+
+    /// Keeps `shape` on the window from now on, or stops. True when the
+    /// window keeps the shape. The procedure stays in place once put there,
+    /// as taking it out is only safe while nothing replaced it since; with no
+    /// shape it just passes everything on.
     pub fn set(hwnd: isize, shape: Option<Shape>) -> bool {
-        let hwnd = HWND(hwnd as *mut c_void);
-        unset(hwnd);
+        let known = KEPT.with(|k| {
+            k.borrow_mut()
+                .get_mut(&hwnd)
+                .map(|kept| kept.shape = shape)
+                .is_some()
+        });
+        if known {
+            return shape.is_some();
+        }
         let Some(shape) = shape else {
             return false;
         };
-        let data = Box::into_raw(Box::new(shape));
-        // SAFETY: the window belongs to this thread, the event loop's. The
-        // shape is freed when the subclass comes off, here or in `keep_shape`.
-        let done = unsafe { SetWindowSubclass(hwnd, Some(keep_shape), ID, data as usize) };
-        if !done.as_bool() {
-            // SAFETY: the subclass didn't take it, so nothing else holds it.
-            drop(unsafe { Box::from_raw(data) });
+        let window = HWND(hwnd as *mut c_void);
+        let ours = keep_shape as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
+        // SAFETY: the window belongs to this thread, and `keep_shape` passes
+        // every message on to the procedure returned here.
+        let before = unsafe { SetWindowLongPtrW(window, GWLP_WNDPROC, ours as usize as isize) };
+        if before == 0 {
+            return false;
         }
-        done.as_bool()
-    }
-
-    fn unset(hwnd: HWND) {
-        let mut data = 0usize;
-        // SAFETY: `data` is only read as a shape when this subclass is there,
-        // and then it's the box `set` handed over.
-        unsafe {
-            if GetWindowSubclass(hwnd, Some(keep_shape), ID, Some(&mut data)).as_bool()
-                && RemoveWindowSubclass(hwnd, Some(keep_shape), ID).as_bool()
-                && data != 0
-            {
-                drop(Box::from_raw(data as *mut Shape));
-            }
-        }
+        KEPT.with(|k| {
+            k.borrow_mut().insert(
+                hwnd,
+                Kept {
+                    before,
+                    shape: Some(shape),
+                },
+            )
+        });
+        true
     }
 
     unsafe extern "system" fn keep_shape(
@@ -359,27 +378,34 @@ mod win32 {
         message: u32,
         wparam: WPARAM,
         lparam: LPARAM,
-        _id: usize,
-        data: usize,
     ) -> LRESULT {
-        // SAFETY: these come straight from Windows for this window.
-        let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+        let key = hwnd.0 as isize;
+        // Copied out, so the table isn't borrowed while the window runs.
+        let Some((before, shape)) =
+            KEPT.with(|k| k.borrow().get(&key).map(|kept| (kept.before, kept.shape)))
+        else {
+            // SAFETY: these come straight from Windows for this window.
+            return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+        };
+        // SAFETY: `before` is the window procedure SetWindowLongPtrW gave
+        // back for this window, and these come straight from Windows.
+        let result = unsafe {
+            let before: WNDPROC = std::mem::transmute::<isize, WNDPROC>(before);
+            CallWindowProcW(before, hwnd, message, wparam, lparam)
+        };
         if message == WM_NCDESTROY {
-            // SAFETY: the window is going, and the shape with it.
-            unsafe {
-                let _ = RemoveWindowSubclass(hwnd, Some(keep_shape), ID);
-                if data != 0 {
-                    drop(Box::from_raw(data as *mut Shape));
-                }
-            }
+            KEPT.with(|k| k.borrow_mut().remove(&key));
             return result;
         }
-        if message != WM_SIZING || data == 0 || lparam.0 == 0 {
+        let Some(shape) = shape else {
+            return result;
+        };
+        if message != WM_SIZING || lparam.0 == 0 {
             return result;
         }
-        // SAFETY: `data` is the shape `set` handed over, and for WM_SIZING
-        // `lparam` points to the rectangle being dragged to.
-        let (shape, rect) = unsafe { (&*(data as *const Shape), &mut *(lparam.0 as *mut RECT)) };
+        // SAFETY: for WM_SIZING `lparam` points to the rectangle being
+        // dragged to.
+        let rect = unsafe { &mut *(lparam.0 as *mut RECT) };
         let (mut outer, mut inner) = (RECT::default(), RECT::default());
         // SAFETY: plain reads of this window's own rectangles.
         let read = unsafe { GetWindowRect(hwnd, &mut outer).and(GetClientRect(hwnd, &mut inner)) };

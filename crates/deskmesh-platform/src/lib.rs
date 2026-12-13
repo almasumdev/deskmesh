@@ -5,6 +5,7 @@
 //! platform-neutral interface exported from here.
 
 use std::fmt;
+use std::sync::Mutex;
 
 #[cfg(any(target_os = "macos", test))]
 mod clicks;
@@ -53,6 +54,40 @@ pub fn note(message: impl fmt::Display) {
     match NOTES.get() {
         Some(sink) => sink(&message),
         None => eprintln!("{message}"),
+    }
+}
+
+/// Sends the network library's warnings to the log, such as a packet the
+/// system refused to send. The same warning goes in at most once a minute.
+pub fn note_network_warnings() {
+    struct Network(Mutex<std::collections::HashMap<String, std::time::Instant>>);
+    impl log::Log for Network {
+        fn enabled(&self, meta: &log::Metadata) -> bool {
+            meta.level() <= log::Level::Warn
+                && (meta.target().starts_with("quinn") || meta.target().starts_with("deskmesh"))
+        }
+        fn log(&self, record: &log::Record) {
+            if !self.enabled(record.metadata()) {
+                return;
+            }
+            let line = format!("network: {}", record.args());
+            let mut seen = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            seen.retain(|_, at| at.elapsed() < std::time::Duration::from_secs(60));
+            if seen.contains_key(&line) {
+                return;
+            }
+            seen.insert(line.clone(), std::time::Instant::now());
+            drop(seen);
+            note(line);
+        }
+        fn flush(&self) {}
+    }
+    let logger = Box::leak(Box::new(Network(Mutex::new(Default::default()))));
+    if log::set_logger(logger).is_ok() {
+        log::set_max_level(log::LevelFilter::Warn);
     }
 }
 

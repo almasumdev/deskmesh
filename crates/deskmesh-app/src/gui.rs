@@ -1818,6 +1818,7 @@ fn log_platform_notes() {
         let mut file = file.lock().unwrap_or_else(PoisonError::into_inner);
         let _ = writeln!(file, "[{:9.2}s] {line}", started.elapsed().as_secs_f64());
     });
+    deskmesh_platform::note_network_warnings();
 }
 
 /// Started at login, DeskMesh can be up before the desktop is ready to say what

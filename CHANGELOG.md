@@ -2,6 +2,14 @@
 
 All notable changes to DeskMesh. Versions follow [semantic versioning](https://semver.org) while in 0.x: a new minor version may need every computer updated, and a patch version never does.
 
+## 0.1.32 (14 December 2026)
+
+- **Watching works where a firewall stopped the pictures.** Watching another computer could end at once with "Couldn't open a connection for the pictures: timed out", in any direction. The pictures go on a connection of their own, and a firewall that only lets in what it has already seen (Windows on a network it calls public, or macOS after an update until DeskMesh may use the local network again) dropped it. If that connection gets no answer within half a second, DeskMesh now also tries from the same place as the connection already open between the two computers, which those firewalls let through. One lost packet doesn't count as a firewall, and after ten minutes the pictures' own connection gets another chance.
+- **Watching holds steady for longer.** A reply from the watching computer could be cut in half when a picture went out at the same moment, and the rest was then misread, so a Watch could stall or end. Replies are now read whole.
+- **Stopping a Watch always lets go of it.** Stopping at the wrong moment could leave the picture encoder waiting for ever, and a Watch whose capture failed to restart after a quality change left helpers running.
+- **The log says when the system refuses to send DeskMesh's network packets,** at most once a minute for the same trouble, to tell a blocked computer from a quiet network.
+- Works with 0.1.14 and newer (protocol 14, compatible with 9). Only the computer being watched needs this version for the firewall fix.
+
 ## 0.1.31 (13 December 2026)
 
 - **Windows: typing reaches the other computers while a DeskMesh window is in front.** With the main window or a Watch window active on Windows, the pointer crossed but keys stayed behind: the window toolkit signed DeskMesh up for raw keyboard input, and Windows then skips DeskMesh's own key hook while one of its windows is in front. DeskMesh now signs that off as it starts.

@@ -3,8 +3,10 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -39,6 +41,14 @@ const LONGEST_EASING_OFF: Duration = Duration::from_millis(200);
 const MAX_CLIPBOARD_BYTES: usize = 64 * 1024 * 1024;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
+/// How long the pictures' own socket tries alone before the main one joins.
+/// On a home network a connection takes well under a tenth of this.
+const BULK_HEAD_START: Duration = ms(500);
+/// The head start and then a whole [`CONNECT_TIMEOUT`] for the main socket.
+const VIDEO_CONNECT_TIMEOUT: Duration = ms(2000);
+/// How long the main socket goes first after the pictures' own got nowhere.
+/// Then their own gets another chance, as the firewall may have changed.
+const MAIN_FIRST_FOR: Duration = Duration::from_secs(10 * 60);
 const PAIRING_TIMEOUT: Duration = Duration::from_secs(120);
 /// Waits between failed reconnect attempts. The first attempt after a drop
 /// is immediate; peers are on the same LAN, so retries stay frequent.
@@ -189,6 +199,17 @@ struct Inner {
     /// For connections carrying pictures: outside the fast Wi-Fi lane, so
     /// they never go ahead of the pointer. Made when first needed.
     bulk: Mutex<Option<quinn::Endpoint>>,
+    /// Addresses the pictures' own socket couldn't reach while the main one
+    /// could.
+    video_from_main: Mutex<HashMap<SocketAddr, Instant>>,
+    /// Numbers picture connection tries, so a slow check of an old one
+    /// doesn't undo what a newer one found.
+    video_dials: std::sync::atomic::AtomicU64,
+    latest_video_dial: Mutex<HashMap<SocketAddr, u64>>,
+    /// Tests: where the pictures' own socket sends instead, standing in for
+    /// a firewall that lets nothing in from it.
+    #[cfg(test)]
+    bulk_blackhole: Mutex<Option<SocketAddr>>,
     shut_down: AtomicBool,
 }
 
@@ -257,6 +278,11 @@ impl Node {
                 discovered: Mutex::new(HashMap::new()),
                 discovery: Mutex::new(None),
                 bulk: Mutex::new(None),
+                video_from_main: Mutex::new(HashMap::new()),
+                video_dials: std::sync::atomic::AtomicU64::new(0),
+                latest_video_dial: Mutex::new(HashMap::new()),
+                #[cfg(test)]
+                bulk_blackhole: Mutex::new(None),
                 shut_down: AtomicBool::new(false),
             }),
         };
@@ -493,32 +519,7 @@ impl Node {
             .get(&id)
             .map(|l| l.conn.remote_address())
             .ok_or_else(|| NetError::Connection("not connected".into()))?;
-        let endpoint = {
-            let mut bulk = lock(&self.inner.bulk);
-            if let Some(endpoint) = bulk.as_ref() {
-                endpoint.clone()
-            } else {
-                let socket = std::net::UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], 0)))?;
-                let mut endpoint = quinn::Endpoint::new(
-                    quinn::EndpointConfig::default(),
-                    None,
-                    socket,
-                    Arc::new(quinn::TokioRuntime),
-                )?;
-                endpoint.set_default_client_config(tls::video_client_config(&self.inner.identity)?);
-                *bulk = Some(endpoint.clone());
-                endpoint
-            }
-        };
-        let connecting = endpoint
-            .connect(addr, tls::SERVER_NAME)
-            .map_err(connection_error)?;
-        // The address goes in the message: a firewall letting only the
-        // installed program take new connections shows up as a timeout here.
-        let conn = tokio::time::timeout(CONNECT_TIMEOUT, connecting)
-            .await
-            .map_err(|_| NetError::Connection(format!("timed out reaching {addr}")))?
-            .map_err(connection_error)?;
+        let conn = self.dial_video(addr).await?;
         if tls::peer_id(&conn)? != id {
             conn.close(CLOSE_NORMAL.into(), b"wrong device");
             return Err(NetError::Connection("a different device answered".into()));
@@ -526,6 +527,124 @@ impl Node {
         let (mut send, recv) = conn.open_bi().await.map_err(connection_error)?;
         write_msg(&mut send, &Control::Watch { watch }).await?;
         Ok(VideoOut::new(conn, send, recv))
+    }
+
+    /// Pictures go from a socket of their own, so they never go ahead of the
+    /// pointer in the fast lane. A firewall may let nothing new in from that
+    /// socket, though: Windows on a network it calls public, or macOS when
+    /// it hasn't let DeskMesh reach the local network since an update. So if
+    /// it hasn't answered after a moment, the main socket tries as well. That
+    /// one sends from the same place as the live connection, which every
+    /// firewall on the way already lets through. Where the pictures' own
+    /// socket then fails by itself too, the main one goes first to that
+    /// address for a while.
+    async fn dial_video(&self, addr: SocketAddr) -> Result<quinn::Connection> {
+        let config = tls::video_client_config(&self.inner.identity)?;
+        #[cfg(test)]
+        let bulk_addr = lock(&self.inner.bulk_blackhole).unwrap_or(addr);
+        #[cfg(not(test))]
+        let bulk_addr = addr;
+        // Made only when tried, so a socket that can't be had doesn't stop
+        // the main one.
+        let node = self.clone();
+        let bulk_config = config.clone();
+        let bulk: Dial =
+            Box::pin(async move { dial_from(node.bulk_endpoint()?, bulk_config, bulk_addr).await });
+        let main: Dial = Box::pin(dial_from(self.inner.endpoint.clone(), config, addr));
+        let main_first = self.video_goes_main(addr);
+        let attempt = {
+            let n = self.inner.video_dials.fetch_add(1, Ordering::Relaxed);
+            lock(&self.inner.latest_video_dial).insert(addr, n);
+            n
+        };
+        let (first, second) = if main_first {
+            (main, bulk)
+        } else {
+            (bulk, main)
+        };
+        let mut last_error = None;
+        let won =
+            tokio::time::timeout(VIDEO_CONNECT_TIMEOUT, race(first, second, &mut last_error)).await;
+        let Ok(Some(won)) = won else {
+            // The address goes in the message, to show where it couldn't get to.
+            return Err(NetError::Connection(match (won, last_error) {
+                (Ok(_), Some(e)) => format!("couldn't reach {addr}: {e}"),
+                (Err(_), Some(e)) => format!("timed out reaching {addr} ({e})"),
+                _ => format!("timed out reaching {addr}"),
+            }));
+        };
+        let from_main = won.by_first == main_first;
+        match (from_main, won.loser) {
+            // Late is not the same as blocked: one lost packet takes longer
+            // than the head start to send again.
+            (true, Some(bulk)) if !main_first => {
+                self.see_if_bulk_gets_through(addr, bulk, attempt);
+            }
+            // Its own socket failed outright before the main one got through.
+            (true, None) if !main_first => {
+                if let Some(e) = &last_error {
+                    log::warn!("pictures for {addr} go from the main socket: their own got {e}");
+                }
+                lock(&self.inner.video_from_main).insert(addr, Instant::now());
+            }
+            (false, _) => {
+                lock(&self.inner.video_from_main).remove(&addr);
+            }
+            _ => {}
+        }
+        Ok(won.conn)
+    }
+
+    fn video_goes_main(&self, addr: SocketAddr) -> bool {
+        let mut from_main = lock(&self.inner.video_from_main);
+        from_main.retain(|_, since| since.elapsed() < MAIN_FIRST_FOR);
+        from_main.contains_key(&addr)
+    }
+
+    fn see_if_bulk_gets_through(&self, addr: SocketAddr, bulk: Dial, attempt: u64) {
+        let node = self.clone();
+        tokio::spawn(async move {
+            let result = tokio::time::timeout(CONNECT_TIMEOUT, bulk).await;
+            // Quitting closes the socket, which says nothing about firewalls;
+            // and a newer try to the same address knows better.
+            let newest = lock(&node.inner.latest_video_dial).get(&addr) == Some(&attempt);
+            if node.inner.shut_down.load(Ordering::SeqCst) || !newest {
+                if let Ok(Ok(conn)) = result {
+                    conn.close(CLOSE_NORMAL.into(), b"not needed");
+                }
+                return;
+            }
+            match result {
+                Ok(Ok(conn)) => {
+                    conn.close(CLOSE_NORMAL.into(), b"not needed");
+                    lock(&node.inner.video_from_main).remove(&addr);
+                }
+                result => {
+                    let why = match result {
+                        Ok(Err(e)) => e.to_string(),
+                        _ => "no answer".into(),
+                    };
+                    log::warn!("pictures for {addr} go from the main socket: their own got {why}");
+                    lock(&node.inner.video_from_main).insert(addr, Instant::now());
+                }
+            }
+        });
+    }
+
+    fn bulk_endpoint(&self) -> Result<quinn::Endpoint> {
+        let mut bulk = lock(&self.inner.bulk);
+        if let Some(endpoint) = bulk.as_ref() {
+            return Ok(endpoint.clone());
+        }
+        let socket = std::net::UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], 0)))?;
+        let endpoint = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            None,
+            socket,
+            Arc::new(quinn::TokioRuntime),
+        )?;
+        *bulk = Some(endpoint.clone());
+        Ok(endpoint)
     }
 
     /// One connection attempt to a paired peer, trying all of its known
@@ -1049,6 +1168,75 @@ async fn connect_one(endpoint: &quinn::Endpoint, addr: SocketAddr) -> Result<qui
     }
 }
 
+type Dial = Pin<Box<dyn Future<Output = Result<quinn::Connection>> + Send>>;
+
+struct Won {
+    conn: quinn::Connection,
+    by_first: bool,
+    /// The other try, still going, when the second got through first.
+    loser: Option<Dial>,
+}
+
+/// The first try goes alone for [`BULK_HEAD_START`], or until it fails; then
+/// the second joins. The first to get through wins; errors go in `last_error`.
+async fn race(mut first: Dial, mut second: Dial, last_error: &mut Option<NetError>) -> Option<Won> {
+    let head_start = tokio::time::sleep(BULK_HEAD_START);
+    tokio::pin!(head_start);
+    tokio::select! {
+        result = &mut first => match result {
+            Ok(conn) => return Some(Won { conn, by_first: true, loser: None }),
+            Err(e) => {
+                *last_error = Some(e);
+                return last_try(second, false, last_error).await;
+            }
+        },
+        () = &mut head_start => {}
+    }
+    tokio::select! {
+        result = &mut first => match result {
+            Ok(conn) => Some(Won { conn, by_first: true, loser: None }),
+            Err(e) => {
+                *last_error = Some(e);
+                last_try(second, false, last_error).await
+            }
+        },
+        result = &mut second => match result {
+            Ok(conn) => Some(Won { conn, by_first: false, loser: Some(first) }),
+            Err(e) => {
+                *last_error = Some(e);
+                last_try(first, true, last_error).await
+            }
+        },
+    }
+}
+
+async fn last_try(dial: Dial, by_first: bool, last_error: &mut Option<NetError>) -> Option<Won> {
+    match dial.await {
+        Ok(conn) => Some(Won {
+            conn,
+            by_first,
+            loser: None,
+        }),
+        Err(e) => {
+            *last_error = Some(e);
+            None
+        }
+    }
+}
+
+/// One try at a connection for pictures, from the given socket.
+async fn dial_from(
+    endpoint: quinn::Endpoint,
+    config: quinn::ClientConfig,
+    addr: SocketAddr,
+) -> Result<quinn::Connection> {
+    endpoint
+        .connect_with(config, addr, tls::SERVER_NAME)
+        .map_err(connection_error)?
+        .await
+        .map_err(connection_error)
+}
+
 /// Finishes the stream and waits briefly for the peer to receive it, so a
 /// close right after does not cut off the last message.
 async fn finish_and_wait(send: &mut quinn::SendStream) {
@@ -1069,5 +1257,211 @@ fn describe(error: &quinn::ConnectionError) -> String {
         }
         quinn::ConnectionError::LocallyClosed => "closed on this device".into(),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod video_tests {
+    use super::*;
+
+    fn start(root: &std::path::Path, name: &str) -> (Node, mpsc::UnboundedReceiver<NodeEvent>) {
+        Node::start(NodeConfig {
+            dir: root.join(name),
+            port: 0,
+            device: DeviceInfo {
+                name: name.into(),
+                os: "test".into(),
+                app_version: "0".into(),
+                screens: Vec::new(),
+            },
+            discovery: false,
+        })
+        .expect("node starts")
+    }
+
+    fn loopback(node: &Node) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], node.local_addr().expect("addr").port()))
+    }
+
+    fn trust(node: &Node, other: &Node) {
+        node.add_trusted(Peer {
+            id: other.id(),
+            name: "other".into(),
+            os: "test".into(),
+            addresses: vec![loopback(other)],
+            paired_at: 0,
+            permissions: PeerPermissions::default(),
+        });
+    }
+
+    /// Two paired nodes on this computer, connected to each other.
+    async fn pair() -> (tempdir::Dir, Node, Node, mpsc::UnboundedReceiver<NodeEvent>) {
+        let dir = tempdir::Dir::new();
+        let (a, _a_events) = start(dir.path(), "a");
+        let (b, b_events) = start(dir.path(), "b");
+        trust(&a, &b);
+        trust(&b, &a);
+        let t = Instant::now();
+        while !(a.is_connected(&b.id()) && b.is_connected(&a.id())) {
+            assert!(t.elapsed() < Duration::from_secs(5), "nodes didn't connect");
+            tokio::time::sleep(ms(20)).await;
+        }
+        (dir, a, b, b_events)
+    }
+
+    async fn video_arrives(events: &mut mpsc::UnboundedReceiver<NodeEvent>, watch: u32) {
+        let wait = async {
+            while let Some(event) = events.recv().await {
+                if let NodeEvent::Video { watch: w, .. } = event
+                    && w == watch
+                {
+                    return;
+                }
+            }
+            panic!("events ended");
+        };
+        tokio::time::timeout(Duration::from_secs(3), wait)
+            .await
+            .expect("the watcher got the pictures' connection");
+    }
+
+    #[tokio::test]
+    async fn pictures_get_their_own_socket() {
+        let (_dir, a, b, mut b_events) = pair().await;
+        let _out = a
+            .open_video(b.id(), 1)
+            .await
+            .expect("connection for pictures");
+        video_arrives(&mut b_events, 1).await;
+        assert!(!a.video_goes_main(loopback(&b)));
+        assert!(lock(&a.inner.bulk).is_some());
+        a.shutdown();
+        b.shutdown();
+    }
+
+    #[tokio::test]
+    async fn pictures_go_from_the_main_socket_when_their_own_gets_no_answer() {
+        let (_dir, a, b, mut b_events) = pair().await;
+        // Held open and never read, like a firewall dropping everything.
+        let hole = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        *lock(&a.inner.bulk_blackhole) = Some(hole.local_addr().expect("addr"));
+
+        let t = Instant::now();
+        let _first = a
+            .open_video(b.id(), 1)
+            .await
+            .expect("connection for pictures");
+        video_arrives(&mut b_events, 1).await;
+        assert!(t.elapsed() >= BULK_HEAD_START, "own socket tried first");
+        // Remembered once its own socket has had its whole time.
+        let t = Instant::now();
+        while !a.video_goes_main(loopback(&b)) {
+            assert!(t.elapsed() < Duration::from_secs(3), "not remembered");
+            tokio::time::sleep(ms(50)).await;
+        }
+
+        // Next time straight from the main socket, with no head start.
+        let t = Instant::now();
+        let _second = a
+            .open_video(b.id(), 2)
+            .await
+            .expect("connection for pictures");
+        video_arrives(&mut b_events, 2).await;
+        assert!(t.elapsed() < BULK_HEAD_START, "took {:?}", t.elapsed());
+        a.shutdown();
+        b.shutdown();
+    }
+
+    /// Passes packets on to `to`, losing only the very first one.
+    async fn losing_the_first_packet(to: SocketAddr) -> SocketAddr {
+        let outer = Arc::new(
+            tokio::net::UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("bind"),
+        );
+        let inner = Arc::new(
+            tokio::net::UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("bind"),
+        );
+        let addr = outer.local_addr().expect("addr");
+        let client = Arc::new(Mutex::new(None::<SocketAddr>));
+        let (o, i, c) = (Arc::clone(&outer), Arc::clone(&inner), Arc::clone(&client));
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            let mut first = true;
+            while let Ok((n, from)) = o.recv_from(&mut buf).await {
+                *lock(&c) = Some(from);
+                if std::mem::take(&mut first) {
+                    continue;
+                }
+                let _ = i.send_to(&buf[..n], to).await;
+            }
+        });
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            while let Ok((n, _)) = inner.recv_from(&mut buf).await {
+                let back = *lock(&client);
+                if let Some(back) = back {
+                    let _ = outer.send_to(&buf[..n], back).await;
+                }
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn one_lost_packet_is_not_a_firewall() {
+        let (_dir, a, b, mut b_events) = pair().await;
+        let relay = losing_the_first_packet(loopback(&b)).await;
+        *lock(&a.inner.bulk_blackhole) = Some(relay);
+        let _first = a
+            .open_video(b.id(), 1)
+            .await
+            .expect("connection for pictures");
+        video_arrives(&mut b_events, 1).await;
+        // Its own socket gets through late, after the main one already won.
+        tokio::time::sleep(CONNECT_TIMEOUT + ms(300)).await;
+        assert!(!a.video_goes_main(loopback(&b)));
+        a.shutdown();
+        b.shutdown();
+    }
+
+    #[tokio::test]
+    async fn no_answer_anywhere_names_the_address() {
+        let (_dir, a, b, _b_events) = pair().await;
+        let hole = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        *lock(&a.inner.bulk_blackhole) = Some(hole.local_addr().expect("addr"));
+        let addr = loopback(&b);
+        // The watcher goes away without a word, so the main socket gets no
+        // answer either.
+        b.inner.endpoint.set_server_config(None);
+        let error = a.open_video(b.id(), 1).await.err().expect("fails");
+        assert!(error.to_string().contains(&addr.to_string()), "{error}");
+        a.shutdown();
+        b.shutdown();
+    }
+
+    mod tempdir {
+        pub struct Dir(std::path::PathBuf);
+        impl Dir {
+            pub fn new() -> Self {
+                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let path = std::env::temp_dir()
+                    .join(format!("deskmesh-video-test-{}-{n}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&path);
+                std::fs::create_dir_all(&path).expect("temp dir");
+                Self(path)
+            }
+            pub fn path(&self) -> &std::path::Path {
+                &self.0
+            }
+        }
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
     }
 }

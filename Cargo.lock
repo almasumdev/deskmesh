@@ -1176,7 +1176,7 @@ dependencies = [
 
 [[package]]
 name = "deskmesh-app"
-version = "0.1.31"
+version = "0.1.32"
 dependencies = [
  "auto-launch",
  "deskmesh-core",
@@ -1202,7 +1202,7 @@ dependencies = [
 
 [[package]]
 name = "deskmesh-core"
-version = "0.1.31"
+version = "0.1.32"
 dependencies = [
  "deskmesh-net",
  "deskmesh-platform",
@@ -1215,12 +1215,13 @@ dependencies = [
 
 [[package]]
 name = "deskmesh-net"
-version = "0.1.31"
+version = "0.1.32"
 dependencies = [
  "bytes",
  "deskmesh-proto",
  "hex",
  "libc",
+ "log",
  "mdns-sd",
  "postcard",
  "quinn",
@@ -1234,7 +1235,7 @@ dependencies = [
 
 [[package]]
 name = "deskmesh-platform"
-version = "0.1.31"
+version = "0.1.32"
 dependencies = [
  "arboard",
  "ashpd",
@@ -1243,6 +1244,7 @@ dependencies = [
  "deskmesh-proto",
  "futures-util",
  "libc",
+ "log",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "reis",
@@ -1253,7 +1255,7 @@ dependencies = [
 
 [[package]]
 name = "deskmesh-proto"
-version = "0.1.31"
+version = "0.1.32"
 dependencies = [
  "postcard",
  "serde",
@@ -1261,14 +1263,14 @@ dependencies = [
 
 [[package]]
 name = "deskmesh-update-key"
-version = "0.1.31"
+version = "0.1.32"
 dependencies = [
  "ring",
 ]
 
 [[package]]
 name = "deskmesh-watch"
-version = "0.1.31"
+version = "0.1.32"
 dependencies = [
  "ashpd",
  "block2 0.6.2",

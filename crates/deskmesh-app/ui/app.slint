@@ -1,4 +1,4 @@
-// The DeskMesh window: Devices, Layout, Settings, Diagnostics and About, plus
+// The DeskMesh window: Devices, Layout, Watch, Settings, Diagnostics and About, plus
 // the request-to-connect dialog and first-run setup. All data comes from
 // `Backend`, which the app fills in.
 
@@ -64,6 +64,32 @@ export struct CheckRow {
 export struct ShortcutRow {
     name: string,
     keys: string,
+}
+
+// A screen or window on the Watch page.
+export struct WatchItem {
+    // "screen:N" or "window:ID", handed back when a button is pressed.
+    key: string,
+    title: string,
+    detail: string,
+    // A window's app, as a letter on a colored tile.
+    letter: string,
+    tint: int,
+    watching: bool,
+}
+
+// A computer on the Watch page, with what of it can be watched.
+export struct WatchComputer {
+    id: string,
+    name: string,
+    os: string,
+    // Its desktop asks there which windows to show (Linux), so nothing is
+    // listed here.
+    asks: bool,
+    screens: [WatchItem],
+    windows: [WatchItem],
+    // Said instead of the windows while there are none, or none known yet.
+    windows-note: string,
 }
 
 export global Theme {
@@ -145,6 +171,8 @@ export global Backend {
     in property <int> size-pick-current: -1;
     in property <string> layout-note;
     in property <bool> layout-saved: true;
+    // Watch.
+    in property <[WatchComputer]> watch-computers;
     // Settings.
     in property <[ShortcutRow]> shortcuts;
     in-out property <bool> sharing: true;
@@ -233,6 +261,9 @@ export global Backend {
     callback request-input-monitoring();
     callback setup-next();
     callback setup-back();
+    callback watch-item(string /* computer id */, string /* key, or "ask" */);
+    callback stop-watching(string /* computer id */, string /* key */);
+    callback watch-page-shown();
 }
 
 component Title inherits Text {
@@ -312,6 +343,7 @@ component Card inherits Rectangle {
 
 component IconTile inherits Rectangle {
     in property <bool> lifted;
+    in property <length> glyph-size: 20px;
     width: 38px;
     height: 38px;
     border-radius: 10px;
@@ -319,7 +351,7 @@ component IconTile inherits Rectangle {
     Glyphic {
         commands: Glyph.monitor;
         color: root.lifted ? Theme.accent-text : Theme.soft-fg;
-        size: 20px;
+        size: root.glyph-size;
     }
 }
 
@@ -353,7 +385,9 @@ component FocusRing inherits Rectangle {
 
 component Btn {
     in property <string> text;
-    in property <string> kind: "normal"; // "normal", "primary", "danger", "ghost"
+    // "normal", "primary", "danger", "ghost"; and on Watch, "soft" (filled
+    // without a line), "outline" (accent line) and "quiet" (muted text).
+    in property <string> kind: "normal";
     in property <bool> enabled: true;
     callback clicked();
     horizontal-stretch: 0;
@@ -366,11 +400,14 @@ component Btn {
     }
     Rectangle {
         border-radius: 9px;
-        border-width: root.kind == "normal" ? 1px : 0px;
-        border-color: Theme.input-line;
+        border-width: root.kind == "normal" || root.kind == "outline" ? 1px : 0px;
+        border-color: root.kind == "outline" ? Theme.accent-line : Theme.input-line;
         opacity: root.enabled ? 1 : 0.45;
         background: root.kind == "primary" ? (touch.has-hover && root.enabled ? Theme.accent.brighter(0.1) : Theme.accent)
             : root.kind == "normal" ? (touch.has-hover && root.enabled ? Theme.panel : Theme.card)
+            : root.kind == "soft" ? (touch.has-hover && root.enabled ? Theme.input-line : Theme.tile)
+            : root.kind == "outline" && touch.has-hover && root.enabled ? Theme.accent-soft
+            : root.kind == "quiet" && touch.has-hover && root.enabled ? Theme.panel
             : transparent;
         FocusRing {
             shown: focus.has-focus;
@@ -379,7 +416,7 @@ component Btn {
     }
 
     HorizontalLayout {
-        padding-left: root.kind == "primary" ? 14px : root.kind == "normal" ? 12px : 6px;
+        padding-left: root.kind == "primary" ? 14px : root.kind == "normal" || root.kind == "soft" ? 12px : root.kind == "outline" || root.kind == "quiet" ? 10px : 6px;
         padding-right: self.padding-left;
         Text {
             text: root.text;
@@ -387,7 +424,7 @@ component Btn {
             font-weight: root.kind == "normal" ? 600 : 700;
             vertical-alignment: center;
             horizontal-alignment: center;
-            color: root.kind == "primary" ? Theme.on-accent : root.kind == "danger" ? Theme.bad : root.kind == "ghost" ? Theme.accent-text : Theme.fg;
+            color: root.kind == "primary" ? Theme.on-accent : root.kind == "danger" ? Theme.bad : root.kind == "ghost" || root.kind == "outline" ? Theme.accent-text : root.kind == "quiet" ? Theme.muted : Theme.fg;
         }
     }
 
@@ -1483,6 +1520,343 @@ component LayoutPane {
     }
 }
 
+// A window's app on the Watch page: its first letter on a colored tile.
+component AppTile inherits Rectangle {
+    in property <string> letter;
+    in property <int> tint;
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    background: root.tint == 1 ? #E0703A : root.tint == 2 ? #3FA36B : root.tint == 3 ? #8E5BD8
+        : root.tint == 4 ? #D24D6E : root.tint == 5 ? #2A9DB0 : root.tint == 6 ? #C08A1E
+        : root.tint == 7 ? #5B5BD6 : #3B6FD8;
+    Text {
+        text: root.letter;
+        color: #FFFFFF;
+        font-size: 11px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component WatchLabel inherits Text {
+    color: Theme.muted;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+// Watch and, once watching, Show and Stop.
+component WatchButtons {
+    in property <bool> watching;
+    in property <string> watch-kind: "primary";
+    callback watch();
+    callback stop();
+    horizontal-stretch: 0;
+    HorizontalLayout {
+        spacing: 2px;
+        if !root.watching: Btn {
+            text: "Watch";
+            kind: root.watch-kind;
+            min-height: 28px;
+            clicked => {
+                root.watch();
+            }
+        }
+        if root.watching: Btn {
+            text: "Show";
+            kind: "outline";
+            min-height: 28px;
+            clicked => {
+                root.watch();
+            }
+        }
+        if root.watching: Btn {
+            text: "Stop";
+            kind: "quiet";
+            min-height: 28px;
+            clicked => {
+                root.stop();
+            }
+        }
+    }
+}
+
+component ScreenTile inherits Rectangle {
+    in property <WatchItem> item;
+    callback watch();
+    callback stop();
+    horizontal-stretch: 1;
+    background: Theme.panel;
+    border-radius: 10px;
+    HorizontalLayout {
+        padding: 8px;
+        padding-left: 12px;
+        spacing: 8px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            Text {
+                text: root.item.title;
+                color: Theme.fg;
+                font-size: 13px;
+                font-weight: 500;
+                overflow: elide;
+            }
+
+            Text {
+                text: root.item.detail;
+                color: Theme.muted;
+                font-size: 11px;
+                overflow: elide;
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            WatchButtons {
+                watching: root.item.watching;
+                watch => {
+                    root.watch();
+                }
+                stop => {
+                    root.stop();
+                }
+            }
+        }
+    }
+}
+
+component WindowRow inherits Rectangle {
+    in property <WatchItem> item;
+    callback watch();
+    callback stop();
+    border-radius: 9px;
+    background: root.item.watching ? Theme.accent-soft : transparent;
+    HorizontalLayout {
+        padding: 5px;
+        padding-left: 10px;
+        padding-right: 8px;
+        spacing: 10px;
+        VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            AppTile {
+                letter: root.item.letter;
+                tint: root.item.tint;
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            Text {
+                text: root.item.title;
+                color: Theme.fg;
+                font-size: 13px;
+                font-weight: 500;
+                overflow: elide;
+            }
+
+            Text {
+                text: root.item.detail;
+                color: Theme.muted;
+                font-size: 11px;
+                overflow: elide;
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            WatchButtons {
+                watching: root.item.watching;
+                watch-kind: "soft";
+                watch => {
+                    root.watch();
+                }
+                stop => {
+                    root.stop();
+                }
+            }
+        }
+    }
+}
+
+component WatchHead {
+    in property <WatchComputer> computer;
+    in property <string> detail;
+    HorizontalLayout {
+        spacing: 10px;
+        VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            IconTile {
+                width: 32px;
+                height: 32px;
+                border-radius: 9px;
+                glyph-size: 17px;
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            Name {
+                text: root.computer.name;
+            }
+
+            Text {
+                text: root.detail;
+                color: Theme.muted;
+                font-size: 11px;
+                overflow: elide;
+            }
+        }
+
+        @children
+    }
+}
+
+component WatchPane {
+    scroll := ScrollView {
+        width: parent.width;
+        height: parent.height;
+        viewport-width: self.visible-width;
+        viewport-height: max(content.preferred-height, self.visible-height);
+        content := VerticalLayout {
+            width: scroll.visible-width;
+            alignment: start;
+            padding: 20px;
+            padding-top: 18px;
+            padding-bottom: 16px;
+            spacing: 12px;
+            VerticalLayout {
+                spacing: 3px;
+                Title {
+                    text: "Watch";
+                }
+
+                Text {
+                    text: "See a screen or window of another computer here. Move the pointer onto it to use it.";
+                    color: Theme.muted;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+            }
+
+            for computer in Backend.watch-computers: Card {
+                // Only a layout lets the card take its height from what's in it.
+                VerticalLayout {
+                    if !computer.asks: VerticalLayout {
+                        padding: 12px;
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        spacing: 10px;
+                        WatchHead {
+                            computer: computer;
+                            detail: computer.os;
+                            VerticalLayout {
+                                horizontal-stretch: 0;
+                                alignment: center;
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Dot {
+                                            state: "connected";
+                                            width: 8px;
+                                            height: 8px;
+                                            border-radius: 4px;
+                                        }
+                                    }
+
+                                    Text {
+                                        text: "Connected";
+                                        color: Theme.ok;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+
+                        if computer.screens.length > 0: WatchLabel {
+                            text: "Screens";
+                        }
+                        if computer.screens.length > 0: HorizontalLayout {
+                            spacing: 8px;
+                            for screen in computer.screens: ScreenTile {
+                                item: screen;
+                                watch => {
+                                    Backend.watch-item(computer.id, screen.key);
+                                }
+                                stop => {
+                                    Backend.stop-watching(computer.id, screen.key);
+                                }
+                            }
+                            // One screen takes half the width, as two would.
+                            if computer.screens.length == 1: Rectangle {
+                                horizontal-stretch: 1;
+                            }
+                        }
+
+                        WatchLabel {
+                            text: "Windows";
+                        }
+
+                        if computer.windows-note != "": Text {
+                            text: computer.windows-note;
+                            color: Theme.muted;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        if computer.windows.length > 0: VerticalLayout {
+                            spacing: 4px;
+                            for window in computer.windows: WindowRow {
+                                item: window;
+                                watch => {
+                                    Backend.watch-item(computer.id, window.key);
+                                }
+                                stop => {
+                                    Backend.stop-watching(computer.id, window.key);
+                                }
+                            }
+                        }
+                    }
+                    if computer.asks: HorizontalLayout {
+                        padding: 12px;
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        WatchHead {
+                            computer: computer;
+                            detail: computer.os + " · its desktop asks there once which windows may be shown";
+                            VerticalLayout {
+                                horizontal-stretch: 0;
+                                alignment: center;
+                                Btn {
+                                    text: "Ask " + computer.name;
+                                    kind: "soft";
+                                    min-height: 30px;
+                                    clicked => {
+                                        Backend.watch-item(computer.id, "ask");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if Backend.watch-computers.length == 0: Muted {
+                text: "No computer can be watched right now. Computers show up here while they're connected, once they have a DeskMesh version with Watch.";
+            }
+        }
+    }
+}
+
 component SettingsPane {
     property <string> new-name: Backend.this-name;
     scroll := ScrollView {
@@ -2427,8 +2801,14 @@ export component AppWindow inherits Window {
     default-font-family: "Figtree";
     default-font-size: 13px;
 
-    // 0 Devices, 1 Layout, 2 Settings, 3 Diagnostics, 4 About.
+    // 0 Devices, 1 Layout, 2 Settings, 3 Diagnostics, 4 About, 5 Watch
+    // (shown after Layout; numbered last so the others keep their numbers).
     in-out property <int> pane: 0;
+    changed pane => {
+        if pane == 5 {
+            Backend.watch-page-shown();
+        }
+    }
     // For rendering sample images: 0 follows the system, 1 light, 2 dark.
     in property <int> scheme: 0;
     changed scheme => {
@@ -2473,6 +2853,18 @@ export component AppWindow inherits Window {
                         current: root.pane == 1;
                         clicked => {
                             root.pane = 1;
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: center;
+                    NavItem {
+                        text: "Watch";
+                        commands: Glyph.eye;
+                        current: root.pane == 5;
+                        clicked => {
+                            root.pane = 5;
                         }
                     }
                 }
@@ -2570,6 +2962,10 @@ export component AppWindow inherits Window {
                     height: parent.height;
                 }
                 if root.pane == 4: AboutPane {
+                    width: parent.width;
+                    height: parent.height;
+                }
+                if root.pane == 5: WatchPane {
                     width: parent.width;
                     height: parent.height;
                 }

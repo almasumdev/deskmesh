@@ -1,22 +1,40 @@
-//! `deskmesh watch-test DIR [software]`: captures this computer's main screen
-//! for a few seconds, compresses and decompresses every picture, and saves the
-//! last one as a PNG, with timings. Opens no window. With `software`, OpenH264
-//! compresses even where the video hardware could.
+//! `deskmesh watch-test DIR [WINDOW]`: captures this computer's main screen,
+//! or one window, for a few seconds, compresses and decompresses every
+//! picture, and saves the last one as a PNG, with timings. Opens no window.
+//! `deskmesh watch-test windows` prints the windows that could be watched.
+//! With `software` in place of a window, OpenH264 compresses even where the
+//! video hardware could.
 
 use std::error::Error;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use deskmesh_watch::{Capture, CaptureOptions, Settings, VideoDecoder, VideoEncoder};
+use deskmesh_watch::{
+    Capture, CaptureOptions, CaptureTarget, Settings, VideoDecoder, VideoEncoder,
+};
 
 const RUN_FOR: Duration = Duration::from_secs(4);
+const NO_PERMISSION: &str =
+    "no permission to record the screen (macOS: Privacy & Security, Screen Recording)";
 
-pub fn run(dir: &str, software: bool) -> Result<(), Box<dyn Error>> {
+/// Prints what the Watch page on another computer would list.
+pub fn list() -> Result<(), Box<dyn Error>> {
     if !deskmesh_watch::capture::has_permission() {
-        return Err(
-            "no permission to record the screen (macOS: Privacy & Security, Screen Recording)"
-                .into(),
+        return Err(NO_PERMISSION.into());
+    }
+    for w in deskmesh_watch::list_windows()? {
+        println!(
+            "{:>10}  {}×{}  {} · {}",
+            w.id, w.width, w.height, w.app, w.title
         );
+    }
+    Ok(())
+}
+
+/// `window` is a window's number, or words in its app or title.
+pub fn run(dir: &str, window: Option<&str>, software: bool) -> Result<(), Box<dyn Error>> {
+    if !deskmesh_watch::capture::has_permission() {
+        return Err(NO_PERMISSION.into());
     }
     let screens = deskmesh_platform::screens()?;
     let screen = screens
@@ -24,9 +42,27 @@ pub fn run(dir: &str, software: bool) -> Result<(), Box<dyn Error>> {
         .find(|s| s.primary)
         .or(screens.first())
         .ok_or("no screen")?;
+    let target = match window {
+        None => CaptureTarget::Screen {
+            origin: (screen.x, screen.y),
+        },
+        Some(wanted) => {
+            let wanted = wanted.to_lowercase();
+            let found = deskmesh_watch::list_windows()?
+                .into_iter()
+                .find(|w| {
+                    w.id.to_string() == wanted
+                        || w.app.to_lowercase().contains(&wanted)
+                        || w.title.to_lowercase().contains(&wanted)
+                })
+                .ok_or("no such window (see `deskmesh watch-test windows`)")?;
+            println!("watching {} · {} ({})", found.app, found.title, found.id);
+            CaptureTarget::Window(found.id)
+        }
+    };
     let options = CaptureOptions {
-        screen_origin: (screen.x, screen.y),
-        scale: screen.scale,
+        target,
+        scale: screens.iter().map(|s| s.scale).fold(1.0, f64::max),
         max_size: (1920, 1080),
         fps: 30,
         show_pointer: true,
@@ -108,7 +144,7 @@ async fn net_async() -> Result<(), Box<dyn Error>> {
 
     use deskmesh_net::{Node, NodeConfig, NodeEvent};
 
-    use crate::watch::{ViewerUpdate, WatchHub, quality_for};
+    use crate::watch::{Target, ViewerUpdate, WatchHub, quality_for};
 
     if !deskmesh_watch::capture::has_permission() {
         return Err("no permission to record the screen".into());
@@ -184,31 +220,68 @@ async fn net_async() -> Result<(), Box<dyn Error>> {
     if !watcher.can_watch(&watched.id()) {
         return Err("connected, but Watch isn't offered".into());
     }
+    hubs[0].ask_for_windows(&watched.id());
+    let t = Instant::now();
+    while hubs[0].windows_of(&watched.id()).is_none() && t.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let windows = hubs[0]
+        .windows_of(&watched.id())
+        .ok_or("the window list didn't come")?;
+    println!("{} windows listed in {:?}", windows.len(), t.elapsed());
     let asked = started.elapsed();
-    let watch = hubs[0].watch(watched.id(), primary, quality_for(30, 6000, true));
+    let watch = hubs[0].watch(
+        watched.id(),
+        Target::Screen(primary),
+        quality_for(30, 6000, true),
+    );
     tokio::time::sleep(Duration::from_secs(3)).await;
     hubs[0].set_quality(watch, quality_for(15, 2000, false));
     tokio::time::sleep(Duration::from_secs(3)).await;
     hubs[0].stop(watch);
     tokio::time::sleep(Duration::from_millis(500)).await;
+    let screen_pictures = seen.lock().unwrap().pictures;
+
+    // Then the first window listed, if any.
+    let window = windows.first().map(|w| {
+        let watch = hubs[0].watch(
+            watched.id(),
+            Target::Window(w.id),
+            quality_for(30, 4000, false),
+        );
+        (watch, format!("{} · {}", w.app, w.title))
+    });
+    if let Some((watch, _)) = &window {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        hubs[0].stop(*watch);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
     for node in &nodes {
         node.finish().await;
     }
     let _ = std::fs::remove_dir_all(&root);
     let seen = seen.lock().unwrap();
     println!(
-        "{} pictures of {}×{}, first {:?} after asking; ended: {:?}",
-        seen.pictures,
-        seen.size.0,
-        seen.size.1,
+        "{screen_pictures} pictures of the screen, first {:?} after asking; ended: {:?}",
         seen.first_at.map(|t| t.saturating_sub(asked)),
         seen.ended
     );
     for line in &seen.stats {
         println!("  {line}");
     }
-    if seen.pictures == 0 {
+    if let Some((_, name)) = &window {
+        println!(
+            "{} pictures of the window {name}, the last {}×{}",
+            seen.pictures - screen_pictures,
+            seen.size.0,
+            seen.size.1,
+        );
+    }
+    if screen_pictures == 0 {
         return Err("no pictures arrived".into());
+    }
+    if window.is_some() && seen.pictures == screen_pictures {
+        return Err("no pictures of the window arrived".into());
     }
     Ok(())
 }

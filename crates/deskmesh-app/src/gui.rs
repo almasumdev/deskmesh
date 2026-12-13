@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use auto_launch::{AutoLaunch, AutoLaunchBuilder};
 use deskmesh_core::{Kvm, KvmEvent, Layout, Mode, clipboard_sync};
 use deskmesh_net::{DeviceId, Found, NetError, Node, NodeEvent, PairingPrompt, PeerPermissions};
-use deskmesh_proto::{DeviceInfo, Edge};
+use deskmesh_proto::{DeviceInfo, Edge, WindowInfo};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::netcmd::{self, Options, Result};
@@ -19,6 +19,7 @@ use crate::settings::Settings;
 use crate::single_instance;
 use crate::tray::{Tray, TrayAction};
 use crate::updates;
+use crate::watch::Target;
 
 slint::include_modules!();
 
@@ -264,6 +265,8 @@ struct View {
     size_pick: SizePick,
     layout_note: String,
     layout_saved: bool,
+    /// The computers on the Watch page.
+    watch_computers: Vec<WatchCard>,
     shortcuts: Vec<ShortcutRow>,
     checks_title: String,
     checks: Vec<CheckRow>,
@@ -286,6 +289,24 @@ struct View {
     setup_titles: Vec<SharedString>,
     setup_next_label: String,
 }
+
+/// A computer on the Watch page. Kept apart from [`WatchComputer`], whose
+/// lists can't be compared, so the page is only replaced when it changes.
+#[derive(Default, Clone, PartialEq)]
+struct WatchCard {
+    id: String,
+    name: String,
+    os: String,
+    asks: bool,
+    screens: Vec<WatchItem>,
+    windows: Vec<WatchItem>,
+    windows_note: String,
+}
+
+/// The pane number of the Watch page.
+const WATCH_PANE: i32 = 5;
+/// How often the Watch page asks for the other computers' windows again.
+const WINDOW_LIST_EVERY: u32 = 3;
 
 /// The first-run steps. macOS also needs permissions granted.
 fn setup_steps() -> Vec<(&'static str, &'static str)> {
@@ -342,6 +363,22 @@ fn apply(window: &AppWindow, new: &View, old: &View) {
         b.set_size_pick_detail(new.size_pick.detail.as_str().into());
         b.set_size_pick_current(new.size_pick.current);
     }
+    if new.watch_computers != old.watch_computers {
+        let cards: Vec<WatchComputer> = new
+            .watch_computers
+            .iter()
+            .map(|c| WatchComputer {
+                id: c.id.as_str().into(),
+                name: c.name.as_str().into(),
+                os: c.os.as_str().into(),
+                asks: c.asks,
+                screens: model(&c.screens),
+                windows: model(&c.windows),
+                windows_note: c.windows_note.as_str().into(),
+            })
+            .collect();
+        b.set_watch_computers(model(&cards));
+    }
     rows!(shortcuts, set_shortcuts);
     rows!(checks, set_checks);
     b.set_update_progress(new.update_progress);
@@ -389,6 +426,147 @@ fn describe_screens(device: &DeviceInfo) -> String {
         })
         .collect();
     screens.join(" + ")
+}
+
+/// The Watch page's computers: each connected one that can be watched, with
+/// its screens and the windows it last listed.
+fn watch_cards(
+    devices: &[(DeviceId, DeviceInfo)],
+    windows_of: impl Fn(&DeviceId) -> Option<Vec<WindowInfo>>,
+    watching: impl Fn(&DeviceId, Target) -> bool,
+) -> Vec<WatchCard> {
+    devices
+        .iter()
+        .map(|(id, device)| {
+            let screens = device
+                .screens
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    let factor = if device.os == "macOS" { s.scale } else { 1.0 };
+                    WatchItem {
+                        key: format!("screen:{i}").into(),
+                        title: crate::viewers::screen_label(&device.screens, i).into(),
+                        detail: format!("{:.0}×{:.0}", s.width * factor, s.height * factor).into(),
+                        letter: SharedString::new(),
+                        tint: 0,
+                        watching: watching(id, Target::Screen(i as u32)),
+                    }
+                })
+                .collect();
+            let listed = windows_of(id);
+            let windows = listed
+                .iter()
+                .flatten()
+                .map(|w| {
+                    let watched = watching(id, Target::Window(w.id));
+                    WatchItem {
+                        key: format!("window:{}", w.id).into(),
+                        title: window_title(w).into(),
+                        detail: if watched {
+                            format!("{} · watching in a window", w.app)
+                        } else {
+                            w.app.clone()
+                        }
+                        .into(),
+                        letter: w
+                            .app
+                            .chars()
+                            .find(|c| c.is_alphanumeric())
+                            .map(|c| c.to_uppercase().collect::<String>())
+                            .unwrap_or_default()
+                            .into(),
+                        tint: app_tint(&w.app),
+                        watching: watched,
+                    }
+                })
+                .collect();
+            WatchCard {
+                id: id.to_hex(),
+                name: device.name.clone(),
+                os: device.os.clone(),
+                asks: device.os == "Linux",
+                screens,
+                windows,
+                windows_note: match &listed {
+                    None => "Looking for windows…".to_string(),
+                    Some(list) if list.is_empty() => "No windows open there.".to_string(),
+                    Some(_) => String::new(),
+                },
+            }
+        })
+        .collect()
+}
+
+/// How a window is named on the Watch page and in its own window.
+fn window_title(window: &WindowInfo) -> String {
+    if window.title.trim().is_empty() {
+        window.app.clone()
+    } else {
+        window.title.clone()
+    }
+}
+
+/// Which of the Watch page's eight tile colors an app gets. Always the same
+/// one for the same app, so it can be spotted again.
+fn app_tint(app: &str) -> i32 {
+    let sum = app.bytes().fold(0u32, |sum, b| {
+        sum.wrapping_mul(31).wrapping_add(u32::from(b))
+    });
+    (sum % 8) as i32
+}
+
+/// What a Watch page button is about, from its item's key.
+fn watch_target(key: &str) -> Option<Target> {
+    match key.split_once(':')? {
+        ("screen", n) => n.parse().ok().map(Target::Screen),
+        ("window", n) => n.parse().ok().map(Target::Window),
+        _ => None,
+    }
+}
+
+/// Asks every watchable computer whose windows can be listed for them.
+fn ask_for_windows(shared: &Shared) {
+    let Some(hub) = crate::viewers::hub() else {
+        return;
+    };
+    for c in shared.node.connections() {
+        if c.device.os != "Linux" && shared.node.can_watch(&c.id) {
+            hub.ask_for_windows(&c.id);
+        }
+    }
+}
+
+/// A Watch page button: watch, or bring forward, a screen or window.
+fn watch_from_page(shared: &Shared, id: &str, key: &str) {
+    let Some(peer) = device_id(id) else { return };
+    let Some(device) = shared
+        .node
+        .connections()
+        .into_iter()
+        .find(|c| c.id == peer)
+        .map(|c| c.device)
+    else {
+        return;
+    };
+    let main = || device.screens.iter().position(|s| s.primary).unwrap_or(0);
+    // Linux's desktop asks there what to show, whichever screen is asked for.
+    let target = if key == "ask" {
+        Target::Screen(main() as u32)
+    } else {
+        let Some(target) = watch_target(key) else {
+            return;
+        };
+        target
+    };
+    let place = match target {
+        Target::Screen(i) => crate::viewers::screen_label(&device.screens, i as usize),
+        Target::Window(window) => crate::viewers::hub()
+            .and_then(|hub| hub.windows_of(&peer))
+            .and_then(|list| list.into_iter().find(|w| w.id == window))
+            .map_or_else(|| "Window".to_string(), |w| window_title(&w)),
+    };
+    crate::viewers::watch_or_show(peer, &device.name, target, &place);
 }
 
 /// Screen union size in logical units.
@@ -986,6 +1164,22 @@ fn build_view(shared: &Shared) -> View {
         size_pick,
         layout_note: state.layout_note.clone(),
         layout_saved: !state.layout_note.starts_with("Could not"),
+        watch_computers: {
+            let devices: Vec<(DeviceId, DeviceInfo)> = peers
+                .iter()
+                .filter_map(|p| connections.iter().find(|c| c.id == p.id))
+                .filter(|c| node.can_watch(&c.id))
+                .map(|c| (c.id, c.device.clone()))
+                .collect();
+            match crate::viewers::hub() {
+                Some(hub) => watch_cards(
+                    &devices,
+                    |id| hub.windows_of(id),
+                    |id, target| hub.watching_target(id, target),
+                ),
+                None => Vec::new(),
+            }
+        },
         shortcuts,
         checks_title: if cfg!(target_os = "macos") {
             "Permissions on this Mac".to_string()
@@ -2189,11 +2383,15 @@ pub fn run(hidden: bool) -> Result<()> {
         }
         runtime.spawn(async move {
             while let Some(event) = out.recv().await {
-                // Watching and being watched take their own events.
+                // Watching and being watched take their own events. Some,
+                // like a window list, change the Watch page.
                 let event = match event {
                     KvmEvent::Node(event) => match hub.on_event(event) {
                         Some(event) => KvmEvent::Node(event),
-                        None => continue,
+                        None => {
+                            refresh();
+                            continue;
+                        }
                     },
                     other => other,
                 };
@@ -2271,12 +2469,23 @@ pub fn run(hidden: bool) -> Result<()> {
     {
         let refresh = Arc::clone(&refresh);
         let shared = Arc::clone(&shared);
+        let weak = window.as_weak();
+        let ticks = std::cell::Cell::new(0u32);
         ticker.start(
             slint::TimerMode::Repeated,
             Duration::from_secs(1),
             move || {
                 tick_pairing(&shared);
                 refresh();
+                // The Watch page keeps its window lists fresh while it shows.
+                ticks.set(ticks.get().wrapping_add(1));
+                if ticks.get().is_multiple_of(WINDOW_LIST_EVERY)
+                    && weak
+                        .upgrade()
+                        .is_some_and(|w| w.window().is_visible() && w.get_pane() == WATCH_PANE)
+                {
+                    ask_for_windows(&shared);
+                }
             },
         );
     }
@@ -2534,7 +2743,7 @@ fn connect_panel(
                 .find(|c| c.id == peer.id)
                 .map(|c| c.device.screens)
                 .unwrap_or_default();
-            crate::viewers::watch_or_show(peer.id, &peer.name, &screens);
+            crate::viewers::watch_main_screen(peer.id, &peer.name, &screens);
         });
     }
     p.on_quit_app(|| {
@@ -2549,6 +2758,26 @@ fn connect_callbacks(
 ) {
     let b = window.global::<Backend>();
 
+    {
+        let (shared, refresh) = (Arc::clone(shared), Arc::clone(refresh));
+        b.on_watch_item(move |id, key| {
+            watch_from_page(&shared, &id, &key);
+            schedule_refresh(&refresh);
+        });
+    }
+    {
+        let refresh = Arc::clone(refresh);
+        b.on_stop_watching(move |id, key| {
+            if let (Some(peer), Some(target)) = (device_id(&id), watch_target(&key)) {
+                crate::viewers::stop(peer, target);
+            }
+            refresh();
+        });
+    }
+    {
+        let shared = Arc::clone(shared);
+        b.on_watch_page_shown(move || ask_for_windows(&shared));
+    }
     {
         let (shared, refresh) = (Arc::clone(shared), Arc::clone(refresh));
         b.on_dismiss_notice(move || {
@@ -3283,6 +3512,7 @@ fn sample_view() -> View {
         },
         layout_note: "Saved on your computers. Move the pointer left to reach Office PC.".into(),
         layout_saved: true,
+        watch_computers: Vec::new(),
         shortcuts: vec![
             ShortcutRow {
                 name: "Take control back".into(),
@@ -3341,6 +3571,60 @@ fn sample_view() -> View {
         setup_titles: Vec::new(),
         setup_next_label: String::new(),
     }
+}
+
+/// The Watch page as the design shows it: a Windows PC with two screens and
+/// a window being watched, and a Linux computer whose desktop asks.
+fn sample_watch_cards() -> Vec<WatchCard> {
+    let screen = |x: f64, width: f64, height: f64, primary: bool| deskmesh_proto::Screen {
+        x,
+        y: 0.0,
+        width,
+        height,
+        scale: 1.0,
+        primary,
+    };
+    let device = |name: &str, os: &str, screens| DeviceInfo {
+        name: name.into(),
+        os: os.into(),
+        app_version: String::new(),
+        screens,
+    };
+    let office = DeviceId::of_certificate(b"Office PC");
+    let devices = [
+        (
+            office,
+            device(
+                "Office PC",
+                "Windows",
+                vec![
+                    screen(0.0, 2560.0, 1440.0, true),
+                    screen(2560.0, 1920.0, 1080.0, false),
+                ],
+            ),
+        ),
+        (
+            DeviceId::of_certificate(b"Dev Box"),
+            device("Dev Box", "Linux", vec![screen(0.0, 1920.0, 1080.0, true)]),
+        ),
+    ];
+    let window = |id: u64, app: &str, title: &str| WindowInfo {
+        id,
+        app: app.into(),
+        title: title.into(),
+        width: 1600,
+        height: 1000,
+    };
+    let windows = vec![
+        window(1, "Visual Studio Code", "main.rs — deskmesh"),
+        window(2, "Outlook", "Inbox — Mail"),
+        window(3, "Excel", "Q4 numbers.xlsx"),
+    ];
+    watch_cards(
+        &devices,
+        |id| (*id == office).then(|| windows.clone()),
+        |id, target| *id == office && target == Target::Window(1),
+    )
 }
 
 /// Renders every screen to PNG files in `dir`, without opening a window.
@@ -3501,6 +3785,17 @@ pub fn snapshot(dir: &str) -> Result<()> {
             false,
         ),
         ("layout", 1, base.clone(), "", false, false),
+        (
+            "watch-page",
+            WATCH_PANE,
+            View {
+                watch_computers: sample_watch_cards(),
+                ..base.clone()
+            },
+            "",
+            false,
+            false,
+        ),
         ("settings", 2, base.clone(), "", false, false),
         ("diagnostics", 3, base.clone(), "", false, false),
         ("about", 4, base.clone(), "", false, false),
@@ -3791,6 +4086,37 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn watch_page_buttons_name_their_screen_or_window() {
+        assert_eq!(watch_target("screen:1"), Some(Target::Screen(1)));
+        assert_eq!(
+            watch_target("window:4294967301"),
+            Some(Target::Window(4_294_967_301))
+        );
+        assert_eq!(watch_target("ask"), None);
+        assert_eq!(watch_target("window:x"), None);
+    }
+
+    #[test]
+    fn the_watch_page_shows_what_is_watched_and_what_is_still_coming() {
+        let cards = sample_watch_cards();
+        assert_eq!(cards.len(), 2);
+        let office = &cards[0];
+        assert!(!office.asks);
+        let titles: Vec<&str> = office.screens.iter().map(|s| s.title.as_str()).collect();
+        assert_eq!(titles, ["Screen 1, main", "Screen 2"]);
+        assert_eq!(office.screens[0].detail, "2560×1440");
+        assert!(office.windows[0].watching, "the window being watched");
+        assert_eq!(office.windows[0].key, "window:1");
+        assert_eq!(office.windows[0].letter, "V");
+        assert!(!office.windows[1].watching);
+        assert_eq!(office.windows_note, "");
+        let linux = &cards[1];
+        assert!(linux.asks, "Linux's desktop asks there");
+        assert_eq!(linux.windows_note, "Looking for windows…");
+        assert_eq!(app_tint("Mail"), app_tint("Mail"), "same app, same color");
+    }
 
     fn device(name: &str) -> DeviceInfo {
         DeviceInfo {

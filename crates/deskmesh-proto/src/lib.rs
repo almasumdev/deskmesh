@@ -10,7 +10,7 @@ mod session;
 
 pub use session::{
     Button, ClipboardData, Course, Edge, LayoutPlace, Motion, PeerStatus, PlaceDetail, Refusal,
-    Session, VideoDown, WatchQuality,
+    Session, VideoDown, WatchQuality, WindowInfo,
 };
 
 /// Version of the peer-to-peer protocol. Goes up when messages are added, which

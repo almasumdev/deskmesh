@@ -6,7 +6,7 @@
 pub mod capture;
 pub mod codec;
 
-pub use capture::{Capture, CaptureOptions};
+pub use capture::{Capture, CaptureOptions, CaptureTarget, ShareableWindow, list_windows};
 pub use codec::{Encoded, Picture, Rgb, Settings, VideoDecoder, VideoEncoder};
 
 /// Why Watch couldn't do something, in words for the user.

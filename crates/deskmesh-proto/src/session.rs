@@ -217,6 +217,53 @@ pub enum Session {
         edge: Edge,
         position: f64,
     },
+    /// Watcher → watched: which windows could be watched? Answered with
+    /// [`Session::WatchList`]. Sent every few seconds while the Watch page is
+    /// open, so the list follows windows opening and closing.
+    WatchListRequest,
+    /// Watched → watcher: the windows that can be watched now, sorted by app.
+    /// Only ordinary app windows that can be seen: never DeskMesh's own, the
+    /// desktop, menu bars or windows with no size.
+    WatchList {
+        windows: Vec<WindowInfo>,
+    },
+    /// Watcher → watched: like [`Session::WatchStart`], but pictures of one
+    /// window, by its `id` in [`Session::WatchList`].
+    WatchStartWindow {
+        watch: u32,
+        window: u64,
+        quality: WatchQuality,
+    },
+}
+
+/// A window that can be watched, as [`Session::WatchList`] gives it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowInfo {
+    /// The system's own number for the window, which stays the same while it
+    /// is open.
+    pub id: u64,
+    /// The app it belongs to, like "Mail".
+    pub app: String,
+    pub title: String,
+    /// Its size in pixels.
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Session {
+    /// Whether this is about Watch, which the app handles, rather than the
+    /// keyboard and mouse.
+    pub fn is_watch(&self) -> bool {
+        matches!(
+            self,
+            Self::WatchStart { .. }
+                | Self::WatchStop { .. }
+                | Self::WatchEnded { .. }
+                | Self::WatchListRequest
+                | Self::WatchList { .. }
+                | Self::WatchStartWindow { .. }
+        )
+    }
 }
 
 /// What a watcher wants the pictures to be like.
@@ -454,6 +501,21 @@ mod tests {
             }),
             21
         );
+        let quality = WatchQuality {
+            max_width: 0,
+            max_height: 0,
+            fps: 0,
+            kbps: 0,
+            show_pointer: false,
+        };
+        assert_eq!(
+            place(Session::WatchStart {
+                watch: 0,
+                screen: 0,
+                quality
+            }),
+            22
+        );
         assert_eq!(place(Session::WatchStop { watch: 0 }), 23);
         assert_eq!(
             place(Session::EnterView {
@@ -470,6 +532,43 @@ mod tests {
                 position: 0.0
             }),
             26
+        );
+        assert_eq!(place(Session::WatchListRequest), 27);
+        assert_eq!(
+            place(Session::WatchList {
+                windows: Vec::new()
+            }),
+            28
+        );
+        assert_eq!(
+            place(Session::WatchStartWindow {
+                watch: 0,
+                window: 0,
+                quality
+            }),
+            29
+        );
+    }
+
+    #[test]
+    fn watch_messages_go_to_the_app_and_the_rest_to_the_keyboard_and_mouse() {
+        assert!(Session::WatchListRequest.is_watch());
+        assert!(
+            Session::WatchList {
+                windows: Vec::new()
+            }
+            .is_watch()
+        );
+        assert!(Session::WatchStop { watch: 1 }.is_watch());
+        assert!(!Session::Leave.is_watch());
+        assert!(!Session::Scroll { dx: 0.0, dy: 1.0 }.is_watch());
+        assert!(
+            !Session::LeftView {
+                edge: Edge::Left,
+                position: 0.0
+            }
+            .is_watch(),
+            "pointer handoff is the keyboard and mouse's"
         );
     }
 

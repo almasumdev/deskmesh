@@ -1,22 +1,41 @@
-//! Watch: seeing another computer's screen in a window here, and letting other
-//! computers see this one's.
+//! Watch: seeing another computer's screen or window in a window here, and
+//! letting other computers see this one's.
 //!
-//! The watcher asks with [`Session::WatchStart`]; the watched computer opens
-//! a connection of its own and sends compressed pictures on it. It keeps at
-//! most [`IN_FLIGHT`] pictures on the way: on a slow network the watcher gets
+//! The watcher asks with [`Session::WatchStart`] or
+//! [`Session::WatchStartWindow`]; the watched computer opens a connection of
+//! its own and sends compressed pictures on it. It keeps at most
+//! [`IN_FLIGHT`] pictures on the way: on a slow network the watcher gets
 //! fewer pictures, never late ones, and the pointer's packets never wait
 //! behind a pile of video.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use deskmesh_net::{DeviceId, Node, NodeEvent, VideoFrame, VideoLink};
-use deskmesh_proto::{Screen, Session, VideoDown, WatchQuality};
-use deskmesh_watch::{Capture, CaptureOptions, Picture, Settings, VideoDecoder, VideoEncoder};
+use deskmesh_proto::{Screen, Session, VideoDown, WatchQuality, WindowInfo};
+use deskmesh_watch::{
+    Capture, CaptureOptions, CaptureTarget, Picture, Settings, ShareableWindow, VideoDecoder,
+    VideoEncoder,
+};
 use slint::{Rgb8Pixel, SharedPixelBuffer};
 use tokio::sync::{Notify, mpsc};
+
+/// What a watcher looks at on the other computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Target {
+    /// A screen, by its place in the other computer's
+    /// [`deskmesh_proto::DeviceInfo::screens`].
+    Screen(u32),
+    /// A window, by its id in that computer's [`Session::WatchList`].
+    Window(u64),
+}
+
+/// The most windows a list carries; past this nobody scrolls anyway.
+const MOST_WINDOWS: usize = 80;
+/// Window titles longer than this are cut, as nobody sees the end of them.
+const LONGEST_TITLE: usize = 200;
 
 /// Pictures sent but not yet shown on the other side.
 const IN_FLIGHT: u32 = 2;
@@ -54,6 +73,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 struct Viewer {
     peer: DeviceId,
+    target: Target,
     /// Replies to the watched computer, once its pictures are coming.
     reply: Option<mpsc::UnboundedSender<VideoDown>>,
 }
@@ -67,6 +87,11 @@ pub struct WatchHub {
     viewers: Mutex<HashMap<u32, Viewer>>,
     /// Computers watching this one, each stopped by its notify.
     sources: Mutex<HashMap<(DeviceId, u32), Arc<Notify>>>,
+    /// The windows each other computer last said could be watched.
+    windows: Mutex<HashMap<DeviceId, Vec<WindowInfo>>>,
+    /// Computers this one is listing its windows for right now, so a slow
+    /// answer isn't asked for again before it's done.
+    listing: Mutex<HashSet<DeviceId>>,
 }
 
 impl WatchHub {
@@ -78,22 +103,36 @@ impl WatchHub {
             next_watch: AtomicU32::new(1),
             viewers: Mutex::new(HashMap::new()),
             sources: Mutex::new(HashMap::new()),
+            windows: Mutex::new(HashMap::new()),
+            listing: Mutex::new(HashSet::new()),
         })
     }
 
-    /// Starts watching `screen` of `peer`; pictures go to the sink under the
+    /// Starts watching `target` on `peer`; pictures go to the sink under the
     /// number this returns.
-    pub fn watch(&self, peer: DeviceId, screen: u32, quality: WatchQuality) -> u32 {
+    pub fn watch(&self, peer: DeviceId, target: Target, quality: WatchQuality) -> u32 {
         let watch = self.next_watch.fetch_add(1, Ordering::Relaxed);
-        lock(&self.viewers).insert(watch, Viewer { peer, reply: None });
-        if !self.node.send(
-            &peer,
-            Session::WatchStart {
+        lock(&self.viewers).insert(
+            watch,
+            Viewer {
+                peer,
+                target,
+                reply: None,
+            },
+        );
+        let ask = match target {
+            Target::Screen(screen) => Session::WatchStart {
                 watch,
                 screen,
                 quality,
             },
-        ) {
+            Target::Window(window) => Session::WatchStartWindow {
+                watch,
+                window,
+                quality,
+            },
+        };
+        if !self.node.send(&peer, ask) {
             lock(&self.viewers).remove(&watch);
             (self.sink)(
                 watch,
@@ -106,6 +145,25 @@ impl WatchHub {
     /// Whether pictures of `peer` are coming or asked for.
     pub fn watching(&self, peer: &DeviceId) -> bool {
         lock(&self.viewers).values().any(|v| v.peer == *peer)
+    }
+
+    /// Whether pictures of `target` on `peer` are coming or asked for.
+    pub fn watching_target(&self, peer: &DeviceId, target: Target) -> bool {
+        lock(&self.viewers)
+            .values()
+            .any(|v| v.peer == *peer && v.target == target)
+    }
+
+    /// Asks `peer` which of its windows can be watched; the answer turns up
+    /// in [`Self::windows_of`].
+    pub fn ask_for_windows(&self, peer: &DeviceId) {
+        self.node.send(peer, Session::WatchListRequest);
+    }
+
+    /// The windows `peer` last said could be watched, or `None` before it has
+    /// said.
+    pub fn windows_of(&self, peer: &DeviceId) -> Option<Vec<WindowInfo>> {
+        lock(&self.windows).get(peer).cloned()
     }
 
     pub fn is_live(&self, watch: u32) -> bool {
@@ -138,7 +196,26 @@ impl WatchHub {
                         screen,
                         quality,
                     },
-            } => self.start_source(id, watch, screen, quality),
+            } => self.start_source(id, watch, Target::Screen(screen), quality),
+            NodeEvent::Session {
+                id,
+                msg:
+                    Session::WatchStartWindow {
+                        watch,
+                        window,
+                        quality,
+                    },
+            } => self.start_source(id, watch, Target::Window(window), quality),
+            NodeEvent::Session {
+                id,
+                msg: Session::WatchListRequest,
+            } => self.send_window_list(id),
+            NodeEvent::Session {
+                id,
+                msg: Session::WatchList { windows },
+            } => {
+                lock(&self.windows).insert(id, windows);
+            }
             NodeEvent::Session {
                 id,
                 msg: Session::WatchStop { watch },
@@ -191,22 +268,43 @@ impl WatchHub {
             }
             *peer != id
         });
+        lock(&self.windows).remove(&id);
     }
 
     // The watched side.
+
+    /// Answers [`Session::WatchListRequest`]. Listing can take macOS a moment,
+    /// so it happens off the network's threads.
+    fn send_window_list(self: &Arc<Self>, id: DeviceId) {
+        if !lock(&self.listing).insert(id) {
+            return;
+        }
+        let hub = Arc::clone(self);
+        tokio::spawn(async move {
+            let listed = tokio::task::spawn_blocking(deskmesh_watch::list_windows).await;
+            lock(&hub.listing).remove(&id);
+            let windows = match listed {
+                Ok(Ok(windows)) => windows_to_send(windows),
+                // Says nothing rather than an empty list, which would read as
+                // "no windows open".
+                _ => return,
+            };
+            hub.node.send(&id, Session::WatchList { windows });
+        });
+    }
 
     fn start_source(
         self: &Arc<Self>,
         id: DeviceId,
         watch: u32,
-        screen: u32,
+        target: Target,
         quality: WatchQuality,
     ) {
         let stop = Arc::new(Notify::new());
         lock(&self.sources).insert((id, watch), Arc::clone(&stop));
         let hub = Arc::clone(self);
         tokio::spawn(async move {
-            let result = hub.run_source(id, watch, screen, quality, &stop).await;
+            let result = hub.run_source(id, watch, target, quality, &stop).await;
             lock(&hub.sources).remove(&(id, watch));
             if let Err(reason) = result {
                 hub.node.send(&id, Session::WatchEnded { watch, reason });
@@ -218,17 +316,14 @@ impl WatchHub {
         &self,
         id: DeviceId,
         watch: u32,
-        screen: u32,
+        target: Target,
         quality: WatchQuality,
         stop: &Notify,
     ) -> Result<(), String> {
-        let screen = self
-            .screens
-            .get(screen as usize)
-            .cloned()
-            .ok_or("That screen isn't connected any more.")?;
+        let (target, scale) =
+            capture_target(&self.screens, target).ok_or("That screen isn't connected any more.")?;
         let pump = Arc::new(Pump::new(quality));
-        let mut capture = Some(start_capture(&screen, quality, &pump).await?);
+        let mut capture = Some(start_capture(target, scale, quality, &pump).await?);
         let mut out = self
             .node
             .open_video(id, watch)
@@ -261,7 +356,7 @@ impl WatchHub {
                             != (new.max_width, new.max_height, new.fps, new.show_pointer);
                         if looks_different {
                             drop(capture.take());
-                            capture = Some(start_capture(&screen, new, &pump).await?);
+                            capture = Some(start_capture(target, scale, new, &pump).await?);
                         }
                     }
                     // The watcher closed the window or went away.
@@ -410,14 +505,45 @@ fn settings_for(quality: WatchQuality) -> Settings {
     }
 }
 
+/// What to capture for `target`, and at what scale. A window may sit on any
+/// screen, so it takes the sharpest one's scale; a picture too big for that
+/// is made smaller anyway.
+fn capture_target(screens: &[Screen], target: Target) -> Option<(CaptureTarget, f64)> {
+    match target {
+        Target::Screen(i) => screens
+            .get(i as usize)
+            .map(|s| (CaptureTarget::Screen { origin: (s.x, s.y) }, s.scale)),
+        Target::Window(id) => Some((
+            CaptureTarget::Window(id),
+            screens.iter().map(|s| s.scale).fold(1.0, f64::max),
+        )),
+    }
+}
+
+/// The list as it goes to the watcher: a sensible length, titles cut short.
+fn windows_to_send(windows: Vec<ShareableWindow>) -> Vec<WindowInfo> {
+    windows
+        .into_iter()
+        .take(MOST_WINDOWS)
+        .map(|w| WindowInfo {
+            id: w.id,
+            app: w.app.chars().take(LONGEST_TITLE).collect(),
+            title: w.title.chars().take(LONGEST_TITLE).collect(),
+            width: w.width,
+            height: w.height,
+        })
+        .collect()
+}
+
 async fn start_capture(
-    screen: &Screen,
+    target: CaptureTarget,
+    scale: f64,
     quality: WatchQuality,
     pump: &Arc<Pump>,
 ) -> Result<Capture, String> {
     let options = CaptureOptions {
-        screen_origin: (screen.x, screen.y),
-        scale: screen.scale,
+        target,
+        scale,
         max_size: (
             usize::from(quality.max_width),
             usize::from(quality.max_height),
@@ -510,5 +636,106 @@ fn decode_pictures(
                 let _ = replies.send(VideoDown::Keyframe);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn screen(x: f64, scale: f64) -> Screen {
+        Screen {
+            x,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+            scale,
+            primary: x == 0.0,
+        }
+    }
+
+    #[test]
+    fn a_screen_is_captured_by_its_place_and_a_window_at_the_sharpest_scale() {
+        let screens = [screen(0.0, 1.0), screen(1920.0, 2.0)];
+        assert_eq!(
+            capture_target(&screens, Target::Screen(1)),
+            Some((
+                CaptureTarget::Screen {
+                    origin: (1920.0, 0.0)
+                },
+                2.0
+            ))
+        );
+        assert_eq!(capture_target(&screens, Target::Screen(2)), None);
+        assert_eq!(
+            capture_target(&screens, Target::Window(42)),
+            Some((CaptureTarget::Window(42), 2.0))
+        );
+    }
+
+    #[test]
+    fn the_window_list_stays_a_sensible_size() {
+        let windows = (0..100)
+            .map(|id| ShareableWindow {
+                id,
+                app: "Notes".into(),
+                title: "x".repeat(500),
+                width: 800,
+                height: 600,
+            })
+            .collect();
+        let sent = windows_to_send(windows);
+        assert_eq!(sent.len(), MOST_WINDOWS);
+        assert_eq!(sent[0].title.chars().count(), LONGEST_TITLE);
+        assert_eq!(sent[0].app, "Notes");
+    }
+
+    #[tokio::test]
+    async fn a_window_list_is_kept_until_its_computer_goes() {
+        let dir = std::env::temp_dir().join(format!("deskmesh-watch-test-{}", std::process::id()));
+        let (node, _events) = Node::start(deskmesh_net::NodeConfig {
+            dir: dir.clone(),
+            port: 0,
+            device: deskmesh_proto::DeviceInfo {
+                name: "This computer".into(),
+                os: "macOS".into(),
+                app_version: String::new(),
+                screens: Vec::new(),
+            },
+            discovery: false,
+        })
+        .unwrap();
+        let hub = WatchHub::new(node.clone(), Vec::new(), Arc::new(|_, _| {}));
+        let other = DeviceId::of_certificate(b"the other computer");
+        assert_eq!(hub.windows_of(&other), None, "nothing said yet");
+        let windows = vec![WindowInfo {
+            id: 7,
+            app: "Mail".into(),
+            title: "Inbox".into(),
+            width: 900,
+            height: 700,
+        }];
+        let taken = hub.on_event(NodeEvent::Session {
+            id: other,
+            msg: Session::WatchList {
+                windows: windows.clone(),
+            },
+        });
+        assert!(taken.is_none(), "Watch takes its own messages");
+        assert_eq!(hub.windows_of(&other), Some(windows));
+        let leave = hub.on_event(NodeEvent::Session {
+            id: other,
+            msg: Session::Leave,
+        });
+        assert!(leave.is_some(), "and hands back the rest");
+        let gone = hub.on_event(NodeEvent::Disconnected {
+            id: other,
+            name: "Other".into(),
+            reason: "test".into(),
+        });
+        assert!(gone.is_some(), "others need to hear of it too");
+        assert_eq!(hub.windows_of(&other), None);
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

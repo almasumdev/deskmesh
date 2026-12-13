@@ -27,11 +27,24 @@ pub enum Capture {
 
 impl Capture {
     pub fn start(options: &CaptureOptions, on_frame: OnFrame) -> Result<Self> {
+        if screen_origin(options).is_none() {
+            return Err(WatchError(
+                "Watching a single window of a Linux computer isn't possible yet".into(),
+            ));
+        }
         if wayland_session() {
             wayland::Capture::start(options, on_frame).map(|c| Self::Wayland { _capture: c })
         } else {
             x11::Capture::start(options, on_frame).map(|c| Self::X11 { _capture: c })
         }
+    }
+}
+
+/// The top left of the screen asked for, or `None` for a single window.
+fn screen_origin(options: &CaptureOptions) -> Option<(f64, f64)> {
+    match options.target {
+        super::CaptureTarget::Screen { origin } => Some(origin),
+        super::CaptureTarget::Window(_) => None,
     }
 }
 
@@ -458,7 +471,10 @@ mod wayland {
 
     impl Capture {
         pub fn start(options: &CaptureOptions, on_frame: OnFrame) -> Result<Self> {
-            let (origin, show_pointer) = (options.screen_origin, options.show_pointer);
+            let (origin, show_pointer) = (
+                super::screen_origin(options).unwrap_or_default(),
+                options.show_pointer,
+            );
             let (reply, answer) = mpsc::channel();
             runtime()?.spawn(async move {
                 let shared = share(origin, show_pointer).await;
@@ -921,7 +937,11 @@ mod x11 {
             let order = pixel_order(&conn, screen).ok_or_else(|| {
                 WatchError("this screen's colours aren't laid out in a way Watch can read".into())
             })?;
-            let area = area_at(&conn, root, options.screen_origin)?;
+            let area = area_at(
+                &conn,
+                root,
+                super::screen_origin(options).unwrap_or_default(),
+            )?;
             // XFixes answers nothing before it's told which version is spoken.
             let pointer = options.show_pointer
                 && conn
@@ -1162,7 +1182,7 @@ mod x11 {
         fn copies_an_x11_screen() {
             let (frames, came) = mpsc::sync_channel(4);
             let options = CaptureOptions {
-                screen_origin: (0.0, 0.0),
+                target: crate::capture::CaptureTarget::Screen { origin: (0.0, 0.0) },
                 scale: 1.0,
                 max_size: (1280, 720),
                 fps: 10,

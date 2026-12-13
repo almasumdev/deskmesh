@@ -1,4 +1,5 @@
-//! The windows showing other computers' screens, on the window thread.
+//! The windows showing other computers' screens and windows, on the window
+//! thread.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -12,7 +13,7 @@ use slint::winit_030::WinitWindowAccessor;
 use slint::{CloseRequestResponse, ComponentHandle, Image};
 
 use crate::gui::WatchWindow;
-use crate::watch::{ViewerUpdate, WatchHub};
+use crate::watch::{Target, ViewerUpdate, WatchHub};
 
 static HUB: OnceLock<Arc<WatchHub>> = OnceLock::new();
 
@@ -27,8 +28,8 @@ const VIEWS_CHECK: Duration = Duration::from_millis(100);
 struct Viewer {
     window: WatchWindow,
     peer: DeviceId,
-    /// Which of the peer's screens it shows.
-    screen: u32,
+    /// Which of the peer's screens or windows it shows.
+    target: Target,
     /// What Auto quality is asking for now.
     auto_kbps: u32,
 }
@@ -98,8 +99,13 @@ fn tell_sharing() {
 }
 
 /// Where a window's picture is on this computer's desktop, if the pointer
-/// may go into it: there's a picture, view only is off, and the window shows.
+/// may go into it: it shows a screen, there's a picture, view only is off, and
+/// the window shows. A single window is only watched for now: the pointer
+/// enters another computer by a screen, which a window's picture isn't.
 fn view_area(watch: u32, viewer: &Viewer) -> Option<ViewArea> {
+    let Target::Screen(screen) = viewer.target else {
+        return None;
+    };
     let window = &viewer.window;
     let shown = window.window().is_visible() && !window.window().is_minimized();
     if window.get_view_only() || !window.get_has_picture() || !shown {
@@ -158,7 +164,7 @@ fn view_area(watch: u32, viewer: &Viewer) -> Option<ViewArea> {
     Some(ViewArea {
         id: watch,
         peer: viewer.peer,
-        screen: viewer.screen,
+        screen,
         area,
         picture: rect(
             window.get_pic_x(),
@@ -205,44 +211,100 @@ fn quality_of(window: &WatchWindow, auto_kbps: u32) -> WatchQuality {
     }
 }
 
-/// Brings forward the window showing `peer`'s main screen, or opens one.
-pub fn watch_or_show(peer: DeviceId, name: &str, screens: &[Screen]) {
-    let Some(hub) = hub() else { return };
-    let open = WINDOWS.with(|w| {
-        let windows = w.borrow();
-        windows
+/// What a screen is called, on the Watch page and in its window: just "Main
+/// screen" when there's one, otherwise numbered with the main one marked.
+pub fn screen_label(screens: &[Screen], index: usize) -> String {
+    match screens.get(index) {
+        _ if screens.len() <= 1 => "Main screen".to_string(),
+        Some(screen) if screen.primary => format!("Screen {}, main", index + 1),
+        _ => format!("Screen {}", index + 1),
+    }
+}
+
+/// The open window showing `target` on `peer`, or with no target any window
+/// showing `peer`.
+fn open_for(hub: &WatchHub, peer: DeviceId, target: Option<Target>) -> Option<WatchWindow> {
+    WINDOWS.with(|w| {
+        w.borrow()
             .iter()
-            .find(|(watch, v)| v.peer == peer && hub.is_live(**watch))
+            .find(|(watch, v)| {
+                v.peer == peer && target.is_none_or(|t| v.target == t) && hub.is_live(**watch)
+            })
             .map(|(_, v)| v.window.clone_strong())
-    });
-    if let Some(window) = open {
-        let _ = window.show();
-        deskmesh_platform::bring_to_front();
+    })
+}
+
+fn bring_forward(window: &WatchWindow) {
+    let _ = window.show();
+    deskmesh_platform::bring_to_front();
+}
+
+/// Brings forward the window showing `target` on `peer`, or opens one.
+/// `place` names the target in the window, like "Screen 2" or a window title.
+pub fn watch_or_show(peer: DeviceId, name: &str, target: Target, place: &str) {
+    let Some(hub) = hub() else { return };
+    if let Some(window) = open_for(hub, peer, Some(target)) {
+        bring_forward(&window);
+        return;
+    }
+    if let Err(e) = open_window(hub, peer, name, target, place) {
+        eprintln!("couldn't open the Watch window: {e}");
+    }
+}
+
+/// The tray panel's Watch button: brings forward whatever of `peer` is being
+/// watched, or else opens its main screen.
+pub fn watch_main_screen(peer: DeviceId, name: &str, screens: &[Screen]) {
+    let Some(hub) = hub() else { return };
+    if let Some(window) = open_for(hub, peer, None) {
+        bring_forward(&window);
         return;
     }
     let screen = screens.iter().position(|s| s.primary).unwrap_or(0);
-    let place = if screens.len() > 1 {
-        format!("Screen {}", screen + 1)
-    } else {
-        "Main screen".to_string()
-    };
-    if let Err(e) = open_window(hub, peer, name, screen as u32, &place) {
-        eprintln!("couldn't open the Watch window: {e}");
+    watch_or_show(
+        peer,
+        name,
+        Target::Screen(screen as u32),
+        &screen_label(screens, screen),
+    );
+}
+
+/// Stops watching `target` on `peer` and closes its window.
+pub fn stop(peer: DeviceId, target: Target) {
+    let Some(hub) = hub() else { return };
+    let closed: Vec<Viewer> = WINDOWS.with(|w| {
+        let mut windows = w.borrow_mut();
+        let watches: Vec<u32> = windows
+            .iter()
+            .filter(|(_, v)| v.peer == peer && v.target == target)
+            .map(|(watch, _)| *watch)
+            .collect();
+        watches
+            .into_iter()
+            .filter_map(|watch| {
+                hub.stop(watch);
+                windows.remove(&watch)
+            })
+            .collect()
+    });
+    for viewer in closed {
+        let _ = viewer.window.hide();
     }
+    tell_sharing();
 }
 
 fn open_window(
     hub: &Arc<WatchHub>,
     peer: DeviceId,
     name: &str,
-    screen: u32,
+    target: Target,
     place: &str,
 ) -> Result<(), slint::PlatformError> {
     let window = WatchWindow::new()?;
     window.set_computer(name.into());
     window.set_place(place.into());
     window.set_message(format!("Connecting to {name}…").into());
-    let watch = hub.watch(peer, screen, quality_of(&window, AUTO_START_KBPS));
+    let watch = hub.watch(peer, target, quality_of(&window, AUTO_START_KBPS));
     {
         let hub = Arc::clone(hub);
         window.on_quality_changed(move || {
@@ -277,7 +339,7 @@ fn open_window(
             Viewer {
                 window,
                 peer,
-                screen,
+                target,
                 auto_kbps: AUTO_START_KBPS,
             },
         );
@@ -350,5 +412,21 @@ mod tests {
         assert_eq!(auto_step(6000, ms(30)), None);
         assert_eq!(auto_step(10_000, ms(5)), None);
         assert_eq!(auto_step(1500, ms(200)), None);
+    }
+
+    #[test]
+    fn screens_are_named_main_or_by_number() {
+        let screen = |primary| Screen {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+            scale: 1.0,
+            primary,
+        };
+        assert_eq!(screen_label(&[screen(true)], 0), "Main screen");
+        let two = [screen(false), screen(true)];
+        assert_eq!(screen_label(&two, 0), "Screen 1");
+        assert_eq!(screen_label(&two, 1), "Screen 2, main");
     }
 }

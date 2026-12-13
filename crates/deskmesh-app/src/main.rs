@@ -47,8 +47,10 @@ fn main() -> ExitCode {
         ["--hidden"] => gui::run(true),
         ["ui-snapshot", dir] => gui::snapshot(dir),
         ["watch-test", "net"] => watchtest::run_net(),
-        ["watch-test", dir] => watchtest::run(dir, false),
-        ["watch-test", dir, "software"] => watchtest::run(dir, true),
+        ["watch-test", "windows"] => watchtest::list(),
+        ["watch-test", dir] => watchtest::run(dir, None, false),
+        ["watch-test", dir, "software"] => watchtest::run(dir, None, true),
+        ["watch-test", dir, window] => watchtest::run(dir, Some(window), false),
         // The tray panel on a Linux desktop with Wayland, started by the app.
         ["tray-panel"] => panel_helper::run(),
         // Asked by the app in a new process each time, because a running process

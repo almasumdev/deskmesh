@@ -2,6 +2,16 @@
 
 All notable changes to DeskMesh. Versions follow [semantic versioning](https://semver.org) while in 0.x: a new minor version may need every computer updated, and a patch version never does.
 
+## 0.1.25 (13 December 2026)
+
+Watch, finished: single windows work like screens, on every system.
+
+- **Use a watched window like a screen.** With View only off, moving the pointer onto a watched window puts it in that window on the other computer, at the same spot, even after the window moves. Leaving the window brings the pointer back beside the picture.
+- **A closed window says so.** When a watched window closes, the Watch window tells you instead of keeping the last picture.
+- **Linux: single windows.** On X11, every app window is listed and can be watched, even behind other windows. On Wayland, "Pick a window…" lets you choose one in the desktop's own dialog, once.
+- **Watching from Linux on Wayland.** DeskMesh can't follow the pointer on a Wayland desktop, so the Watch window itself now sends the pointer, clicks, scrolling and keys to the computer it shows while you use it. Keys held when you leave the window are let go.
+- Pointing into a watched window, and controlling from Wayland, need 0.1.25 on both computers; watching works with 0.1.24. Everything else works with 0.1.14 and newer (protocol 13, compatible with 9).
+
 ## 0.1.24 (13 December 2026)
 
 Watch: see another computer's screen, and use it, in a window.

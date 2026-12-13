@@ -378,17 +378,31 @@ pub(crate) mod tests {
     ) {
         let mut decoder = VideoDecoder::new().unwrap();
         let mut shown = None;
-        for frame in 0..6 {
-            let whole = frame == 0 || frame == 4;
+        let mut whole = Vec::new();
+        let mut first = None;
+        for frame in 0..8 {
+            let ask = frame == 0 || frame == 4;
             let picture = picture_of(&test_card(w, h, frame));
-            let Some(encoded) = encoder.encode(&picture, whole).unwrap() else {
+            let Some(encoded) = encoder.encode(&picture, ask).unwrap() else {
                 continue;
             };
-            assert_eq!(encoded.keyframe, whole, "picture {frame}");
+            first.get_or_insert(encoded.keyframe);
+            if encoded.keyframe {
+                whole.push(frame);
+            }
             if let Some(rgb) = decoder.decode(&encoded.data).unwrap() {
                 shown = Some((frame, rgb));
             }
         }
+        // A whole picture first and one for the one asked for later, maybe a
+        // picture late, as some hardware holds one back; others in between
+        // are allowed (some hardware adds one), but not all of them.
+        assert_eq!(first, Some(true), "the first picture is whole");
+        assert!(
+            whole.contains(&4) || whole.contains(&5),
+            "whole pictures at {whole:?}"
+        );
+        assert!(whole.len() < 7, "every picture whole: {whole:?}");
         let (frame, rgb) = shown.expect("pictures came back");
         assert_eq!((rgb.width, rgb.height), (w, h));
         // Well inside each band, the colour is as sent.

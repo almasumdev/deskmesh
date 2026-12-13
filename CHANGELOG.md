@@ -2,6 +2,13 @@
 
 All notable changes to DeskMesh. Versions follow [semantic versioning](https://semver.org) while in 0.x: a new minor version may need every computer updated, and a patch version never does.
 
+## 0.1.31 (13 December 2026)
+
+- **Windows: typing reaches the other computers while a DeskMesh window is in front.** With the main window or a Watch window active on Windows, the pointer crossed but keys stayed behind: the window toolkit signed DeskMesh up for raw keyboard input, and Windows then skips DeskMesh's own key hook while one of its windows is in front. DeskMesh now signs that off as it starts.
+- **Windows: updating works when DeskMesh was started by its own updater.** "The update didn't finish" came from Windows refusing to start the installer ("The request is not supported"), because the app passed on console handles it had been given that were no longer valid. Programs DeskMesh starts no longer get them. This fix takes effect from the next update after this one, so 0.1.30 on Windows may need this version installed by hand.
+- **A Watch that can't open its picture connection says where it tried,** to tell a firewall from a network problem.
+- Works with 0.1.14 and newer (protocol 14, compatible with 9).
+
 ## 0.1.30 (13 December 2026)
 
 - **The full-screen Watch bar holds still.** Pointing at one of its buttons counted as leaving the bar, so it slid away under the click and came back. It now stays while the pointer is anywhere on it or in one of its menus, and goes a moment after the pointer leaves.

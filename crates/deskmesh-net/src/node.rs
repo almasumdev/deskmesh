@@ -513,9 +513,11 @@ impl Node {
         let connecting = endpoint
             .connect(addr, tls::SERVER_NAME)
             .map_err(connection_error)?;
+        // The address goes in the message: a firewall letting only the
+        // installed program take new connections shows up as a timeout here.
         let conn = tokio::time::timeout(CONNECT_TIMEOUT, connecting)
             .await
-            .map_err(|_| NetError::Connection("timed out".into()))?
+            .map_err(|_| NetError::Connection(format!("timed out reaching {addr}")))?
             .map_err(connection_error)?;
         if tls::peer_id(&conn)? != id {
             conn.close(CLOSE_NORMAL.into(), b"wrong device");

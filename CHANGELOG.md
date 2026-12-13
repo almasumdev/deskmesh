@@ -2,6 +2,18 @@
 
 All notable changes to DeskMesh. Versions follow [semantic versioning](https://semver.org) while in 0.x: a new minor version may need every computer updated, and a patch version never does.
 
+## 0.1.35 (14 December 2026)
+
+- **Prompts between computers no longer slow down the pointer.** Claude Code answering a prompt from another computer now runs at low priority, along with everything it starts, so the keyboard and mouse always come first. Before, a prompt starting up could make the pointer jump back out when moving onto that computer.
+- **Carrying on an old conversation is surer.** Claude Code finds a conversation again only from the folder it worked in, so a prompt for one now always runs there. A conversation that isn't on that computer, or whose folder is gone, gets a clear answer instead of a confusing failure, and so does a new conversation in a folder that doesn't exist.
+- **A conversation open in a window is left alone.** Carrying on a conversation that changed in the last two minutes, other than by a prompt from another computer, is refused with a pointer to working in a copy, so two can't write one conversation at once. Carrying on straight after an earlier prompt, or after working in a copy, still works.
+- **A prompt can't get stuck.** Something Claude Code started that kept running after it finished, a tool server say, could hold the answer back for good and block that conversation. The answer now comes anyway, and on Mac and Linux what was left running is stopped.
+- Folders can be written as `~/projects/app` or relative to home, a blank one means the one set on that computer, and `claude = "claude"` in agent.toml is looked up on the path.
+- The list of conversations says how many minutes ago each changed.
+- `deskmesh agent status` starts Claude Code once to show it really runs, with its version, and gives up after 20 seconds.
+- Ready for more assistants than Claude Code later: what is particular to Claude Code is now kept on its own.
+- Works with 0.1.14 and newer (protocol 15, compatible with 9). Prompts work with 0.1.34 and newer.
+
 ## 0.1.34 (14 December 2026)
 
 - **Prompts between computers now arrive.** In 0.1.33 the part of DeskMesh that handles the keyboard and mouse kept prompts for Claude to itself and dropped them, so asking another computer's Claude timed out with no answer. They now reach Claude on the other computer, and the answer comes back.

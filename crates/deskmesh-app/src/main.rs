@@ -48,7 +48,15 @@ fn agent_command(args: &[&str]) -> Result<(), Box<dyn Error>> {
                 return Err(format!("{} isn't a folder", folder.display()).into());
             }
             settings.enabled = true;
-            settings.folder = Some(folder.canonicalize()?.display().to_string());
+            let full = folder.canonicalize()?.display().to_string();
+            // Windows gives a \\?\C:\… path, which Claude Code would file
+            // conversations under apart from the person's own.
+            let full = match full.strip_prefix(r"\\?\") {
+                Some(share) if share.starts_with(r"UNC\") => format!(r"\\{}", &share[4..]),
+                Some(rest) => rest.to_string(),
+                None => full,
+            };
+            settings.folder = Some(full);
         }
         ["off"] => settings.enabled = false,
         ["status"] => {}
@@ -68,10 +76,17 @@ fn agent_command(args: &[&str]) -> Result<(), Box<dyn Error>> {
     if let Some(folder) = &settings.folder {
         println!("New conversations start in: {folder}");
     }
-    match agent::find_claude(settings.claude.as_deref()) {
-        Some(claude) => println!("Claude Code: {}", claude.display()),
+    let assistant = agent::assistant();
+    let name = assistant.name();
+    let set = settings.claude.as_deref().filter(|s| !s.trim().is_empty());
+    match assistant.find(set) {
+        Some(program) => match agent::check_starts(&program) {
+            Ok(version) => println!("{name}: {} ({version})", program.display()),
+            Err(why) => println!("{name}: {} doesn't start: {why}", program.display()),
+        },
         None => println!(
-            "Claude Code: not found (set claude = \"…\" in {})",
+            "{name}: not found (set {} = \"…\" in {})",
+            assistant.program_setting(),
             agent::AgentSettings::path().display()
         ),
     }

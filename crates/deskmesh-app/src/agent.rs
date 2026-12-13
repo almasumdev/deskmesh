@@ -13,7 +13,14 @@
 //! The running side: only when its person turned it on in `agent.toml` in the
 //! settings folder. It starts Claude Code with no window (`claude -p`), with
 //! the folder's own permission settings: whatever nobody is there to allow is
-//! refused, never waited for.
+//! refused, never waited for. It runs at low priority, so keyboard and mouse
+//! sharing stay smooth while it works.
+//!
+//! What is particular to Claude Code is in [`claude`], behind [`Assistant`].
+//! Another assistant, Codex say, is one more [`Assistant`], plus a message that
+//! names which one a prompt is for, for computers new enough to know it.
+
+mod claude;
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -34,7 +41,7 @@ use tokio::sync::oneshot;
 /// The longest one prompt may run before Claude is stopped.
 const RUN_FOR_AT_MOST: Duration = Duration::from_secs(60 * 60);
 /// How much of an answer travels; the rest is cut, saying so.
-const LONGEST_ANSWER: usize = 512 * 1024;
+pub(crate) const LONGEST_ANSWER: usize = 512 * 1024;
 /// How many conversations a list gives.
 const SESSIONS_LISTED: usize = 30;
 /// How long the asking side waits for a list of conversations.
@@ -95,6 +102,43 @@ impl AgentSettings {
     }
 }
 
+/// A coding assistant that answers prompts on this computer.
+pub trait Assistant: Send + Sync {
+    /// Its name, for people.
+    fn name(&self) -> &'static str;
+    /// The key in `agent.toml` that gives its program's path.
+    fn program_setting(&self) -> &'static str;
+    /// Its program: as set in `agent.toml`, or found where it is installed.
+    fn find(&self, set: Option<&str>) -> Option<PathBuf>;
+    /// Whether this can be one of its conversation ids. Whatever passes is
+    /// put on its command line, so it must never pass for an option or a path.
+    fn valid_session(&self, id: &str) -> bool {
+        is_session_id(id)
+    }
+    /// What it is started with for a prompt, which goes in on standard input.
+    fn args(&self, target: &AgentTarget) -> Vec<String>;
+    /// Its answer, from how its run went.
+    fn answer(&self, ran: &Ran) -> AgentOutcome;
+    /// Its newest conversations here.
+    fn sessions(&self, at_most: usize) -> Result<Vec<AgentSession>, String>;
+    /// The folder a conversation here works in, or why it can't go on.
+    fn session_folder(&self, session: &str) -> Result<PathBuf, String>;
+    /// When a conversation here last changed.
+    fn session_changed(&self, session: &str) -> Option<SystemTime>;
+}
+
+/// What the assistant printed, and whether it ended well.
+pub struct Ran {
+    pub stdout: String,
+    pub stderr: String,
+    pub success: bool,
+}
+
+/// The assistant that answers prompts here: Claude Code, the only one so far.
+pub fn assistant() -> Arc<dyn Assistant> {
+    Arc::new(claude::Claude::default())
+}
+
 /// An ask sent from here: who to, since when, and where the reply goes.
 type Waiting = (DeviceId, Instant, oneshot::Sender<Reply>);
 
@@ -113,12 +157,17 @@ pub struct AgentHub {
     jobs: Mutex<HashMap<u64, (Instant, oneshot::Receiver<Reply>)>>,
     /// Conversations a prompt from another computer is running in here.
     busy: Mutex<Vec<String>>,
+    /// When prompts from other computers last changed each conversation, so
+    /// a change since then tells it is in use in a window.
+    ours: Mutex<HashMap<String, SystemTime>>,
     running: AtomicUsize,
     /// Where `agent-bridge.json` goes.
     bridge_dir: PathBuf,
-    /// Tests: settings used in place of `agent.toml`.
+    /// Who answers prompts here.
+    assistant: Arc<dyn Assistant>,
+    /// Tests: settings used in place of `agent.toml`, which they never read.
     #[cfg(test)]
-    test_settings: Mutex<Option<AgentSettings>>,
+    test_settings: Mutex<AgentSettings>,
 }
 
 /// Starts listening for `deskmesh mcp` on this computer. Call inside the
@@ -135,16 +184,22 @@ pub fn stop_all() {
 }
 
 fn start_in(node: Node, bridge_dir: PathBuf) -> Arc<AgentHub> {
+    start_with(node, bridge_dir, assistant())
+}
+
+fn start_with(node: Node, bridge_dir: PathBuf, assistant: Arc<dyn Assistant>) -> Arc<AgentHub> {
     let hub = Arc::new(AgentHub {
         node,
         next: AtomicU64::new(seed()),
         waiting: Mutex::new(HashMap::new()),
         jobs: Mutex::new(HashMap::new()),
         busy: Mutex::new(Vec::new()),
+        ours: Mutex::new(HashMap::new()),
         running: AtomicUsize::new(0),
         bridge_dir,
+        assistant,
         #[cfg(test)]
-        test_settings: Mutex::new(None),
+        test_settings: Mutex::new(AgentSettings::default()),
     });
     let serving = Arc::clone(&hub);
     tokio::spawn(async move {
@@ -198,9 +253,10 @@ impl AgentHub {
             } => {
                 let node = self.node.clone();
                 let enabled = self.settings().enabled;
+                let assistant = Arc::clone(&self.assistant);
                 tokio::task::spawn_blocking(move || {
                     let sessions = if enabled {
-                        list_sessions(SESSIONS_LISTED)
+                        assistant.sessions(SESSIONS_LISTED)
                     } else {
                         Err(NOT_ON.into())
                     };
@@ -239,9 +295,8 @@ impl AgentHub {
 
     fn settings(&self) -> AgentSettings {
         #[cfg(test)]
-        if let Some(settings) = lock(&self.test_settings).clone() {
-            return settings;
-        }
+        return lock(&self.test_settings).clone();
+        #[cfg(not(test))]
         AgentSettings::load()
     }
 
@@ -283,8 +338,9 @@ impl AgentHub {
         if !settings.enabled {
             return refuse(NOT_ON);
         }
+        let assistant = Arc::clone(&self.assistant);
         if let AgentTarget::Continue { session } | AgentTarget::Copy { session } = &target
-            && !is_session_id(session)
+            && !assistant.valid_session(session)
         {
             return refuse("That isn't a conversation id.");
         }
@@ -296,32 +352,45 @@ impl AgentHub {
                 );
             }
         };
-        let Some(claude) = find_claude(settings.claude.as_deref()) else {
-            return refuse(
-                "Claude Code isn't installed here, or DeskMesh can't find it. Put its path in agent.toml as claude = \"…\".",
-            );
+        // Taken before anything about the conversation is read, so a prompt
+        // still running in it can't change it underneath.
+        let _busy = match &target {
+            AgentTarget::Continue { session } => match Busy::take(&self.busy, session) {
+                Some(busy) => Some(busy),
+                None => return refuse("That conversation is already answering another prompt."),
+            },
+            _ => None,
         };
-        let session = match &target {
-            AgentTarget::New { .. } => None,
-            AgentTarget::Continue { session } | AgentTarget::Copy { session } => {
-                Some(session.clone())
-            }
+        // Looking through folders can take a while, so not on the threads
+        // that keep the network going.
+        let prepared = {
+            let (assistant, target) = (Arc::clone(&assistant), target.clone());
+            tokio::task::spawn_blocking(move || prepare(&*assistant, &settings, &target)).await
         };
-        if let AgentTarget::Continue { session } = &target {
-            let mut busy = lock(&self.busy);
-            if busy.contains(session) {
-                return refuse("That conversation is already answering another prompt.");
-            }
-            busy.push(session.clone());
+        let Prepared {
+            program,
+            folder,
+            changed,
+        } = match prepared {
+            Ok(Ok(prepared)) => prepared,
+            Ok(Err(why)) => return refuse(&why),
+            Err(e) => return refuse(&e.to_string()),
+        };
+        // Changed since a prompt from here last did, and only just: someone is
+        // likely at it in a window, and two writing one conversation spoil it.
+        if let AgentTarget::Continue { session } = &target
+            && let Some(changed) = changed
+            && let Ok(ago) = SystemTime::now().duration_since(changed)
+            && ago < IN_USE_WITHIN
+            && lock(&self.ours)
+                .get(session)
+                .is_none_or(|ours| changed > *ours)
+        {
+            return refuse(&format!(
+                "That conversation changed {} seconds ago on this computer, so it may be open in a window. Use mode copy to work in a copy of it.",
+                ago.as_secs()
+            ));
         }
-        let folder = match &target {
-            AgentTarget::New { folder } => folder
-                .clone()
-                .or(settings.folder.clone())
-                .map(PathBuf::from),
-            _ => session.as_deref().and_then(session_folder),
-        }
-        .or_else(home);
         let name = self
             .node
             .connections()
@@ -339,16 +408,47 @@ impl AgentHub {
             }
         ));
         let started = Instant::now();
-        let mode = target.clone();
-        let outcome = tokio::task::spawn_blocking(move || {
-            run_claude(&claude, folder.as_deref(), &prompt, &mode)
+        let args = assistant.args(&target);
+        let given = match &target {
+            AgentTarget::Continue { session } | AgentTarget::Copy { session } => {
+                Some(session.clone())
+            }
+            AgentTarget::New { .. } => None,
+        };
+        let (outcome, changed) = tokio::task::spawn_blocking(move || {
+            let outcome = match run_program(&program, &args, &folder, &prompt) {
+                Ok(ran) => assistant.answer(&ran),
+                Err(reason) => AgentOutcome::Refused {
+                    reason: format!("{}: {reason}", assistant.name()),
+                },
+            };
+            // Whatever this run changed, it changed, however it ended: the
+            // conversation it was given, and the one it answered in.
+            let answered = match &outcome {
+                AgentOutcome::Answered { session, .. } => Some(session.clone()),
+                AgentOutcome::Refused { .. } => None,
+            };
+            let changed: Vec<(String, SystemTime)> = given
+                .into_iter()
+                .chain(answered)
+                .filter(|session| assistant.valid_session(session))
+                .filter_map(|session| {
+                    let at = assistant.session_changed(&session)?;
+                    Some((session, at))
+                })
+                .collect();
+            (outcome, changed)
         })
         .await
-        .unwrap_or_else(|e| AgentOutcome::Refused {
-            reason: e.to_string(),
+        .unwrap_or_else(|e| {
+            let reason = e.to_string();
+            (AgentOutcome::Refused { reason }, Vec::new())
         });
-        if let AgentTarget::Continue { session } = &target {
-            lock(&self.busy).retain(|s| s != session);
+        if !changed.is_empty() {
+            let mut ours = lock(&self.ours);
+            let keep_after = SystemTime::now() - IN_USE_WITHIN;
+            ours.retain(|_, at| *at > keep_after);
+            ours.extend(changed);
         }
         note(format!(
             "agent: answered {name} after {:.0} s{}",
@@ -488,12 +588,20 @@ impl AgentHub {
         let (_, rx) = self.send_ask(to, |ask| Session::AgentSessionsRequest { ask });
         match tokio::time::timeout(SESSIONS_WAIT, rx).await {
             Ok(Ok(Reply::Sessions(Ok(sessions)))) => {
-                Ok(json!({ "sessions": sessions.iter().map(|s| json!({
-                "session": s.id,
-                "folder": s.folder,
-                "title": s.title,
-                "changed": s.changed,
-            })).collect::<Vec<_>>() }))
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                Ok(json!({
+                    "sessions": sessions.iter().map(|s| json!({
+                        "session": s.id,
+                        "folder": s.folder,
+                        "title": s.title,
+                        "changed": s.changed,
+                        "minutes_ago": now.saturating_sub(s.changed) / 60,
+                    })).collect::<Vec<_>>(),
+                    "note": "One changed in the last few minutes may be open in a window there: use mode copy for it, not continue.",
+                }))
             }
             Ok(Ok(Reply::Sessions(Err(e)))) => Err(e),
             Ok(Ok(Reply::Answer(_))) => Err("an unexpected answer".into()),
@@ -518,7 +626,12 @@ impl AgentHub {
         let session = request["session"].as_str().map(str::to_string);
         let target = match (request["mode"].as_str().unwrap_or("new"), session) {
             ("new", _) => AgentTarget::New {
-                folder: request["folder"].as_str().map(str::to_string),
+                // Left blank, as models often fill in what is optional.
+                folder: request["folder"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|f| !f.is_empty())
+                    .map(str::to_string),
             },
             ("continue", Some(session)) => AgentTarget::Continue { session },
             ("copy", Some(session)) => AgentTarget::Copy { session },
@@ -567,6 +680,132 @@ impl AgentHub {
 const NOT_ON: &str = "That computer doesn't take prompts. On it, run: deskmesh agent on";
 const GONE: &str = "The other computer disconnected before it answered.";
 
+/// How recently a conversation changed, not by a prompt from here, for it to
+/// count as open in a window.
+const IN_USE_WITHIN: Duration = Duration::from_secs(120);
+
+/// What a prompt needs before it runs.
+struct Prepared {
+    program: PathBuf,
+    folder: PathBuf,
+    /// For a conversation carried on: when it last changed.
+    changed: Option<SystemTime>,
+}
+
+fn prepare(
+    assistant: &dyn Assistant,
+    settings: &AgentSettings,
+    target: &AgentTarget,
+) -> Result<Prepared, String> {
+    let set = settings.claude.as_deref().filter(|s| !s.trim().is_empty());
+    let Some(program) = assistant.find(set) else {
+        return Err(format!(
+            "{} isn't installed here, or DeskMesh can't find it. Put its path in agent.toml as {} = \"…\".",
+            assistant.name(),
+            assistant.program_setting()
+        ));
+    };
+    let program = locate(&program);
+    if !program.is_file() {
+        return Err(format!(
+            "{} isn't at {}. Fix {} in agent.toml.",
+            assistant.name(),
+            program.display(),
+            assistant.program_setting()
+        ));
+    }
+    // Where it works: a conversation in its own folder, as that is where it
+    // is found again; a new one where asked, or as set, or at home.
+    let folder = match target {
+        AgentTarget::New {
+            folder: Some(folder),
+        } => {
+            let folder = resolve_folder(folder);
+            if !folder.is_dir() {
+                return Err(format!(
+                    "There's no folder {} on this computer.",
+                    folder.display()
+                ));
+            }
+            folder
+        }
+        AgentTarget::New { folder: None } => match settings.folder.as_deref().map(resolve_folder) {
+            Some(folder) if folder.is_dir() => folder,
+            _ => home().ok_or("This computer has no home folder to work in.")?,
+        },
+        AgentTarget::Continue { session } | AgentTarget::Copy { session } => {
+            assistant.session_folder(session)?
+        }
+    };
+    let changed = match target {
+        AgentTarget::Continue { session } => assistant.session_changed(session),
+        _ => None,
+    };
+    Ok(Prepared {
+        program,
+        folder,
+        changed,
+    })
+}
+
+/// A program as set by a person: `~` for home, and a bare name looked up on
+/// the path, with `.exe` or `.cmd` on Windows.
+fn locate(program: &Path) -> PathBuf {
+    let text = program.to_string_lossy();
+    if text.starts_with('~') {
+        return resolve_folder(&text);
+    }
+    let windows_names = |p: &Path| {
+        if cfg!(windows) && p.extension().is_none() {
+            vec![p.with_extension("exe"), p.with_extension("cmd")]
+        } else {
+            Vec::new()
+        }
+    };
+    if program.components().count() == 1 && !program.is_absolute() {
+        let dirs = fuller_path(program)
+            .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+            .unwrap_or_default();
+        for dir in dirs {
+            let candidate = dir.join(program);
+            if candidate.is_file() {
+                return candidate;
+            }
+            if let Some(found) = windows_names(&candidate).into_iter().find(|p| p.is_file()) {
+                return found;
+            }
+        }
+    }
+    if !program.is_file()
+        && let Some(found) = windows_names(program).into_iter().find(|p| p.is_file())
+    {
+        return found;
+    }
+    program.to_path_buf()
+}
+
+/// A folder as a person or a model writes it: `~` for home, and a path that
+/// isn't full counted from home, never from wherever DeskMesh started.
+fn resolve_folder(folder: &str) -> PathBuf {
+    let folder = folder.trim();
+    let home = home().unwrap_or_default();
+    if folder == "~" {
+        return home;
+    }
+    if let Some(rest) = folder
+        .strip_prefix("~/")
+        .or_else(|| folder.strip_prefix("~\\"))
+    {
+        return home.join(rest);
+    }
+    let path = PathBuf::from(folder);
+    if path.is_absolute() {
+        path
+    } else {
+        home.join(path)
+    }
+}
+
 /// Holds one of the [`RUNS_AT_ONCE`] places while a prompt runs.
 struct RunSlot<'a>(&'a AtomicUsize);
 
@@ -588,6 +827,33 @@ impl<'a> RunSlot<'a> {
 impl Drop for RunSlot<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Marks a conversation as answering a prompt from here until dropped, so a
+/// second prompt can't run in it at the same time.
+struct Busy<'a> {
+    busy: &'a Mutex<Vec<String>>,
+    session: String,
+}
+
+impl<'a> Busy<'a> {
+    fn take(busy: &'a Mutex<Vec<String>>, session: &str) -> Option<Self> {
+        let mut list = lock(busy);
+        if list.iter().any(|s| s == session) {
+            return None;
+        }
+        list.push(session.to_string());
+        Some(Self {
+            busy,
+            session: session.to_string(),
+        })
+    }
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        lock(self.busy).retain(|s| *s != self.session);
     }
 }
 
@@ -630,137 +896,116 @@ fn write_bridge_file(dir: &Path, port: u16, key: &str) -> std::io::Result<()> {
     file.write_all(text.as_bytes())
 }
 
-// ------------------------------------------------------------ Claude Code
+// ------------------------------------------------------------ running a program
 
-fn home() -> Option<PathBuf> {
+pub(crate) fn home() -> Option<PathBuf> {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
 }
 
-/// Claude Code's own folder of settings and conversations.
-fn claude_dir() -> Option<PathBuf> {
-    std::env::var_os("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .or_else(|| home().map(|h| h.join(".claude")))
-}
-
-/// The Claude Code program: as set, on the path, where its installer puts
-/// it, or inside the VS Code extension.
-pub fn find_claude(set: Option<&str>) -> Option<PathBuf> {
-    if let Some(set) = set {
-        return Some(PathBuf::from(set));
-    }
-    let exe = if cfg!(windows) {
-        "claude.exe"
-    } else {
-        "claude"
-    };
-    // On Windows, npm installs it as claude.cmd.
-    let names: &[&str] = if cfg!(windows) {
-        &[exe, "claude.cmd"]
-    } else {
-        &[exe]
-    };
-    if let Some(path) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path) {
-            for name in names {
-                let candidate = dir.join(name);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-        }
-    }
-    if cfg!(windows)
-        && let Some(npm) =
-            std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("npm/claude.cmd"))
-        && npm.is_file()
-    {
-        return Some(npm);
-    }
-    let home = home()?;
-    for candidate in [
-        home.join(".local/bin").join(exe),
-        home.join(".claude/local").join(exe),
-    ] {
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    for editor in [".vscode", ".vscode-insiders", ".cursor"] {
-        let Ok(entries) = std::fs::read_dir(home.join(editor).join("extensions")) else {
-            continue;
-        };
-        let mut found: Vec<PathBuf> = entries
-            .flatten()
-            .filter(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with("anthropic.claude-code-")
-            })
-            .map(|e| e.path().join("resources/native-binary").join(exe))
-            .filter(|p| p.is_file())
-            .collect();
-        found.sort();
-        if let Some(newest) = found.pop() {
-            return Some(newest);
-        }
-    }
-    None
-}
-
-/// Started at login, the app may have a bare path, and Claude's commands
-/// need the usual places to find programs.
-fn fuller_path() -> Option<std::ffi::OsString> {
+/// Started at login, the app may have a bare path, and the assistant's
+/// commands need the usual places to find programs, its own folder included
+/// (where node is, for one installed with a Node version manager).
+fn fuller_path(program: &Path) -> Option<std::ffi::OsString> {
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect())
         .unwrap_or_default();
+    let mut more = Vec::new();
     if !cfg!(windows) {
-        let mut more = vec![
-            PathBuf::from("/opt/homebrew/bin"),
-            PathBuf::from("/usr/local/bin"),
-            PathBuf::from("/usr/bin"),
-            PathBuf::from("/bin"),
-        ];
+        more.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].map(PathBuf::from));
         if let Some(home) = home() {
             more.push(home.join(".local/bin"));
             more.push(home.join(".cargo/bin"));
         }
-        for dir in more {
-            if !dirs.contains(&dir) {
-                dirs.push(dir);
-            }
+    }
+    more.extend(program.parent().map(Path::to_path_buf));
+    for dir in more {
+        if !dir.as_os_str().is_empty() && !dirs.contains(&dir) {
+            dirs.push(dir);
         }
     }
     std::env::join_paths(dirs).ok()
 }
 
-fn run_claude(
-    claude: &Path,
-    folder: Option<&Path>,
+/// Where `nice` is, to start the assistant at low priority.
+#[cfg(unix)]
+fn nice() -> Option<&'static Path> {
+    [
+        "/usr/bin/nice",
+        "/bin/nice",
+        "/run/current-system/sw/bin/nice",
+    ]
+    .into_iter()
+    .map(Path::new)
+    .find(|p| p.is_file())
+}
+
+/// The most kept of what the assistant prints; past it is dropped.
+const LONGEST_OUTPUT: usize = 64 * 1024 * 1024;
+/// How long output may keep coming once the assistant has ended, from
+/// something it started that still holds its output open.
+const OUTPUT_AFTER_END: Duration = Duration::from_secs(5);
+
+/// Reads a pipe to its end on a thread of its own, into a buffer that can be
+/// taken at any time.
+/// Once the answer is taken, anything still coming is dropped, and the reader
+/// stops at the next read.
+fn read_in_background(pipe: Option<impl Read + Send + 'static>) -> Arc<Mutex<(Vec<u8>, bool)>> {
+    let read = Arc::new(Mutex::new((Vec::new(), pipe.is_none())));
+    if let Some(mut pipe) = pipe {
+        let into = Arc::clone(&read);
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 64 * 1024];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let mut read = lock(&into);
+                        // Taken: nobody wants the rest.
+                        if read.1 {
+                            return;
+                        }
+                        if read.0.len() + n <= LONGEST_OUTPUT {
+                            read.0.extend_from_slice(&chunk[..n]);
+                        }
+                    }
+                }
+            }
+            lock(&into).1 = true;
+        });
+    }
+    read
+}
+
+fn take_text(read: &Mutex<(Vec<u8>, bool)>) -> String {
+    let mut read = lock(read);
+    read.1 = true;
+    String::from_utf8_lossy(&std::mem::take(&mut read.0)).into_owned()
+}
+
+/// Runs the assistant in `folder` with the prompt on standard input, at low
+/// priority, and gives back how it went. It is stopped after an hour, or when
+/// DeskMesh quits, with everything it started.
+fn run_program(
+    program: &Path,
+    args: &[String],
+    folder: &Path,
     prompt: &str,
-    target: &AgentTarget,
-) -> AgentOutcome {
-    let mut command = Command::new(claude);
-    command.args([
-        "-p",
-        "--output-format",
-        "json",
-        "--permission-prompts",
-        "none",
-    ]);
-    match target {
-        AgentTarget::New { .. } => {}
-        AgentTarget::Continue { session } => {
-            command.arg(format!("--resume={session}"));
+) -> Result<Ran, String> {
+    #[cfg(unix)]
+    let mut command = match nice() {
+        // Below everything the person is doing, sharing included. Whatever
+        // it starts inherits this. nice becomes the program, keeping its id.
+        Some(nice) => {
+            let mut command = Command::new(nice);
+            command.args(["-n", "10"]).arg(program);
+            command
         }
-        AgentTarget::Copy { session } => {
-            command.args([format!("--resume={session}"), "--fork-session".into()]);
-        }
-    }
-    if let Some(folder) = folder {
-        command.current_dir(folder);
-    }
-    if let Some(path) = fuller_path() {
+        None => Command::new(program),
+    };
+    #[cfg(not(unix))]
+    let mut command = Command::new(program);
+    command.args(args).current_dir(folder);
+    if let Some(path) = fuller_path(program) {
         command.env("PATH", path);
     }
     command
@@ -770,23 +1015,21 @@ fn run_claude(
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        // Its own process group, so stopping it stops what it started too.
         command.process_group(0);
     }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // No console window popping up on the computer running it.
+        // No console window popping up on the computer running it, and below
+        // everything the person is doing. Whatever it starts inherits both.
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+        command.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
     }
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(e) => {
-            return AgentOutcome::Refused {
-                reason: format!("Couldn't start Claude Code ({}): {e}", claude.display()),
-            };
-        }
-    };
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("couldn't start {}: {e}", program.display()))?;
     // The prompt goes in on its own, so no length or quoting limit applies.
     if let Some(mut stdin) = child.stdin.take() {
         let prompt = prompt.to_string();
@@ -794,22 +1037,8 @@ fn run_claude(
             let _ = stdin.write_all(prompt.as_bytes());
         });
     }
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
-    let out = std::thread::spawn(move || {
-        let mut text = String::new();
-        if let Some(s) = stdout.as_mut() {
-            let _ = s.read_to_string(&mut text);
-        }
-        text
-    });
-    let err = std::thread::spawn(move || {
-        let mut text = String::new();
-        if let Some(s) = stderr.as_mut() {
-            let _ = s.read_to_string(&mut text);
-        }
-        text
-    });
+    let out = read_in_background(child.stdout.take());
+    let err = read_in_background(child.stderr.take());
     let started = Instant::now();
     let status = loop {
         match child.try_wait() {
@@ -819,29 +1048,91 @@ fn run_claude(
                 break None;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(200)),
-            Err(_) => break None,
+            Err(_) => {
+                stop_tree(&mut child);
+                break None;
+            }
         }
     };
-    let stdout = out.join().unwrap_or_default();
-    let stderr = err.join().unwrap_or_default();
-    if status.is_none() {
-        return AgentOutcome::Refused {
-            reason: if QUITTING.load(Ordering::SeqCst) {
-                "DeskMesh on that computer was quit while Claude was answering.".into()
-            } else {
-                "Claude Code ran for an hour without finishing, so it was stopped.".into()
-            },
-        };
+    // Something it started, a tool server say, may still hold its output
+    // open. Its answer is all there by now; that doesn't hold this up.
+    let ended = Instant::now();
+    while !(lock(&out).1 && lock(&err).1) {
+        if ended.elapsed() > OUTPUT_AFTER_END {
+            #[cfg(unix)]
+            stop_group(child.id());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
-    answer_from(&stdout, &stderr)
+    let (stdout, stderr) = (take_text(&out), take_text(&err));
+    let Some(status) = status else {
+        return Err(if QUITTING.load(Ordering::SeqCst) {
+            "DeskMesh on that computer was quit while it was answering.".into()
+        } else {
+            "it ran for an hour without finishing, so it was stopped.".into()
+        });
+    };
+    Ok(Ran {
+        stdout,
+        stderr,
+        success: status.success(),
+    })
 }
 
-/// Stops Claude and whatever it started.
+/// Starts the assistant once, as a prompt would, and gives its version.
+pub fn check_starts(program: &Path) -> Result<String, String> {
+    let program = locate(program);
+    let mut child = Command::new(&program)
+        .arg("--version")
+        .env("PATH", fuller_path(&program).unwrap_or_default())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let out = read_in_background(child.stdout.take());
+    let err = read_in_background(child.stderr.take());
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() < Duration::from_secs(20) => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("it didn't answer within 20 seconds".into());
+            }
+        }
+    };
+    std::thread::sleep(Duration::from_millis(100));
+    if status.success() {
+        Ok(take_text(&out).trim().to_string())
+    } else {
+        Err(take_text(&err).trim().to_string())
+    }
+}
+
+/// Stops what is left of a process group whose leader ended. Its id can't be
+/// given to another process while anything in the group is alive.
+#[cfg(unix)]
+fn stop_group(pid: u32) {
+    let _ = Command::new("kill")
+        .args(["-KILL", &format!("-{pid}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// Stops the assistant and whatever it started.
 fn stop_tree(child: &mut std::process::Child) {
     let pid = child.id().to_string();
     #[cfg(unix)]
     {
-        // It leads its own process group, started so below.
+        // It leads its own process group, started so above.
         let _ = Command::new("kill")
             .args(["-TERM", &format!("-{pid}")])
             .status();
@@ -865,31 +1156,7 @@ fn stop_tree(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
-/// Claude Code's JSON result, or why there isn't one.
-fn answer_from(stdout: &str, stderr: &str) -> AgentOutcome {
-    let parsed = stdout
-        .lines()
-        .rev()
-        .find_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
-        .filter(|v| v.get("session_id").is_some() || v.get("result").is_some());
-    let Some(result) = parsed else {
-        let why = if stderr.trim().is_empty() {
-            stdout
-        } else {
-            stderr
-        };
-        return AgentOutcome::Refused {
-            reason: format!("Claude Code gave no answer: {}", cut(why.trim(), 2000)),
-        };
-    };
-    AgentOutcome::Answered {
-        text: cut(result["result"].as_str().unwrap_or(""), LONGEST_ANSWER),
-        session: result["session_id"].as_str().unwrap_or("").to_string(),
-        failed: result["is_error"].as_bool().unwrap_or(false),
-    }
-}
-
-fn cut(text: &str, at_most: usize) -> String {
+pub(crate) fn cut(text: &str, at_most: usize) -> String {
     if text.len() <= at_most {
         return text.to_string();
     }
@@ -898,103 +1165,6 @@ fn cut(text: &str, at_most: usize) -> String {
         end -= 1;
     }
     format!("{}\n[… cut: {} more bytes]", &text[..end], text.len() - end)
-}
-
-// ------------------------------------------------------------ conversations
-
-/// The newest Claude Code conversations on this computer.
-pub fn list_sessions(at_most: usize) -> Result<Vec<AgentSession>, String> {
-    let projects = claude_dir().ok_or("no home folder")?.join("projects");
-    let mut files: Vec<(SystemTime, PathBuf)> = Vec::new();
-    let dirs = std::fs::read_dir(&projects)
-        .map_err(|_| "Claude Code has no conversations here yet.".to_string())?;
-    for dir in dirs.flatten() {
-        let Ok(entries) = std::fs::read_dir(dir.path()) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().is_some_and(|e| e == "jsonl")
-                && let Ok(changed) = entry.metadata().and_then(|m| m.modified())
-            {
-                files.push((changed, path));
-            }
-        }
-    }
-    files.sort_by_key(|f| std::cmp::Reverse(f.0));
-    Ok(files
-        .into_iter()
-        .take(at_most)
-        .filter_map(|(changed, path)| {
-            let id = path.file_stem()?.to_string_lossy().to_string();
-            let (folder, title) = describe(&path);
-            Some(AgentSession {
-                id,
-                folder: folder.unwrap_or_default(),
-                title: title.unwrap_or_default(),
-                changed: changed
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0),
-            })
-        })
-        .collect())
-}
-
-/// The folder a conversation works in.
-fn session_folder(session: &str) -> Option<PathBuf> {
-    if !is_session_id(session) {
-        return None;
-    }
-    let projects = claude_dir()?.join("projects");
-    for dir in std::fs::read_dir(projects).ok()?.flatten() {
-        let path = dir.path().join(format!("{session}.jsonl"));
-        if path.is_file() {
-            return describe(&path).0.map(PathBuf::from).filter(|p| p.is_dir());
-        }
-    }
-    None
-}
-
-/// A conversation's folder and the start of its first real prompt, from the
-/// first part of its file.
-fn describe(path: &Path) -> (Option<String>, Option<String>) {
-    let Ok(file) = std::fs::File::open(path) else {
-        return (None, None);
-    };
-    let mut head = String::new();
-    let _ = file.take(256 * 1024).read_to_string(&mut head);
-    let (mut folder, mut title) = (None, None);
-    for line in head.lines() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if folder.is_none() {
-            folder = v["cwd"].as_str().map(str::to_string);
-        }
-        if title.is_none() && v["type"] == "user" {
-            let content = &v["message"]["content"];
-            let text = content.as_str().map(str::to_string).or_else(|| {
-                content.as_array().and_then(|parts| {
-                    parts
-                        .iter()
-                        .find(|p| p["type"] == "text")
-                        .and_then(|p| p["text"].as_str())
-                        .map(str::to_string)
-                })
-            });
-            if let Some(text) =
-                text.filter(|t| !t.trim_start().starts_with('<') && !t.trim().is_empty())
-            {
-                let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-                title = Some(one_line.chars().take(100).collect());
-            }
-        }
-        if folder.is_some() && title.is_some() {
-            break;
-        }
-    }
-    (folder, title)
 }
 
 #[cfg(test)]
@@ -1018,7 +1188,11 @@ mod tests {
                 discovery: false,
             })
             .expect("node");
-            let hub = start_in(node, root.join("bridge"));
+            let hub = start_with(
+                node,
+                root.join("bridge"),
+                Arc::new(claude::Claude::in_dir(root.join("claude-home"))),
+            );
             let feed = Arc::clone(&hub);
             tokio::spawn(async move {
                 while let Some(event) = events.recv().await {
@@ -1083,7 +1257,7 @@ mod tests {
         let path = dir.join("claude");
         std::fs::write(
             &path,
-            "#!/bin/sh\nprompt=$(cat)\necho \"{\\\"type\\\":\\\"result\\\",\\\"is_error\\\":false,\\\"result\\\":\\\"got: $prompt in $(basename \"$PWD\") args $*\\\",\\\"session_id\\\":\\\"s-42\\\"}\"\n",
+            "#!/bin/sh\nprompt=$(cat)\nnice=$(ps -o nice= -p $$ | tr -d ' ')\necho \"{\\\"type\\\":\\\"result\\\",\\\"is_error\\\":false,\\\"result\\\":\\\"got: $prompt in $(basename \"$PWD\") nice $nice args $*\\\",\\\"session_id\\\":\\\"s-42\\\"}\"\n",
         )
         .expect("write");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("mode");
@@ -1097,11 +1271,11 @@ mod tests {
         let work = root.join("work");
         std::fs::create_dir_all(&work).expect("dir");
         let (a, b, runner) = two(&root).await;
-        *lock(&b.test_settings) = Some(AgentSettings {
+        *lock(&b.test_settings) = AgentSettings {
             enabled: true,
             folder: Some(work.display().to_string()),
             claude: Some(fake_claude(&root).display().to_string()),
-        });
+        };
         let listed = a.bridge_request(&json!({"op": "computers"})).await;
         assert_eq!(listed["computers"][0]["takes_prompts"], true, "{listed}");
 
@@ -1113,12 +1287,110 @@ mod tests {
         let text = answer["answer"].as_str().unwrap_or_default();
         assert!(text.contains("got: hello in work"), "{answer}");
         assert!(text.contains("--permission-prompts none"), "{answer}");
+        assert!(text.contains("nice 10"), "runs at low priority: {answer}");
         assert_eq!(answer["session"], "s-42");
+
+        // Going on with a conversation needs it to be there, and runs in its folder.
+        let gone = a
+            .bridge_request(&json!({"op": "ask", "computer": runner, "prompt": "more", "mode": "continue", "session": "s-42"}))
+            .await;
+        assert!(
+            gone["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("no Claude Code conversation"),
+            "{gone}"
+        );
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).expect("dir");
+        let project = root.join("claude-home/projects/-elsewhere");
+        std::fs::create_dir_all(&project).expect("dir");
+        std::fs::write(
+            project.join("s-42.jsonl"),
+            format!(
+                "{}\n",
+                json!({"type": "user", "cwd": elsewhere, "message": {"content": "hi"}})
+            ),
+        )
+        .expect("write");
+        // Just written, as by someone at it in a window: only a copy is safe.
+        let open = a
+            .bridge_request(&json!({"op": "ask", "computer": runner, "prompt": "more", "mode": "continue", "session": "s-42"}))
+            .await;
+        assert!(
+            open["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("open in a window"),
+            "{open}"
+        );
+        std::fs::File::options()
+            .write(true)
+            .open(project.join("s-42.jsonl"))
+            .and_then(|f| f.set_modified(SystemTime::now() - Duration::from_secs(600)))
+            .expect("age it");
+        let on = a
+            .bridge_request(&json!({"op": "ask", "computer": runner, "prompt": "more", "mode": "continue", "session": "s-42"}))
+            .await;
+        let text = on["answer"].as_str().unwrap_or_default();
+        assert!(text.contains("got: more in elsewhere"), "{on}");
+        assert!(text.contains("--resume=s-42"), "{on}");
+        // Going on again straight after is fine: the last change was ours.
+        let again = a
+            .bridge_request(&json!({"op": "ask", "computer": runner, "prompt": "again", "mode": "continue", "session": "s-42"}))
+            .await;
+        assert!(
+            again["answer"]
+                .as_str()
+                .unwrap_or("")
+                .contains("got: again"),
+            "{again}"
+        );
+        // Then someone writes to it in a window.
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::File::options()
+            .write(true)
+            .open(project.join("s-42.jsonl"))
+            .and_then(|f| f.set_modified(SystemTime::now()))
+            .expect("touch");
+        let busy = a
+            .bridge_request(&json!({"op": "ask", "computer": runner, "prompt": "more", "mode": "continue", "session": "s-42"}))
+            .await;
+        assert!(
+            busy["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("open in a window"),
+            "{busy}"
+        );
+        let listed = a
+            .bridge_request(&json!({"op": "sessions", "computer": runner}))
+            .await;
+        assert_eq!(listed["sessions"][0]["session"], "s-42", "{listed}");
+        let nowhere = a
+            .bridge_request(&json!({"op": "ask", "computer": runner, "prompt": "x", "folder": root.join("nowhere")}))
+            .await;
+        assert!(
+            nowhere["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("no folder"),
+            "{nowhere}"
+        );
+        // A blank folder is no folder: the one set there.
+        let blank = a
+            .bridge_request(&json!({"op": "ask", "computer": runner, "prompt": "x", "folder": " "}))
+            .await;
+        assert!(
+            blank["answer"].as_str().unwrap_or("").contains("in work"),
+            "{blank}"
+        );
 
         let more = a
             .bridge_request(&json!({"op": "ask", "computer": runner, "prompt": "more", "mode": "copy", "session": "s-42"}))
             .await;
         let text = more["answer"].as_str().unwrap_or_default();
+        assert!(text.contains("got: more in elsewhere"), "{more}");
         assert!(text.contains("--resume=s-42 --fork-session"), "{more}");
         let bad = a
             .bridge_request(&json!({"op": "ask", "computer": runner, "prompt": "x", "mode": "continue", "session": "--settings={}"}))
@@ -1147,11 +1419,11 @@ mod tests {
             std::fs::write(&slow, "#!/bin/sh\ncat >/dev/null\nsleep 2\necho '{\"result\":\"late\",\"session_id\":\"s\"}'\n").expect("write");
             std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).expect("mode");
         }
-        *lock(&b.test_settings) = Some(AgentSettings {
+        *lock(&b.test_settings) = AgentSettings {
             enabled: true,
             folder: None,
             claude: Some(slow.display().to_string()),
-        });
+        };
         let first = a
             .bridge_request(
                 &json!({"op": "ask", "computer": runner, "prompt": "x", "wait_seconds": 0}),
@@ -1162,6 +1434,113 @@ mod tests {
             .bridge_request(&json!({"op": "result", "job": first["job"], "wait_seconds": 10}))
             .await;
         assert_eq!(later["answer"], "late", "{later}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Real Claude Code, here only: a new conversation, going on with it, and a
+    /// copy of it. Run by hand: cargo test -p deskmesh-app real_claude -- --ignored
+    #[tokio::test]
+    #[ignore]
+    async fn real_claude_starts_goes_on_and_copies() {
+        let root = temp("real");
+        let work = root.join("work");
+        std::fs::create_dir_all(&work).expect("dir");
+        use deskmesh_net::{NodeConfig, Peer, PeerPermissions};
+        let start = |name: &str| {
+            let (node, mut events) = Node::start(NodeConfig {
+                dir: root.join(name),
+                port: 0,
+                device: deskmesh_proto::DeviceInfo {
+                    name: name.into(),
+                    os: "test".into(),
+                    app_version: "0".into(),
+                    screens: Vec::new(),
+                },
+                discovery: false,
+            })
+            .expect("node");
+            let hub = start_with(
+                node,
+                root.join("bridge"),
+                Arc::new(claude::Claude::default()),
+            );
+            let feed = Arc::clone(&hub);
+            tokio::spawn(async move {
+                while let Some(event) = events.recv().await {
+                    let _ = feed.on_event(event);
+                }
+            });
+            hub
+        };
+        let (a, b) = (start("Asker"), start("Runner"));
+        for (hub, other) in [(&a, &b), (&b, &a)] {
+            hub.node.add_trusted(Peer {
+                id: other.node.id(),
+                name: "other".into(),
+                os: "test".into(),
+                addresses: vec![std::net::SocketAddr::from((
+                    [127, 0, 0, 1],
+                    other.node.local_addr().expect("addr").port(),
+                ))],
+                paired_at: 0,
+                permissions: PeerPermissions::default(),
+            });
+        }
+        while !a.node.is_connected(&b.node.id()) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        *lock(&b.test_settings) = AgentSettings {
+            enabled: true,
+            folder: Some(work.display().to_string()),
+            claude: None,
+        };
+        let ask = |body: Value| {
+            let a = Arc::clone(&a);
+            async move { a.bridge_request(&body).await }
+        };
+        let first = ask(json!({"op": "ask", "computer": "Runner", "prompt": "Remember the word kumquat. Reply with exactly: ok", "wait_seconds": 300})).await;
+        println!("new: {first}");
+        let session = first["session"].as_str().expect("a session").to_string();
+        let on = ask(json!({"op": "ask", "computer": "Runner", "mode": "continue", "session": session, "prompt": "Which word did I ask you to remember? Reply with only that word.", "wait_seconds": 300})).await;
+        println!("continue: {on}");
+        assert!(
+            on["answer"]
+                .as_str()
+                .unwrap_or("")
+                .to_lowercase()
+                .contains("kumquat"),
+            "{on}"
+        );
+        let copy = ask(json!({"op": "ask", "computer": "Runner", "mode": "copy", "session": session, "prompt": "Which word did I ask you to remember? Reply with only that word.", "wait_seconds": 300})).await;
+        println!("copy: {copy}");
+        assert!(
+            copy["answer"]
+                .as_str()
+                .unwrap_or("")
+                .to_lowercase()
+                .contains("kumquat"),
+            "{copy}"
+        );
+        assert_ne!(
+            copy["session"], first["session"],
+            "a copy is a conversation of its own"
+        );
+        // The original goes on straight after a copy of it was used.
+        let back = ask(json!({"op": "ask", "computer": "Runner", "mode": "continue", "session": session, "prompt": "Reply with exactly: still here", "wait_seconds": 300})).await;
+        println!("continue after copy: {back}");
+        assert!(
+            back["answer"]
+                .as_str()
+                .unwrap_or("")
+                .to_lowercase()
+                .contains("still here"),
+            "{back}"
+        );
+        let listed = ask(json!({"op": "sessions", "computer": "Runner"})).await;
+        assert!(
+            listed["sessions"].as_array().is_some_and(|l| !l.is_empty()),
+            "{listed}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1181,32 +1560,63 @@ mod tests {
         }
     }
 
+    /// Something the assistant started, a tool server say, still holds its
+    /// output open after it ended: the answer comes anyway, and that is stopped.
+    #[cfg(unix)]
     #[test]
-    fn job_numbers_survive_javascript() {
-        assert!(seed() < (1u64 << 53));
+    fn a_leftover_helper_holds_nothing_up() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp("leftover");
+        let script = root.join("claude");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\ncat >/dev/null\nsleep 300 &\necho \"$!\" > leftover.pid\necho '{\"result\":\"done\",\"session_id\":\"s\"}'\n",
+        )
+        .expect("write");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        let started = Instant::now();
+        let ran = run_program(&script, &[], &root, "x").expect("ran");
+        assert!(ran.stdout.contains("done"), "{}", ran.stdout);
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            started.elapsed()
+        );
+        let pid = std::fs::read_to_string(root.join("leftover.pid")).expect("pid");
+        std::thread::sleep(Duration::from_millis(300));
+        let alive = Command::new("kill")
+            .args(["-0", pid.trim()])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(!alive, "the helper was stopped");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
     #[test]
-    fn reads_a_result() {
-        let out = r#"{"type":"result","subtype":"success","is_error":false,"result":"Done.","session_id":"abc"}"#;
-        assert_eq!(
-            answer_from(out, ""),
-            AgentOutcome::Answered {
-                text: "Done.".into(),
-                session: "abc".into(),
-                failed: false
-            }
+    fn a_program_named_bare_is_found_on_the_path() {
+        assert!(locate(Path::new("sh")).is_absolute());
+        assert_eq!(locate(Path::new("/bin/sh")), PathBuf::from("/bin/sh"));
+        assert!(
+            check_starts(Path::new("false")).is_err(),
+            "false never starts well"
         );
     }
 
     #[test]
-    fn no_result_says_why() {
-        match answer_from("", "Error: not logged in") {
-            AgentOutcome::Refused { reason } => {
-                assert!(reason.contains("not logged in"), "{reason}")
-            }
-            other => panic!("{other:?}"),
-        }
+    fn folders_are_counted_from_home() {
+        let home = home().expect("home");
+        assert_eq!(resolve_folder("~"), home);
+        assert_eq!(resolve_folder(" ~/work "), home.join("work"));
+        assert_eq!(resolve_folder("work/app"), home.join("work/app"));
+        let full = std::env::temp_dir();
+        assert_eq!(resolve_folder(&full.display().to_string()), full);
+    }
+
+    #[test]
+    fn job_numbers_survive_javascript() {
+        assert!(seed() < (1u64 << 53));
     }
 
     #[test]
@@ -1215,25 +1625,5 @@ mod tests {
         let cut = cut(&text, 5);
         assert!(cut.starts_with("éé"), "{cut}");
         assert!(cut.contains("more bytes"));
-    }
-
-    #[test]
-    fn a_conversation_is_told_by_its_first_real_prompt() {
-        let dir = std::env::temp_dir().join(format!("deskmesh-agent-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("dir");
-        let path = dir.join("s1.jsonl");
-        std::fs::write(
-            &path,
-            concat!(
-                r#"{"type":"user","cwd":"/work/app","message":{"role":"user","content":"<command-name>/clear</command-name>"}}"#, "\n",
-                r#"{"type":"user","cwd":"/work/app","message":{"role":"user","content":[{"type":"text","text":"Fix   the\nbuild"}]}}"#, "\n",
-            ),
-        )
-        .expect("write");
-        assert_eq!(
-            describe(&path),
-            (Some("/work/app".into()), Some("Fix the build".into()))
-        );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -105,7 +105,7 @@ fn tools() -> Value {
         },
         {
             "name": "claude_sessions",
-            "description": "List the newest Claude Code conversations on another computer: id, folder, the start of the first prompt and when it last changed (seconds since 1970). Use an id with ask_claude to continue one or work in a copy of it.",
+            "description": "List the newest Claude Code conversations on another computer: id, folder, the start of the first prompt and when it last changed (minutes_ago). Use an id with ask_claude to continue one or work in a copy of it; one changed in the last few minutes may be open in a window, so use copy for it.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "computer": { "type": "string", "description": "Its name, or the start of it." } },
@@ -114,7 +114,7 @@ fn tools() -> Value {
         },
         {
             "name": "ask_claude",
-            "description": "Send a prompt to Claude Code on another of the user's computers and wait for its answer. It runs there with that folder's own permission settings; anything needing approval is refused, as nobody is there to allow it. mode new starts a conversation (in folder, or the one set on that computer); continue carries on a conversation by session id (one not open in a window); copy works in a copy of a conversation with all its history and leaves the original alone, safe for one open in a window. The answer includes session, to continue the same conversation next time. If it takes longer than wait_seconds, you get a job number for ask_result.",
+            "description": "Send a prompt to Claude Code on another of the user's computers and wait for its answer. It runs there with that folder's own permission settings; anything needing approval is refused, as nobody is there to allow it. mode new starts a conversation (in folder, which must exist there, or the one set on that computer); continue carries on a conversation by session id, in its own folder (one not open in a window); copy works in a copy of a conversation with all its history and leaves the original alone, safe for one open in a window. The answer includes session, to continue the same conversation next time. If it takes longer than wait_seconds, you get a job number for ask_result.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

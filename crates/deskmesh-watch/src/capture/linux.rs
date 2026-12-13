@@ -163,6 +163,43 @@ impl Frame<'_> {
             && self.stride >= self.width * 4
             && self.bytes.len() >= self.stride * (self.height - 1) + self.width * 4
     }
+
+    /// The part of this picture inside `crop`, without copying: the same
+    /// rows, starting further in. The crop is cut to the picture; `None` if
+    /// nothing of it is left.
+    fn cropped(self, crop: Crop) -> Option<Self> {
+        // Start and length along one side, cut to `0..limit`.
+        let cut = |start: i32, len: u32, limit: usize| -> Option<(usize, usize)> {
+            let end = i64::from(start) + i64::from(len);
+            let (start, end) = (i64::from(start).max(0), end.min(limit as i64));
+            if end > start {
+                Some((start as usize, (end - start) as usize))
+            } else {
+                None
+            }
+        };
+        let (left, width) = cut(crop.left, crop.width, self.width)?;
+        let (top, height) = cut(crop.top, crop.height, self.height)?;
+        let bytes = self.bytes.get(top * self.stride + left * 4..)?;
+        let frame = Self {
+            bytes,
+            width,
+            height,
+            ..self
+        };
+        frame.is_whole().then_some(frame)
+    }
+}
+
+/// The part of a picture that holds what was shared, in pixels from its top
+/// left. A desktop can send one window in a picture bigger than the window
+/// and say where in it the window is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Crop {
+    left: i32,
+    top: i32,
+    width: u32,
+    height: u32,
 }
 
 /// Turns a captured picture into one for the encoder, no bigger than
@@ -315,6 +352,7 @@ mod wayland {
     use pipewire as pw;
     use pw::spa;
     use pw::stream::{StreamFlags, StreamState};
+    use spa::buffer::meta::MetaVideoCrop;
     use spa::param::ParamType;
     use spa::param::format::{FormatProperties, MediaSubtype, MediaType};
     use spa::param::video::{VideoFormat, VideoInfoRaw};
@@ -769,7 +807,7 @@ mod wayland {
                     main_loop.quit();
                 }
             })
-            .param_changed(|_, pictures, id, param| {
+            .param_changed(|stream, pictures, id, param| {
                 let Some(param) = param else { return };
                 if id != ParamType::Format.as_raw() {
                     return;
@@ -781,6 +819,14 @@ mod wayland {
                 let size = info.size();
                 pictures.format = order_of(info.format())
                     .map(|order| (order, size.width as usize, size.height as usize));
+                // Says where in each picture the content is, which a desktop
+                // only tells those who ask. Without it, a window can come as
+                // a picture the size of the screen, the rest left black.
+                if let Some(crop) = crop_meta_param()
+                    && let Some(crop) = Pod::from_bytes(&crop)
+                {
+                    let _ = stream.update_params(&mut [crop]);
+                }
             })
             .process(|stream, pictures| {
                 // Only the newest picture matters; older ones go straight back.
@@ -792,6 +838,19 @@ mod wayland {
                 else {
                     return;
                 };
+                let crop = buffer
+                    .find_meta::<MetaVideoCrop>()
+                    .map(MetaVideoCrop::meta_region)
+                    .filter(|region| region.is_valid())
+                    .map(|region| {
+                        let (at, size) = (region.position(), region.size());
+                        Crop {
+                            left: at.x,
+                            top: at.y,
+                            width: size.width,
+                            height: size.height,
+                        }
+                    });
                 let Some(data) = buffer.datas_mut().first_mut() else {
                     return;
                 };
@@ -821,6 +880,10 @@ mod wayland {
                     stride: if stride == 0 { width * 4 } else { stride },
                     order,
                 };
+                // Only the part the desktop marks, when it marks one. Its size
+                // can change from one picture to the next, as when the window
+                // is resized; the encoder starts afresh at a new size.
+                let frame = crop.and_then(|crop| frame.cropped(crop)).unwrap_or(frame);
                 if let Some(picture) = picture_from(frame, pictures.max_size, &mut pictures.scratch)
                 {
                     (pictures.on_frame)(picture);
@@ -858,6 +921,33 @@ mod wayland {
         } else {
             None
         }
+    }
+
+    /// Asks for the part of each picture that holds the content
+    /// (`SPA_META_VideoCrop`), which a desktop may send in a bigger picture.
+    fn crop_meta_param() -> Option<Vec<u8>> {
+        let object = spa::pod::Object {
+            type_: SpaTypes::ObjectParamMeta.as_raw(),
+            id: ParamType::Meta.as_raw(),
+            properties: vec![
+                spa::pod::Property::new(
+                    spa::sys::SPA_PARAM_META_type,
+                    spa::pod::Value::Id(spa::utils::Id(spa::sys::SPA_META_VideoCrop)),
+                ),
+                spa::pod::Property::new(
+                    spa::sys::SPA_PARAM_META_size,
+                    spa::pod::Value::Int(
+                        i32::try_from(std::mem::size_of::<spa::sys::spa_meta_region>()).ok()?,
+                    ),
+                ),
+            ],
+        };
+        spa::pod::serialize::PodSerializer::serialize(
+            std::io::Cursor::new(Vec::new()),
+            &spa::pod::Value::Object(object),
+        )
+        .ok()
+        .map(|(cursor, _)| cursor.into_inner())
     }
 
     /// The pictures DeskMesh takes: four bytes a pixel in any order, of any
@@ -951,6 +1041,25 @@ mod wayland {
         fn the_format_wanted_can_be_described() {
             let bytes = format_param(30).expect("serialized");
             assert!(Pod::from_bytes(&bytes).is_some());
+        }
+
+        #[test]
+        fn the_crop_is_asked_for() {
+            let bytes = crop_meta_param().expect("serialized");
+            let pod = Pod::from_bytes(&bytes).expect("a pod");
+            assert!(pod.is_object());
+            let (_, value) = spa::pod::deserialize::PodDeserializer::deserialize_any_from(&bytes)
+                .expect("readable");
+            let spa::pod::Value::Object(object) = value else {
+                panic!("not an object");
+            };
+            assert_eq!(object.type_, SpaTypes::ObjectParamMeta.as_raw());
+            assert_eq!(object.id, ParamType::Meta.as_raw());
+            assert_eq!(
+                object.properties[0].value,
+                spa::pod::Value::Id(spa::utils::Id(spa::sys::SPA_META_VideoCrop))
+            );
+            assert_eq!(object.properties[1].value, spa::pod::Value::Int(16));
         }
 
         #[test]
@@ -2284,6 +2393,115 @@ mod tests {
             assert_eq!(&out[..4], &[0, 0, 200, 255], "{order:?}");
             assert_eq!(out.len(), 4 * 2 * 4);
         }
+    }
+
+    /// An 8 × 6 picture with `pad` bytes after each row (but the last): black,
+    /// but red in the 4 × 2 block whose top left is at 2, 1.
+    fn window_in_black(order: Order, pad: usize) -> Vec<u8> {
+        let stride = 8 * 4 + pad;
+        let mut bytes = vec![0xAB; stride * 5 + 8 * 4];
+        for y in 0..6 {
+            for x in 0..8 {
+                let at = y * stride + x * 4;
+                bytes[at..at + 4].fill(0);
+                if (2..6).contains(&x) && (1..3).contains(&y) {
+                    bytes[at + order.r] = 200;
+                }
+            }
+        }
+        bytes
+    }
+
+    fn frame_of(bytes: &[u8], pad: usize, order: Order) -> Frame<'_> {
+        Frame {
+            bytes,
+            width: 8,
+            height: 6,
+            stride: 8 * 4 + pad,
+            order,
+        }
+    }
+
+    #[test]
+    fn a_crop_keeps_only_the_marked_part() {
+        let crop = Crop {
+            left: 2,
+            top: 1,
+            width: 4,
+            height: 2,
+        };
+        for order in [BGRX, RGBX, XRGB, XBGR] {
+            for pad in [0, 12] {
+                let bytes = window_in_black(order, pad);
+                let frame = frame_of(&bytes, pad, order);
+                let cropped = frame.cropped(crop).expect("inside");
+                assert_eq!((cropped.width, cropped.height), (4, 2), "{order:?}");
+                // The same rows, so the same stride, padding and all.
+                assert_eq!(cropped.stride, 8 * 4 + pad);
+                assert_eq!(cropped.order, order);
+                let mut out = Vec::new();
+                shrink_to_bgra(cropped, (4, 2), &mut out);
+                for pixel in out.as_chunks::<4>().0 {
+                    assert_eq!(pixel, &[0, 0, 200, 255], "{order:?} pad {pad}");
+                }
+                let picture =
+                    picture_from(cropped, (1920, 1080), &mut Vec::new()).expect("a picture");
+                assert_eq!(picture.size(), (4, 2), "{order:?} pad {pad}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_crop_is_cut_to_the_picture() {
+        let bytes = window_in_black(BGRX, 12);
+        let frame = frame_of(&bytes, 12, BGRX);
+        let cut = |left, top, width, height| {
+            frame
+                .cropped(Crop {
+                    left,
+                    top,
+                    width,
+                    height,
+                })
+                .map(|f| (f.width, f.height))
+        };
+        // The whole picture, and more than it.
+        assert_eq!(cut(0, 0, 8, 6), Some((8, 6)));
+        assert_eq!(cut(-2, -1, 100, 100), Some((8, 6)));
+        assert_eq!(cut(i32::MIN, i32::MIN, u32::MAX, u32::MAX), Some((8, 6)));
+        // Hanging over an edge.
+        assert_eq!(cut(-2, -1, 5, 4), Some((3, 3)));
+        // Over the bottom right corner, where the last row has no padding.
+        assert_eq!(cut(6, 4, 10, 10), Some((2, 2)));
+        let corner = frame
+            .cropped(Crop {
+                left: 6,
+                top: 4,
+                width: 2,
+                height: 2,
+            })
+            .expect("inside");
+        assert_eq!(corner.bytes.len(), corner.stride + 2 * 4);
+        // Nothing left of it.
+        assert_eq!(cut(8, 0, 2, 2), None);
+        assert_eq!(cut(0, 6, 2, 2), None);
+        assert_eq!(cut(-5, -5, 3, 3), None);
+        assert_eq!(cut(0, 0, 0, 6), None);
+        assert_eq!(cut(0, 0, 8, 0), None);
+        assert_eq!(cut(i32::MAX, 0, u32::MAX, 1), None);
+    }
+
+    #[test]
+    fn a_crop_of_a_short_frame_is_refused() {
+        let bytes = window_in_black(BGRX, 0);
+        let frame = frame_of(&bytes[..bytes.len() - 4], 0, BGRX);
+        let crop = Crop {
+            left: 4,
+            top: 4,
+            width: 4,
+            height: 2,
+        };
+        assert!(frame.cropped(crop).is_none());
     }
 
     #[test]

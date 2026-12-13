@@ -485,14 +485,17 @@ fn watch_cards(
                 id: id.to_hex(),
                 name: device.name.clone(),
                 os: device.os.clone(),
-                // A Linux computer that lists windows (X11, or a Wayland
-                // desktop that lets one be picked) gets the usual card; one
-                // that lists none, as before 0.1.25, only asks.
-                asks: device.os == "Linux" && listed.as_ref().is_none_or(Vec::is_empty),
+                // Every computer shows its screens with a Watch button. A
+                // Linux desktop that asks first does so there, once, when one
+                // is watched; a separate "Ask" step only confused.
+                asks: false,
                 screens,
                 windows,
                 windows_note: match &listed {
                     None => "Looking for windows…".to_string(),
+                    Some(list) if list.is_empty() && device.os == "Linux" => {
+                        "Its desktop doesn't list windows. Watch its screen.".to_string()
+                    }
                     Some(list) if list.is_empty() => "No windows open there.".to_string(),
                     Some(_) => String::new(),
                 },
@@ -4177,7 +4180,7 @@ mod tests {
         assert!(!office.windows[1].watching);
         assert_eq!(office.windows_note, "");
         let linux = &cards[1];
-        assert!(linux.asks, "Linux's desktop asks there");
+        assert!(!linux.asks, "a Linux computer shows its screens too");
         assert_eq!(linux.windows_note, "Looking for windows…");
         assert_eq!(app_tint("Mail"), app_tint("Mail"), "same app, same color");
     }
@@ -4205,7 +4208,11 @@ mod tests {
         assert!(!cards[0].asks);
         assert_eq!(cards[0].windows[0].key, "window:20971527");
         let cards = watch_cards(&devices, |_| Some(Vec::new()), |_, _| false);
-        assert!(cards[0].asks, "lists nothing: its desktop asks");
+        assert!(!cards[0].asks, "lists nothing: still shows its screens");
+        assert_eq!(
+            cards[0].windows_note,
+            "Its desktop doesn't list windows. Watch its screen."
+        );
     }
 
     fn device(name: &str) -> DeviceInfo {

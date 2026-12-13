@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use deskmesh_core::{WatchedBy, WatchedTarget};
 use deskmesh_net::{DeviceId, Node, NodeEvent, VideoFrame, VideoLink};
+use deskmesh_platform::note;
 use deskmesh_proto::{Screen, Session, VideoDown, WatchQuality, WindowInfo};
 use deskmesh_watch::{
     Capture, CaptureOptions, CaptureTarget, Picture, Settings, ShareableWindow, VideoDecoder,
@@ -151,6 +152,7 @@ impl WatchHub {
     /// number this returns.
     pub fn watch(&self, peer: DeviceId, target: Target, quality: WatchQuality) -> u32 {
         let watch = self.next_watch.fetch_add(1, Ordering::Relaxed);
+        note(format!("watch {watch}: asking {peer:?} for {target:?}"));
         lock(&self.viewers).insert(
             watch,
             Viewer {
@@ -298,6 +300,7 @@ impl WatchHub {
                 id,
                 msg: Session::WatchList { windows },
             } => {
+                note(format!("watch: {id:?} listed {} window(s)", windows.len()));
                 lock(&self.windows).insert(id, windows);
             }
             NodeEvent::Session {
@@ -318,6 +321,7 @@ impl WatchHub {
                     .get(&watch)
                     .is_some_and(|v| v.peer == id);
                 if ours {
+                    note(format!("watch {watch}: {id:?} ended it: {reason}"));
                     lock(&self.viewers).remove(&watch);
                     (self.sink)(watch, ViewerUpdate::Ended(reason));
                 }
@@ -387,8 +391,16 @@ impl WatchHub {
                 Ok(Ok(windows)) => windows_to_send(windows),
                 // Says nothing rather than an empty list, which would read as
                 // "no windows open".
-                _ => return,
+                Ok(Err(e)) => {
+                    note(format!("watch: couldn't list windows for {id:?}: {e}"));
+                    return;
+                }
+                Err(e) => {
+                    note(format!("watch: listing windows for {id:?} failed: {e}"));
+                    return;
+                }
             };
+            note(format!("watch: sent {id:?} {} window(s)", windows.len()));
             hub.node.send(&id, Session::WatchList { windows });
         });
     }
@@ -400,6 +412,7 @@ impl WatchHub {
         target: Target,
         quality: WatchQuality,
     ) {
+        note(format!("watch {watch}: {id:?} asked for {target:?}"));
         let stop = Arc::new(Notify::new());
         lock(&self.sources).insert((id, watch), (Arc::clone(&stop), target));
         self.tell_watched();
@@ -418,8 +431,12 @@ impl WatchHub {
             if ended {
                 hub.tell_watched();
             }
-            if let Err(reason) = result {
-                hub.node.send(&id, Session::WatchEnded { watch, reason });
+            match result {
+                Ok(()) => note(format!("watch {watch}: stopped for {id:?}")),
+                Err(reason) => {
+                    note(format!("watch {watch}: ended for {id:?}: {reason}"));
+                    hub.node.send(&id, Session::WatchEnded { watch, reason });
+                }
             }
         });
     }
@@ -437,6 +454,7 @@ impl WatchHub {
             capture_target(&self.screens, target).ok_or("That screen isn't connected any more.")?;
         let pump = Arc::new(Pump::new(quality));
         let mut capture = Some(start_capture(target, scale, quality, &pump).await?);
+        note(format!("watch {watch}: capturing {target:?}"));
         let mut out = self
             .node
             .open_video(id, watch)

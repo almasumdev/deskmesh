@@ -47,8 +47,8 @@ pub fn on_note(sink: impl Fn(&str) + Send + Sync + 'static) {
     let _ = NOTES.set(Box::new(sink));
 }
 
-#[cfg_attr(windows, allow(dead_code))]
-pub(crate) fn note(message: impl fmt::Display) {
+/// Writes a line to the app's log (or standard error before it has one).
+pub fn note(message: impl fmt::Display) {
     let message = message.to_string();
     match NOTES.get() {
         Some(sink) => sink(&message),

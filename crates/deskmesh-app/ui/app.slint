@@ -3392,8 +3392,9 @@ export component WatchWindow inherits Window {
     callback places-changed();
     // A menu is open. Menus hang over the picture, and the pointer has to be
     // able to go into them, so the picture doesn't take it until the menu is
-    // done with.
-    property <bool> menu-open;
+    // done with. Rust reads it too: a Watch window that sends input itself
+    // stops while a menu is open.
+    out property <bool> menu-open;
     // For rendering sample images: 0 follows the system, 1 light, 2 dark.
     in property <int> scheme: 0;
     changed scheme => {

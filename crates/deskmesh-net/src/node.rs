@@ -477,6 +477,14 @@ impl Node {
             .is_some_and(|l| l.protocol >= deskmesh_proto::WATCH_PROTOCOL)
     }
 
+    /// Whether a connected peer takes input from a Watch window itself
+    /// ([`deskmesh_proto::Session::ViewPointer`] and the rest).
+    pub fn takes_view_input(&self, id: &DeviceId) -> bool {
+        lock(&self.inner.live)
+            .get(id)
+            .is_some_and(|l| l.protocol >= deskmesh_proto::VIEW_INPUT_PROTOCOL)
+    }
+
     /// Opens a connection to a connected peer for pictures of this screen,
     /// for the `watch` it asked for. It comes from a socket of its own, so
     /// pictures queue behind the pointer, never ahead of it.

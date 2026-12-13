@@ -485,6 +485,23 @@ impl Engine {
         actions
     }
 
+    /// Whether `from` may drive this computer now: sharing is on and that
+    /// computer is allowed to control this one. Input from a Watch window
+    /// itself goes by the same rules as control by sharing.
+    pub fn may_be_driven_by(&self, from: DeviceId) -> bool {
+        !self.paused && self.peers.get(&from).is_some_and(|p| p.may_control)
+    }
+
+    /// This computer's system, which says how its keys are numbered.
+    pub fn os(&self) -> Os {
+        self.os
+    }
+
+    /// This computer's screens, in the order it announced them.
+    pub fn screens(&self) -> &[Screen] {
+        &self.screens
+    }
+
     pub fn mode(&self) -> Mode {
         self.mode
     }

@@ -2380,6 +2380,18 @@ pub fn run(hidden: bool) -> Result<()> {
         let hub = crate::viewers::start(node.clone(), shared.info.screens.clone());
         if let Some(kvm) = &shared.kvm {
             crate::viewers::use_sharing(kvm.views_setter());
+            hub.tell_watched_to(Box::new(kvm.watched_setter()));
+        }
+        // Where sharing can't follow the pointer here, Watch windows send
+        // what happens over their pictures themselves.
+        crate::viewers::use_window_input(crate::view_input::wanted(
+            shared.kvm.is_some(),
+            deskmesh_platform::reports_only_edge_arrivals(),
+            std::env::var_os("DESKMESH_WINDOW_INPUT").is_some(),
+        ));
+        {
+            let state = shared.state();
+            crate::viewers::set_input_options(state.swap_ctrl_cmd, state.reverse_scroll);
         }
         runtime.spawn(async move {
             while let Some(event) = out.recv().await {
@@ -2960,7 +2972,12 @@ fn connect_callbacks(
             let mut settings = Settings::load();
             settings.reverse_scroll = on;
             let _ = settings.save();
-            shared.state().reverse_scroll = on;
+            let swap = {
+                let mut state = shared.state();
+                state.reverse_scroll = on;
+                state.swap_ctrl_cmd
+            };
+            crate::viewers::set_input_options(swap, on);
             if let Some(kvm) = &shared.kvm {
                 kvm.set_reverse_scroll(on);
             }
@@ -3242,7 +3259,12 @@ fn connect_callbacks(
             let mut settings = Settings::load();
             settings.swap_ctrl_cmd = on;
             let _ = settings.save();
-            shared.state().swap_ctrl_cmd = on;
+            let reverse = {
+                let mut state = shared.state();
+                state.swap_ctrl_cmd = on;
+                state.reverse_scroll
+            };
+            crate::viewers::set_input_options(on, reverse);
             if let Some(kvm) = &shared.kvm {
                 kvm.set_swap_ctrl_cmd(on);
             }

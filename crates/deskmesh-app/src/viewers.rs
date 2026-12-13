@@ -96,6 +96,11 @@ pub fn start(node: Node, screens: Vec<Screen>) -> Arc<WatchHub> {
     hub
 }
 
+/// The first Watch window open, for `watch-test viewer`.
+pub fn first_window() -> Option<WatchWindow> {
+    WINDOWS.with(|w| w.borrow().values().next().map(|v| v.window.clone_strong()))
+}
+
 pub fn hub() -> Option<&'static Arc<WatchHub>> {
     HUB.get()
 }

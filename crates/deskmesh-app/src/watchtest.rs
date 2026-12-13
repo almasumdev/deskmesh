@@ -285,3 +285,158 @@ async fn net_async() -> Result<(), Box<dyn Error>> {
     }
     Ok(())
 }
+
+/// `deskmesh watch-test viewer DIR`: opens a real Watch window on this
+/// computer, watching its own main screen through a second node in this
+/// process, then resizes and zooms it by script and saves a screenshot of the
+/// whole desktop after each step, with the window's size. About 20 seconds.
+pub fn run_viewer(dir: &str) -> Result<(), Box<dyn Error>> {
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+
+    use deskmesh_net::{Node, NodeConfig, NodeEvent};
+    use slint::ComponentHandle;
+
+    use crate::watch::{Target, WatchHub};
+
+    if !deskmesh_watch::capture::has_permission() {
+        return Err("no permission to record the screen".into());
+    }
+    std::fs::create_dir_all(dir)?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let root = std::env::temp_dir().join(format!("deskmesh-viewertest-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let device = crate::netcmd::device_info();
+    let primary = device.screens.iter().position(|s| s.primary).unwrap_or(0);
+    let picture = device
+        .screens
+        .get(primary)
+        .map(|s| ((s.width * s.scale) as u32, (s.height * s.scale) as u32));
+    let watched_id = runtime.block_on(async {
+        let mut nodes = Vec::new();
+        for name in ["watcher", "watched"] {
+            let (node, mut events) = Node::start(NodeConfig {
+                dir: root.join(name),
+                port: 0,
+                device: device.clone(),
+                discovery: false,
+            })?;
+            let hub = if name == "watcher" {
+                crate::viewers::start(node.clone(), device.screens.clone())
+            } else {
+                WatchHub::new(node.clone(), device.screens.clone(), Arc::new(|_, _| {}))
+            };
+            tokio::spawn(async move {
+                while let Some(event) = events.recv().await {
+                    match event {
+                        NodeEvent::PairingRequest(prompt) => prompt.answer(true),
+                        other => {
+                            let _ = hub.on_event(other);
+                        }
+                    }
+                }
+            });
+            nodes.push(node);
+        }
+        let (watcher, watched) = (&nodes[0], &nodes[1]);
+        let addr = SocketAddr::from(([127, 0, 0, 1], watched.local_addr()?.port()));
+        watcher.pair(addr).await?;
+        let t = Instant::now();
+        while !watcher.can_watch(&watched.id()) && t.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if !watcher.can_watch(&watched.id()) {
+            return Err::<_, Box<dyn Error>>("the second node never offered Watch".into());
+        }
+        let id = watched.id();
+        // Keep both nodes running for the rest of the test.
+        std::mem::forget(nodes);
+        Ok(id)
+    })?;
+
+    crate::viewers::watch_or_show(
+        watched_id,
+        "This Mac",
+        Target::Screen(primary as u32),
+        &crate::viewers::screen_label(&device.screens, primary),
+    );
+    let dir = dir.to_owned();
+    let report = move |step: &str, dir: &str| {
+        let Some(window) = crate::viewers::first_window() else {
+            println!("{step}: no Watch window");
+            return;
+        };
+        let size = window.window().size();
+        let scale = window.window().scale_factor();
+        let (w, h) = (size.width as f32 / scale, size.height as f32 / scale);
+        let shape = picture.map_or(String::new(), |(pw, ph)| {
+            let want = (w * ph as f32 / pw as f32) + 40.0;
+            format!(
+                ", height for the picture's shape {want:.0} (off by {:.0})",
+                h - want
+            )
+        });
+        println!(
+            "{step}: window {w:.0} × {h:.0}, has picture {}, zoom {}{shape}",
+            window.get_has_picture(),
+            window.get_zoom()
+        );
+        let file = format!("{dir}/{step}.png");
+        let _ = std::process::Command::new("screencapture")
+            .args(["-x", &file])
+            .status();
+    };
+    type Step = (u64, &'static str, fn(&crate::gui::WatchWindow));
+    let steps: Vec<Step> = vec![
+        (5000, "1-fit", |_| {}),
+        (200, "resize", |w| {
+            w.window().set_size(slint::LogicalSize::new(900.0, 800.0));
+        }),
+        (1800, "2-resized", |_| {}),
+        (200, "zoom", |w| {
+            w.set_zoom(4);
+            w.invoke_zoom_changed();
+        }),
+        (1500, "3-zoom-200", |_| {}),
+        (200, "narrow", |w| {
+            w.set_zoom(0);
+            w.invoke_zoom_changed();
+            w.window().set_size(slint::LogicalSize::new(520.0, 480.0));
+        }),
+        (1800, "4-narrow", |_| {}),
+    ];
+    fn run_steps(
+        steps: Vec<Step>,
+        index: usize,
+        dir: String,
+        report: impl Fn(&str, &str) + Copy + 'static,
+    ) {
+        let Some(&(wait, name, action)) = steps.get(index) else {
+            let _ = slint::quit_event_loop();
+            return;
+        };
+        slint::Timer::single_shot(Duration::from_millis(wait), move || {
+            if let Some(window) = crate::viewers::first_window() {
+                action(&window);
+            }
+            if name.starts_with(|c: char| c.is_ascii_digit()) {
+                report(name, &dir);
+            }
+            run_steps(steps, index + 1, dir, report);
+        });
+    }
+    run_steps(steps, 0, dir, report);
+    // Stop even if something hangs.
+    let stop = slint::Timer::default();
+    stop.start(
+        slint::TimerMode::SingleShot,
+        Duration::from_secs(40),
+        || {
+            let _ = slint::quit_event_loop();
+        },
+    );
+    slint::run_event_loop_until_quit()?;
+    drop(runtime);
+    let _ = std::fs::remove_dir_all(&root);
+    Ok(())
+}

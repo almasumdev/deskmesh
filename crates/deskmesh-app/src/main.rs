@@ -49,6 +49,7 @@ fn main() -> ExitCode {
         ["ui-snapshot", dir] => gui::snapshot(dir),
         ["watch-test", "net"] => watchtest::run_net(),
         ["watch-test", "windows"] => watchtest::list(),
+        ["watch-test", "viewer", dir] => watchtest::run_viewer(dir),
         ["watch-test", dir] => watchtest::run(dir, None, false),
         ["watch-test", dir, "software"] => watchtest::run(dir, None, true),
         ["watch-test", dir, window] => watchtest::run(dir, Some(window), false),

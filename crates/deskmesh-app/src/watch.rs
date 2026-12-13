@@ -44,6 +44,22 @@ const IN_FLIGHT: u32 = 2;
 const STATS_EVERY: Duration = Duration::from_secs(1);
 /// How often a capture is asked whether it ended by itself.
 const CHECK_ENDED_EVERY: Duration = Duration::from_millis(500);
+/// How often the watched side looks where its pointer is, and so the most
+/// often it tells the watcher: 30 times a second.
+const POINTER_EVERY: Duration = Duration::from_millis(33);
+/// How often it looks again where the system can't say where the pointer is
+/// (Wayland), in case that changes.
+const POINTER_UNKNOWN_EVERY: Duration = Duration::from_secs(1);
+/// A watched window's frame is asked for every this many looks at the
+/// pointer: a few times a second is plenty for a window being moved.
+const FRAME_EVERY: u32 = 4;
+/// A pointer that hasn't moved is told again this often, so the watcher knows
+/// it is still there.
+const POINTER_STILL_EVERY: Duration = Duration::from_secs(1);
+/// What the watcher heard of the pointer longer ago than this is forgotten.
+const POINTER_FORGOTTEN: Duration = Duration::from_secs(2);
+/// Moves smaller than this, along the picture's width or height, aren't told.
+const POINTER_STEP: f32 = 1e-4;
 
 /// What a window showing another computer's screen hears.
 pub enum ViewerUpdate {
@@ -84,6 +100,18 @@ struct Viewer {
     target: Target,
     /// Replies to the watched computer, once its pictures are coming.
     reply: Option<mpsc::UnboundedSender<VideoDown>>,
+    /// Where the watched computer last said its pointer is on the picture,
+    /// and when.
+    pointer: Option<(Pointer, Instant)>,
+}
+
+/// The watched computer's pointer on a picture: along its width and height
+/// (0.0 to 1.0), and whether it's on the picture at all.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Pointer {
+    x: f32,
+    y: f32,
+    shown: bool,
 }
 
 pub struct WatchHub {
@@ -129,6 +157,7 @@ impl WatchHub {
                 peer,
                 target,
                 reply: None,
+                pointer: None,
             },
         );
         let ask = match target {
@@ -241,6 +270,29 @@ impl WatchHub {
             .any(|c| c.id == *peer && c.protocol >= deskmesh_proto::WINDOW_VIEW_PROTOCOL)
     }
 
+    /// Where the watched computer's own pointer is on the picture for
+    /// `watch`, along its width and height (0.0 to 1.0). `None` while it is
+    /// off the picture or hidden, before that computer has said, and once it
+    /// has gone quiet: a computer too old to say never does.
+    // Read by the Watch window's "Follow its pointer", which comes with the
+    // window's zoom.
+    #[allow(dead_code)]
+    pub fn pointer(&self, watch: u32) -> Option<(f64, f64)> {
+        let (pointer, heard) = lock(&self.viewers).get(&watch)?.pointer?;
+        (pointer.shown && heard.elapsed() < POINTER_FORGOTTEN)
+            .then_some((f64::from(pointer.x), f64::from(pointer.y)))
+    }
+
+    /// Whether `peer` is told where this computer's pointer is on the
+    /// pictures it watches: only a version that knows
+    /// [`Session::WatchPointer`].
+    fn knows_watch_pointer(&self, peer: &DeviceId) -> bool {
+        self.node
+            .connections()
+            .iter()
+            .any(|c| c.id == *peer && c.protocol >= deskmesh_proto::WATCH_POINTER_PROTOCOL)
+    }
+
     pub fn is_live(&self, watch: u32) -> bool {
         lock(&self.viewers).contains_key(&watch)
     }
@@ -311,6 +363,19 @@ impl WatchHub {
                 if ours {
                     lock(&self.viewers).remove(&watch);
                     (self.sink)(watch, ViewerUpdate::Ended(reason));
+                }
+            }
+            NodeEvent::Session {
+                id,
+                msg: Session::WatchPointer { watch, x, y, shown },
+            } => {
+                if let Some(viewer) = lock(&self.viewers).get_mut(&watch).filter(|v| v.peer == id) {
+                    let pointer = Pointer {
+                        x: x.clamp(0.0, 1.0),
+                        y: y.clamp(0.0, 1.0),
+                        shown,
+                    };
+                    viewer.pointer = Some((pointer, Instant::now()));
                 }
             }
             NodeEvent::Video { id, watch, link } => self.start_viewer(id, watch, link),
@@ -410,6 +475,7 @@ impl WatchHub {
         quality: WatchQuality,
         stop: &Notify,
     ) -> Result<(), String> {
+        let watched = target;
         let (target, scale) =
             capture_target(&self.screens, target).ok_or("That screen isn't connected any more.")?;
         let pump = Arc::new(Pump::new(quality));
@@ -424,6 +490,18 @@ impl WatchHub {
             CaptureTarget::Window(id) => Some(id),
             CaptureTarget::Screen { .. } => None,
         };
+        let pointer_stop = Arc::new(AtomicBool::new(false));
+        if self.knows_watch_pointer(&id)
+            && let Some(area) = pointer_area(&self.screens, watched)
+        {
+            let (node, stop) = (self.node.clone(), Arc::clone(&pointer_stop));
+            // Asking the system where things are may take it a moment, so
+            // this keeps off the network's threads. Without a thread, the
+            // watcher just doesn't hear of the pointer.
+            let _ = std::thread::Builder::new()
+                .name("watch-pointer".into())
+                .spawn(move || tell_pointer(&node, id, watch, area, &stop));
+        }
 
         let (frames, mut encoded) = mpsc::channel::<Result<VideoFrame, String>>(1);
         let encoder_pump = Arc::clone(&pump);
@@ -472,6 +550,7 @@ impl WatchHub {
                 () = stop.notified() => break Ok(()),
             }
         };
+        pointer_stop.store(true, Ordering::Relaxed);
         drop(capture);
         pump.stop();
         out.close();
@@ -624,6 +703,125 @@ fn capture_target(screens: &[Screen], target: Target) -> Option<(CaptureTarget, 
             CaptureTarget::Window(id),
             screens.iter().map(|s| s.scale).fold(1.0, f64::max),
         )),
+    }
+}
+
+/// What the watched pointer is measured against: a screen's place, which
+/// stays put, or a window, which may move.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PointerArea {
+    /// x, y, width and height in desktop coordinates.
+    Fixed((f64, f64, f64, f64)),
+    Window(u64),
+}
+
+fn pointer_area(screens: &[Screen], target: Target) -> Option<PointerArea> {
+    match target {
+        Target::Screen(i) => screens
+            .get(i as usize)
+            .map(|s| PointerArea::Fixed((s.x, s.y, s.width, s.height))),
+        Target::Window(id) => Some(PointerArea::Window(id)),
+    }
+}
+
+/// Where `pointer` is on `area` (x, y, width and height, in the same desktop
+/// coordinates), along its width and height and kept to 0.0 to 1.0, and
+/// whether it's on it at all. The right and bottom edges belong to whatever
+/// is next.
+fn pointer_fraction(area: (f64, f64, f64, f64), pointer: (f64, f64)) -> Pointer {
+    let (left, top, width, height) = area;
+    if !(width > 0.0 && height > 0.0) {
+        return Pointer {
+            x: 0.0,
+            y: 0.0,
+            shown: false,
+        };
+    }
+    let x = (pointer.0 - left) / width;
+    let y = (pointer.1 - top) / height;
+    Pointer {
+        x: x.clamp(0.0, 1.0) as f32,
+        y: y.clamp(0.0, 1.0) as f32,
+        shown: (0.0..1.0).contains(&x) && (0.0..1.0).contains(&y),
+    }
+}
+
+/// Decides when the watcher is told where the pointer is: when it moves, when
+/// it comes onto the picture or leaves it, and now and then while it is still.
+#[derive(Default)]
+struct PointerTeller {
+    told: Option<(Pointer, Instant)>,
+}
+
+impl PointerTeller {
+    /// What to tell now the pointer is `seen`, if anything. `None` seen means
+    /// the system can't say; a pointer last told as shown is then told gone.
+    fn next(&mut self, now: Instant, seen: Option<Pointer>) -> Option<Pointer> {
+        let seen = match (seen, self.told) {
+            (Some(seen), _) => seen,
+            (None, Some((last, _))) if last.shown => Pointer {
+                shown: false,
+                ..last
+            },
+            (None, _) => return None,
+        };
+        let tell = match self.told {
+            None => true,
+            Some((last, at)) => {
+                last.shown != seen.shown
+                    || (seen.shown
+                        && ((last.x - seen.x).abs() > POINTER_STEP
+                            || (last.y - seen.y).abs() > POINTER_STEP
+                            || now.duration_since(at) >= POINTER_STILL_EVERY))
+            }
+        };
+        tell.then(|| {
+            self.told = Some((seen, now));
+            seen
+        })
+    }
+}
+
+/// Tells `peer` where this computer's pointer is on the picture for `watch`,
+/// until `stop`. Where the system never says (Wayland), nothing is sent.
+fn tell_pointer(node: &Node, peer: DeviceId, watch: u32, area: PointerArea, stop: &AtomicBool) {
+    let mut teller = PointerTeller::default();
+    let (mut frame, mut looks) = (None, 0u32);
+    let mut ever_known = false;
+    while !stop.load(Ordering::Relaxed) {
+        let area = match area {
+            PointerArea::Fixed(area) => Some(area),
+            PointerArea::Window(id) => {
+                if looks.is_multiple_of(FRAME_EVERY) {
+                    frame = deskmesh_watch::window_frame(id);
+                }
+                frame
+            }
+        };
+        looks = looks.wrapping_add(1);
+        let at = deskmesh_platform::pointer_now();
+        ever_known |= at.is_some();
+        // A window minimized or hidden shows no pointer.
+        let seen = at.map(|at| {
+            area.map_or(
+                Pointer {
+                    x: 0.0,
+                    y: 0.0,
+                    shown: false,
+                },
+                |area| pointer_fraction(area, at),
+            )
+        });
+        if let Some(Pointer { x, y, shown }) = teller.next(Instant::now(), seen)
+            && !node.send(&peer, Session::WatchPointer { watch, x, y, shown })
+        {
+            break;
+        }
+        std::thread::sleep(if ever_known {
+            POINTER_EVERY
+        } else {
+            POINTER_UNKNOWN_EVERY
+        });
     }
 }
 
@@ -795,6 +993,153 @@ mod tests {
         assert_eq!(sent.len(), MOST_WINDOWS);
         assert_eq!(sent[0].title.chars().count(), LONGEST_TITLE);
         assert_eq!(sent[0].app, "Notes");
+    }
+
+    fn at(x: f32, y: f32, shown: bool) -> Pointer {
+        Pointer { x, y, shown }
+    }
+
+    #[test]
+    fn the_pointer_is_measured_from_the_watched_screens_own_corner() {
+        let screens = [screen(0.0, 1.0), screen(1920.0, 2.0)];
+        let Some(PointerArea::Fixed(area)) = pointer_area(&screens, Target::Screen(1)) else {
+            panic!("a screen stays put");
+        };
+        assert_eq!(
+            pointer_fraction(area, (1920.0 + 480.0, 270.0)),
+            at(0.25, 0.25, true)
+        );
+        assert_eq!(pointer_fraction(area, (1920.0, 0.0)), at(0.0, 0.0, true));
+        // On the screen beside it: off this picture, kept to its edge.
+        assert_eq!(pointer_fraction(area, (960.0, 540.0)), at(0.0, 0.5, false));
+        // The right edge is the next screen's.
+        assert_eq!(pointer_fraction(area, (3840.0, 540.0)), at(1.0, 0.5, false));
+        assert_eq!(pointer_area(&screens, Target::Screen(2)), None);
+    }
+
+    #[test]
+    fn the_pointer_is_measured_on_a_window_where_it_is_now() {
+        assert_eq!(
+            pointer_area(&[], Target::Window(42)),
+            Some(PointerArea::Window(42))
+        );
+        // A window at -200,100 on a screen left of the main one, 800 by 400.
+        let frame = (-200.0, 100.0, 800.0, 400.0);
+        assert_eq!(pointer_fraction(frame, (200.0, 400.0)), at(0.5, 0.75, true));
+        assert_eq!(pointer_fraction(frame, (700.0, 50.0)), at(1.0, 0.0, false));
+        assert_eq!(
+            pointer_fraction((0.0, 0.0, 0.0, 10.0), (0.0, 0.0)),
+            at(0.0, 0.0, false),
+            "a window with no size shows no pointer"
+        );
+    }
+
+    #[test]
+    fn the_same_spot_reads_the_same_whatever_the_screens_scale() {
+        // Points on a Retina screen and pixels on an ordinary one: the screen
+        // and the pointer are in the same units either way.
+        let sharp = screen(0.0, 2.0);
+        let plain = screen(0.0, 1.0);
+        for s in [sharp, plain] {
+            assert_eq!(
+                pointer_fraction((s.x, s.y, s.width, s.height), (1440.0, 810.0)),
+                at(0.75, 0.75, true)
+            );
+        }
+    }
+
+    #[test]
+    fn the_pointer_is_told_when_it_moves_or_leaves_and_now_and_then_when_still() {
+        let start = Instant::now();
+        let mut teller = PointerTeller::default();
+        assert_eq!(teller.next(start, None), None, "never known: nothing");
+        let here = at(0.5, 0.5, true);
+        assert_eq!(teller.next(start, Some(here)), Some(here));
+        let soon = start + Duration::from_millis(33);
+        assert_eq!(teller.next(soon, Some(here)), None, "not moved");
+        let moved = at(0.6, 0.5, true);
+        assert_eq!(teller.next(soon, Some(moved)), Some(moved));
+        let later = soon + POINTER_STILL_EVERY;
+        assert_eq!(teller.next(later, Some(moved)), Some(moved), "still there");
+        let off = at(1.0, 0.5, false);
+        assert_eq!(teller.next(later, Some(off)), Some(off));
+        let further = at(1.0, 0.2, false);
+        assert_eq!(
+            teller.next(later + POINTER_STILL_EVERY, Some(further)),
+            None,
+            "moves off the picture don't matter"
+        );
+        teller.next(later, Some(here));
+        assert_eq!(
+            teller.next(later, None),
+            Some(at(0.5, 0.5, false)),
+            "lost track of it: gone"
+        );
+        assert_eq!(teller.next(later, None), None);
+    }
+
+    fn test_node(name: &str) -> (Node, std::path::PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("deskmesh-watch-test-{name}-{}", std::process::id()));
+        let (node, _events) = Node::start(deskmesh_net::NodeConfig {
+            dir: dir.clone(),
+            port: 0,
+            device: deskmesh_proto::DeviceInfo {
+                name: "This computer".into(),
+                os: "macOS".into(),
+                app_version: String::new(),
+                screens: Vec::new(),
+            },
+            discovery: false,
+        })
+        .unwrap();
+        (node, dir)
+    }
+
+    #[tokio::test]
+    async fn the_watched_pointer_is_kept_for_its_watch() {
+        let (node, dir) = test_node("pointer");
+        let hub = WatchHub::new(node.clone(), Vec::new(), Arc::new(|_, _| {}));
+        let other = DeviceId::of_certificate(b"the other computer");
+        let stranger = DeviceId::of_certificate(b"someone else");
+        lock(&hub.viewers).insert(
+            5,
+            Viewer {
+                peer: other,
+                target: Target::Screen(0),
+                reply: None,
+                pointer: None,
+            },
+        );
+        assert_eq!(hub.pointer(5), None, "nothing said yet");
+        let said = |id, x, y, shown| {
+            hub.on_event(NodeEvent::Session {
+                id,
+                msg: Session::WatchPointer {
+                    watch: 5,
+                    x,
+                    y,
+                    shown,
+                },
+            })
+        };
+        assert!(said(other, 0.25, 0.5, true).is_none(), "Watch takes it");
+        assert_eq!(hub.pointer(5), Some((0.25, 0.5)));
+        said(stranger, 0.75, 0.75, true);
+        assert_eq!(hub.pointer(5), Some((0.25, 0.5)), "only its own computer");
+        said(other, 1.0, 0.5, false);
+        assert_eq!(hub.pointer(5), None, "off the picture");
+        said(other, 0.5, 0.5, true);
+        assert_eq!(hub.pointer(6), None, "no such watch");
+        if let Some(viewer) = lock(&hub.viewers).get_mut(&5) {
+            let heard = viewer.pointer.as_mut().unwrap();
+            heard.1 = Instant::now()
+                .checked_sub(POINTER_FORGOTTEN)
+                .unwrap_or(heard.1);
+        }
+        assert_eq!(hub.pointer(5), None, "gone quiet");
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

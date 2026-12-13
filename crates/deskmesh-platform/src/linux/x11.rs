@@ -129,6 +129,15 @@ pub fn key_is_down(code: u32) -> Option<bool> {
     })
 }
 
+/// Where the pointer is on the root window, on the connection kept for asking
+/// often.
+pub fn pointer_now() -> Option<(f64, f64)> {
+    asking(|conn, root| {
+        let pointer = conn.query_pointer(root).ok()?.reply().ok()?;
+        Some((f64::from(pointer.root_x), f64::from(pointer.root_y)))
+    })
+}
+
 /// Whether the X server has a mouse button down.
 pub fn any_button_down() -> Option<bool> {
     asking(|conn, root| {

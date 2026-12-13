@@ -337,6 +337,15 @@ pub fn pointer_position() -> Result<(f64, f64)> {
     imp::pointer_position()
 }
 
+/// Where the pointer really is now, in the same desktop coordinates as
+/// [`ScreenInfo`] and a watched window's frame (points on macOS, physical
+/// pixels on Windows, the root window's on X11). Cheap enough to ask 30 times
+/// a second. `None` where the system won't say: on Wayland, which never tells
+/// programs, rather than the last place DeskMesh put it.
+pub fn pointer_now() -> Option<(f64, f64)> {
+    imp::pointer_now()
+}
+
 /// The window in front at a point of the desktop, by the id the system gives
 /// it: the top-level window's handle on Windows, its window number on macOS.
 /// `None` where that can't be asked.

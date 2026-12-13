@@ -278,6 +278,18 @@ pub enum Session {
         usage: u16,
         pressed: bool,
     },
+    /// Watched → watcher: where the watched computer's own pointer is on the
+    /// picture for `watch`, at `x` and `y` along the watched screen's or
+    /// window's width and height (0.0 to 1.0), so the Watch window can keep it
+    /// in view when zoomed. `shown` is false while the pointer is off the
+    /// picture or hidden. Sent only when it moves, at most 30 times a second.
+    /// Added in protocol 14; only sent to computers that know it.
+    WatchPointer {
+        watch: u32,
+        x: f32,
+        y: f32,
+        shown: bool,
+    },
 }
 
 /// A window that can be watched, as [`Session::WatchList`] gives it.
@@ -306,6 +318,7 @@ impl Session {
                 | Self::WatchListRequest
                 | Self::WatchList { .. }
                 | Self::WatchStartWindow { .. }
+                | Self::WatchPointer { .. }
         )
     }
 
@@ -656,6 +669,38 @@ mod tests {
             }),
             34
         );
+        assert_eq!(
+            place(Session::WatchPointer {
+                watch: 0,
+                x: 0.0,
+                y: 0.0,
+                shown: true
+            }),
+            35
+        );
+    }
+
+    #[test]
+    fn the_watched_pointer_reads_back_as_sent() {
+        for msg in [
+            Session::WatchPointer {
+                watch: 3,
+                x: 0.125,
+                y: 0.875,
+                shown: true,
+            },
+            Session::WatchPointer {
+                watch: 3,
+                x: 0.0,
+                y: 0.0,
+                shown: false,
+            },
+        ] {
+            let bytes = postcard::to_stdvec(&msg).unwrap();
+            assert_eq!(postcard::from_bytes::<Session>(&bytes).unwrap(), msg);
+            assert!(msg.is_watch(), "the app's Watch hub takes it");
+            assert!(!msg.is_view_input());
+        }
     }
 
     #[test]

@@ -243,9 +243,11 @@ pub fn double_click_interval() -> Duration {
 pub fn hide_own_console() {}
 
 pub fn pointer_position() -> Result<(f64, f64)> {
-    cursor_position()
-        .map(|p| (p.x, p.y))
-        .ok_or_else(|| os("could not read the pointer position"))
+    pointer_now().ok_or_else(|| os("could not read the pointer position"))
+}
+
+pub fn pointer_now() -> Option<(f64, f64)> {
+    cursor_position().map(|p| (p.x, p.y))
 }
 
 /// The window in front at a point, by its window number. Menus, the Dock and

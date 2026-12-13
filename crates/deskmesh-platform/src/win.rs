@@ -336,6 +336,15 @@ pub fn pointer_position() -> Result<(f64, f64)> {
     Ok((p.x.into(), p.y.into()))
 }
 
+pub fn pointer_now() -> Option<(f64, f64)> {
+    ensure_dpi_aware();
+    let mut p = POINT::default();
+    // SAFETY: valid out pointer. It fails while another desktop has the
+    // pointer, like the sign-in screen's, and then nothing is known.
+    unsafe { GetCursorPos(&mut p) }.ok()?;
+    Some((p.x.into(), p.y.into()))
+}
+
 pub fn screens() -> Result<Vec<ScreenInfo>> {
     ensure_dpi_aware();
     let mut monitors: Vec<HMONITOR> = Vec::new();

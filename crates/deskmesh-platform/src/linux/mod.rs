@@ -110,6 +110,14 @@ pub fn pointer_position() -> Result<(f64, f64)> {
     }
 }
 
+pub fn pointer_now() -> Option<(f64, f64)> {
+    if wayland_session() {
+        None
+    } else {
+        x11::pointer_now()
+    }
+}
+
 pub enum Capture {
     X11(x11::Capture),
     Wayland(wayland::Capture),

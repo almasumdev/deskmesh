@@ -42,6 +42,10 @@ pub fn pointer_position() -> Result<(f64, f64)> {
     Err(PlatformError::Unsupported)
 }
 
+pub fn pointer_now() -> Option<(f64, f64)> {
+    None
+}
+
 pub struct Capture;
 
 impl Capture {

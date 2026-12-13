@@ -2,6 +2,14 @@
 
 All notable changes to DeskMesh. Versions follow [semantic versioning](https://semver.org) while in 0.x: a new minor version may need every computer updated, and a patch version never does.
 
+## 0.1.27 (13 December 2026)
+
+Linux on Wayland: fixes from the first real Watch test.
+
+- **A watched window comes at its own size.** On GNOME, a single window arrived inside a screen-sized picture with black around it. The picture is now cut to the window, and follows it when it's resized.
+- **The share question stays answered.** DeskMesh started from another app's terminal and DeskMesh started from the menu shared one remembered answer, though GNOME keeps one per app, so each made the other ask again. Each now keeps its own.
+- Works with 0.1.14 and newer (protocol 13, compatible with 9).
+
 ## 0.1.26 (13 December 2026)
 
 Watch, finished: single windows work like screens, on every system.

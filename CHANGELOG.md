@@ -2,6 +2,18 @@
 
 All notable changes to DeskMesh. Versions follow [semantic versioning](https://semver.org) while in 0.x: a new minor version may need every computer updated, and a patch version never does.
 
+## 0.1.23 (13 December 2026)
+
+Watch: see another computer's screen, and use it, in a window.
+
+- **Watch.** Each other computer in the tray panel has a Watch button, and the new Watch page lists every screen and window of every computer with one. The picture opens in its own window: move it, resize it, keep it on top, or go full screen. Quality offers Auto, Sharpest, Balanced and Smoothest, at 15, 30 or 60 pictures a second, with the delay, frame rate and speed shown in a corner.
+- **Use it like a screen.** With View only off, moving the pointer onto a watched screen puts it on that computer, at the same spot, and keys and clicks go there. Going past the edge of its screen brings the pointer back beside the picture. A watched single window is view only for now.
+- **The pointer comes first.** Pictures travel on a connection of their own, behind the pointer, and only one or two are ever on the way: on busy Wi-Fi the picture slows down, the pointer doesn't. Auto quality gives way as soon as the network slows.
+- **Light on the computer being watched.** Macs and Windows PCs compress the picture with their video hardware where they can.
+- **macOS asks once** for the Screen Recording permission the first time the Mac is watched. **Linux on Wayland asks once** which screens may be shared, and remembers. Linux computers share whole screens; single windows come later.
+- **The tray panel looks as designed**: each computer's state under its name, the computer in use highlighted, and rounded corners on macOS and Windows 11.
+- Watching needs 0.1.23 on both computers. Everything else works with 0.1.14 and newer (protocol 12, compatible with 9).
+
 ## 0.1.22 (9 December 2026)
 
 The tray panel on Linux.

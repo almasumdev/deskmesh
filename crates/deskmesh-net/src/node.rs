@@ -202,6 +202,10 @@ struct Inner {
     /// Addresses the pictures' own socket couldn't reach while the main one
     /// could.
     video_from_main: Mutex<HashMap<SocketAddr, Instant>>,
+    /// Numbers picture connection tries, so a slow check of an old one
+    /// doesn't undo what a newer one found.
+    video_dials: std::sync::atomic::AtomicU64,
+    latest_video_dial: Mutex<HashMap<SocketAddr, u64>>,
     /// Tests: where the pictures' own socket sends instead, standing in for
     /// a firewall that lets nothing in from it.
     #[cfg(test)]
@@ -275,6 +279,8 @@ impl Node {
                 discovery: Mutex::new(None),
                 bulk: Mutex::new(None),
                 video_from_main: Mutex::new(HashMap::new()),
+                video_dials: std::sync::atomic::AtomicU64::new(0),
+                latest_video_dial: Mutex::new(HashMap::new()),
                 #[cfg(test)]
                 bulk_blackhole: Mutex::new(None),
                 shut_down: AtomicBool::new(false),
@@ -538,9 +544,19 @@ impl Node {
         let bulk_addr = lock(&self.inner.bulk_blackhole).unwrap_or(addr);
         #[cfg(not(test))]
         let bulk_addr = addr;
-        let bulk: Dial = Box::pin(dial_from(self.bulk_endpoint()?, config.clone(), bulk_addr));
+        // Made only when tried, so a socket that can't be had doesn't stop
+        // the main one.
+        let node = self.clone();
+        let bulk_config = config.clone();
+        let bulk: Dial =
+            Box::pin(async move { dial_from(node.bulk_endpoint()?, bulk_config, bulk_addr).await });
         let main: Dial = Box::pin(dial_from(self.inner.endpoint.clone(), config, addr));
         let main_first = self.video_goes_main(addr);
+        let attempt = {
+            let n = self.inner.video_dials.fetch_add(1, Ordering::Relaxed);
+            lock(&self.inner.latest_video_dial).insert(addr, n);
+            n
+        };
         let (first, second) = if main_first {
             (main, bulk)
         } else {
@@ -561,7 +577,16 @@ impl Node {
         match (from_main, won.loser) {
             // Late is not the same as blocked: one lost packet takes longer
             // than the head start to send again.
-            (true, Some(bulk)) if !main_first => self.see_if_bulk_gets_through(addr, bulk),
+            (true, Some(bulk)) if !main_first => {
+                self.see_if_bulk_gets_through(addr, bulk, attempt);
+            }
+            // Its own socket failed outright before the main one got through.
+            (true, None) if !main_first => {
+                if let Some(e) = &last_error {
+                    log::warn!("pictures for {addr} go from the main socket: their own got {e}");
+                }
+                lock(&self.inner.video_from_main).insert(addr, Instant::now());
+            }
             (false, _) => {
                 lock(&self.inner.video_from_main).remove(&addr);
             }
@@ -576,10 +601,20 @@ impl Node {
         from_main.contains_key(&addr)
     }
 
-    fn see_if_bulk_gets_through(&self, addr: SocketAddr, bulk: Dial) {
+    fn see_if_bulk_gets_through(&self, addr: SocketAddr, bulk: Dial, attempt: u64) {
         let node = self.clone();
         tokio::spawn(async move {
-            match tokio::time::timeout(CONNECT_TIMEOUT, bulk).await {
+            let result = tokio::time::timeout(CONNECT_TIMEOUT, bulk).await;
+            // Quitting closes the socket, which says nothing about firewalls;
+            // and a newer try to the same address knows better.
+            let newest = lock(&node.inner.latest_video_dial).get(&addr) == Some(&attempt);
+            if node.inner.shut_down.load(Ordering::SeqCst) || !newest {
+                if let Ok(Ok(conn)) = result {
+                    conn.close(CLOSE_NORMAL.into(), b"not needed");
+                }
+                return;
+            }
+            match result {
                 Ok(Ok(conn)) => {
                     conn.close(CLOSE_NORMAL.into(), b"not needed");
                     lock(&node.inner.video_from_main).remove(&addr);

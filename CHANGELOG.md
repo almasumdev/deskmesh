@@ -2,6 +2,17 @@
 
 All notable changes to DeskMesh. Versions follow [semantic versioning](https://semver.org) while in 0.x: a new minor version may need every computer updated, and a patch version never does.
 
+## 0.1.28 (13 December 2026)
+
+The Watch window, redone: only for watching, with zoom.
+
+- **Just watching.** The Watch window no longer takes the pointer or keyboard when you move over it. To use the other computer, move your pointer onto it as usual; the window shows what you do there. This also stops keys going astray while a Watch window is open.
+- **Zoom.** − and + in the bar, or Ctrl and scroll, or pinch: Fit, Actual size, 125%, 150%, 200% and 300%. Drag the picture to look around. A small map in the corner shows where you are.
+- **Follow its pointer.** When zoomed, the view moves with the other computer's pointer, so the computer watching needs no mouse of its own. Needs 0.1.28 on the computer being watched.
+- **Keeps its shape.** Resizing the window keeps the other screen's proportions, so there are no black bars.
+- **A tidier bar.** Name and screen on the left, zoom, quality, keep on top and full screen on the right. In a small window, quality and keep on top move into a "⋯" menu.
+- Works with 0.1.14 and newer (protocol 14, compatible with 9).
+
 ## 0.1.27 (13 December 2026)
 
 Linux on Wayland: fixes from the first real Watch test.

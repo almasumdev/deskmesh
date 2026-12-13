@@ -572,12 +572,16 @@ struct RunSlot<'a>(&'a AtomicUsize);
 
 impl<'a> RunSlot<'a> {
     fn take(running: &'a AtomicUsize) -> Option<Self> {
-        running
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                (n < RUNS_AT_ONCE).then_some(n + 1)
-            })
-            .ok()
-            .map(|_| Self(running))
+        let mut now = running.load(Ordering::SeqCst);
+        loop {
+            if now >= RUNS_AT_ONCE {
+                return None;
+            }
+            match running.compare_exchange_weak(now, now + 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return Some(Self(running)),
+                Err(actual) => now = actual,
+            }
+        }
     }
 }
 

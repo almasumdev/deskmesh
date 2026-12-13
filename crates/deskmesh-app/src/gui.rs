@@ -1700,7 +1700,7 @@ fn crossing_marks(facts: &MapFacts, tiles: &[MachineBox]) -> Vec<CrossingMark> {
             continue;
         };
         let edges = facts.layout.edges(&place.device);
-        if let Some(there) = edges.get(&Edge::Right).and_then(&tile) {
+        if let Some(there) = edges.get(&Edge::Right).and_then(tile) {
             let (top, bottom) = (
                 here.y.max(there.y),
                 (here.y + here.height).min(there.y + there.height),
@@ -1714,7 +1714,7 @@ fn crossing_marks(facts: &MapFacts, tiles: &[MachineBox]) -> Vec<CrossingMark> {
                 });
             }
         }
-        if let Some(there) = edges.get(&Edge::Bottom).and_then(&tile) {
+        if let Some(there) = edges.get(&Edge::Bottom).and_then(tile) {
             let (left, right) = (
                 here.x.max(there.x),
                 (here.x + here.width).min(there.x + there.width),
@@ -2625,6 +2625,10 @@ pub fn run(hidden: bool) -> Result<()> {
             .window()
             .set_size(slint::LogicalSize::new(WINDOW_SIZE.0, WINDOW_SIZE.1));
     }
+    // The window toolkit asks Windows for raw keyboard input while the loop
+    // starts, which makes Windows skip our key hook whenever a DeskMesh window
+    // is in front. Take that back once the loop is running.
+    slint::Timer::single_shot(Duration::ZERO, deskmesh_platform::stop_raw_keyboard_input);
     // Whatever ends the loop, the other computers still get their goodbye.
     let ran = slint::run_event_loop_until_quit();
 

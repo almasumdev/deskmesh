@@ -232,6 +232,27 @@ pub fn hide_own_console() {
     }
 }
 
+/// The window toolkit (winit) signs this process up for raw keyboard input at
+/// startup. While that is so and one of our windows is in front, Windows does
+/// not call our own low-level keyboard hook, so typing never reaches the other
+/// computer. Signing off again brings the hook back. The mouse is left alone.
+pub fn stop_raw_keyboard_input() {
+    use windows::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_REMOVE, RegisterRawInputDevices};
+    let keyboard = RAWINPUTDEVICE {
+        usUsagePage: 0x01,
+        usUsage: 0x06,
+        dwFlags: RIDEV_REMOVE,
+        hwndTarget: HWND::default(),
+    };
+    // SAFETY: one valid entry, with the size of its struct.
+    let removed = unsafe {
+        RegisterRawInputDevices(&[keyboard], std::mem::size_of::<RAWINPUTDEVICE>() as u32)
+    };
+    if let Err(error) = removed {
+        crate::note(format!("could not stop raw keyboard input: {error}"));
+    }
+}
+
 /// Whether local input is only reported at screen edges and while forwarding.
 pub fn reports_only_edge_arrivals() -> bool {
     false

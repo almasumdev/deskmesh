@@ -261,6 +261,18 @@ pub fn hide_own_console() {
     imp::hide_own_console()
 }
 
+/// Stops the raw keyboard input the window toolkit signs up for at startup.
+/// While a window of ours is in front, Windows then skips our own low-level
+/// keyboard hook, and typing never reaches the other computer. Call it once the
+/// event loop is running. Does nothing elsewhere.
+#[cfg(windows)]
+pub fn stop_raw_keyboard_input() {
+    imp::stop_raw_keyboard_input()
+}
+
+#[cfg(not(windows))]
+pub fn stop_raw_keyboard_input() {}
+
 /// Shows the normal pointer again if DeskMesh hid it (Windows hides it
 /// system-wide while forwarding).
 pub fn restore_cursor() {

@@ -9,13 +9,14 @@ pub mod keys;
 mod session;
 
 pub use session::{
-    AgentOutcome, AgentSession, AgentTarget, Button, ClipboardData, Course, Edge, LayoutPlace,
-    Motion, PeerStatus, PlaceDetail, Refusal, Session, VideoDown, WatchQuality, WindowInfo,
+    AgentChat, AgentOutcome, AgentSession, AgentTarget, Button, ClipboardData, Course, Edge,
+    LayoutPlace, Motion, PeerStatus, PlaceDetail, Refusal, Session, VideoDown, WatchQuality,
+    WindowInfo,
 };
 
 /// Version of the peer-to-peer protocol. Goes up when messages are added, which
 /// older versions skip.
-pub const PROTOCOL_VERSION: u16 = 15;
+pub const PROTOCOL_VERSION: u16 = 16;
 /// The first version that can be watched and watch others.
 pub const WATCH_PROTOCOL: u16 = 12;
 /// The first version the pointer can go into a watched window with, by
@@ -31,6 +32,9 @@ pub const WATCH_POINTER_PROTOCOL: u16 = 14;
 /// The first version that takes prompts for Claude Code from other
 /// computers, by [`Session::AgentAsk`].
 pub const AGENT_PROTOCOL: u16 = 15;
+/// The first version that types prompts into Claude Code chats open on the
+/// runner ([`AgentTarget::Open`]) and lists them ([`Session::AgentChatsRequest`]).
+pub const OPEN_CHAT_PROTOCOL: u16 = 16;
 /// The oldest version this one can work with. Only goes up on a change older
 /// versions can't skip. `Hello` and `PairRequest` must never change shape, or
 /// two versions couldn't even tell each other this.

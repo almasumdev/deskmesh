@@ -16,6 +16,10 @@
 //! refused, never waited for. It runs at low priority, so keyboard and mouse
 //! sharing stay smooth while it works.
 //!
+//! A prompt can also go into a chat open in a window on the other computer,
+//! as a message from another Claude, and its answer comes back: see
+//! `claude/open.rs`. That needs nothing from the internet either.
+//!
 //! What is particular to Claude Code is in [`claude`], behind [`Assistant`].
 //! Another assistant, Codex say, is one more [`Assistant`], plus a message that
 //! names which one a prompt is for, for computers new enough to know it.
@@ -32,7 +36,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use deskmesh_net::{DeviceId, Node, NodeEvent};
 use deskmesh_platform::note;
-use deskmesh_proto::{AGENT_PROTOCOL, AgentOutcome, AgentSession, AgentTarget, Session};
+use deskmesh_proto::{
+    AGENT_PROTOCOL, AgentChat, AgentOutcome, AgentSession, AgentTarget, OPEN_CHAT_PROTOCOL, Session,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -52,6 +58,8 @@ pub const BRIDGE_FILE: &str = "agent-bridge.json";
 const LONGEST_PROMPT: usize = 900 * 1024;
 /// How many prompts from other computers run here at once.
 const RUNS_AT_ONCE: usize = 3;
+/// How many prompts typed into open chats here are waited on at once.
+const OPEN_AT_ONCE: usize = 8;
 /// How long an ask or a job nobody collects is kept.
 const KEEP_FOR: Duration = Duration::from_secs(2 * 60 * 60);
 /// How long a computer that dropped has to come back before what was asked
@@ -60,6 +68,11 @@ const BACK_WITHIN: Duration = Duration::from_secs(90);
 /// Set at quit: running prompts stop.
 static QUITTING: AtomicBool = AtomicBool::new(false);
 const SETTINGS_FILE: &str = "agent.toml";
+
+/// Whether DeskMesh is quitting, so whatever waits stops.
+pub(crate) fn quitting() -> bool {
+    QUITTING.load(Ordering::SeqCst)
+}
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -130,6 +143,21 @@ pub trait Assistant: Send + Sync {
     fn session_folder(&self, session: &str) -> Result<PathBuf, String>;
     /// When a conversation here last changed.
     fn session_changed(&self, session: &str) -> Option<SystemTime>;
+    /// Its chats open in windows here now.
+    fn open_chats(&self) -> Result<Vec<AgentChat>, String> {
+        Err(format!("{} can't take prompts in open chats.", self.name()))
+    }
+    /// The conversation id of the open chat `chat`, its id or name.
+    fn resolve_open(&self, _chat: &str) -> Result<String, String> {
+        Err(format!("{} can't take prompts in open chats.", self.name()))
+    }
+    /// Types `prompt` into the open chat `chat`, its id or name, and waits
+    /// until `until` for its answer.
+    fn tell_open(&self, _chat: &str, _prompt: &str, _until: Instant) -> AgentOutcome {
+        AgentOutcome::Refused {
+            reason: format!("{} can't take prompts in open chats.", self.name()),
+        }
+    }
 }
 
 /// What the assistant printed, and whether it ended well.
@@ -150,6 +178,7 @@ type Waiting = (DeviceId, Instant, oneshot::Sender<Reply>);
 enum Reply {
     Answer(AgentOutcome),
     Sessions(Result<Vec<AgentSession>, String>),
+    Chats(Result<Vec<AgentChat>, String>),
 }
 
 pub struct AgentHub {
@@ -166,6 +195,8 @@ pub struct AgentHub {
     /// a change since then tells it is in use in a window.
     ours: Mutex<HashMap<String, SystemTime>>,
     running: AtomicUsize,
+    /// Prompts typed into open chats here, still waited on.
+    open_running: AtomicUsize,
     /// Where `agent-bridge.json` goes.
     bridge_dir: PathBuf,
     /// Who answers prompts here.
@@ -201,6 +232,7 @@ fn start_with(node: Node, bridge_dir: PathBuf, assistant: Arc<dyn Assistant>) ->
         busy: Mutex::new(Vec::new()),
         ours: Mutex::new(HashMap::new()),
         running: AtomicUsize::new(0),
+        open_running: AtomicUsize::new(0),
         bridge_dir,
         assistant,
         #[cfg(test)]
@@ -267,6 +299,30 @@ impl AgentHub {
                     };
                     node.send(&id, Session::AgentSessions { ask, sessions });
                 });
+                None
+            }
+            NodeEvent::Session {
+                id,
+                msg: Session::AgentChatsRequest { ask },
+            } => {
+                let node = self.node.clone();
+                let enabled = self.settings().enabled;
+                let assistant = Arc::clone(&self.assistant);
+                tokio::task::spawn_blocking(move || {
+                    let chats = if enabled {
+                        assistant.open_chats()
+                    } else {
+                        Err(NOT_ON.into())
+                    };
+                    node.send(&id, Session::AgentChats { ask, chats });
+                });
+                None
+            }
+            NodeEvent::Session {
+                id,
+                msg: Session::AgentChats { ask, chats },
+            } => {
+                self.reply(id, ask, Reply::Chats(chats));
                 None
             }
             NodeEvent::Session {
@@ -343,13 +399,16 @@ impl AgentHub {
         if !settings.enabled {
             return refuse(NOT_ON);
         }
+        if let AgentTarget::Open { chat } = target {
+            return self.tell_open_here(from, chat, prompt).await;
+        }
         let assistant = Arc::clone(&self.assistant);
         if let AgentTarget::Continue { session } | AgentTarget::Copy { session } = &target
             && !assistant.valid_session(session)
         {
             return refuse("That isn't a conversation id.");
         }
-        let _slot = match RunSlot::take(&self.running) {
+        let _slot = match RunSlot::take(&self.running, RUNS_AT_ONCE) {
             Some(slot) => slot,
             None => {
                 return refuse(
@@ -396,13 +455,7 @@ impl AgentHub {
                 ago.as_secs()
             ));
         }
-        let name = self
-            .node
-            .connections()
-            .into_iter()
-            .find(|c| c.id == from)
-            .map(|c| c.device.name)
-            .unwrap_or_else(|| from.short());
+        let name = self.sender_name(from);
         note(format!(
             "agent: a prompt from {name} ({} characters) for {}",
             prompt.chars().count(),
@@ -410,6 +463,7 @@ impl AgentHub {
                 AgentTarget::New { .. } => "a new conversation",
                 AgentTarget::Continue { .. } => "a conversation here",
                 AgentTarget::Copy { .. } => "a copy of a conversation here",
+                AgentTarget::Open { .. } => "a chat open here",
             }
         ));
         let started = Instant::now();
@@ -418,7 +472,7 @@ impl AgentHub {
             AgentTarget::Continue { session } | AgentTarget::Copy { session } => {
                 Some(session.clone())
             }
-            AgentTarget::New { .. } => None,
+            AgentTarget::New { .. } | AgentTarget::Open { .. } => None,
         };
         let (outcome, changed) = tokio::task::spawn_blocking(move || {
             let ran =
@@ -474,6 +528,69 @@ impl AgentHub {
         outcome
     }
 
+    fn sender_name(&self, from: DeviceId) -> String {
+        self.node
+            .connections()
+            .into_iter()
+            .find(|c| c.id == from)
+            .map(|c| c.device.name)
+            .unwrap_or_else(|| from.short())
+    }
+
+    /// Types a prompt into a chat open here and waits for its answer.
+    async fn tell_open_here(&self, from: DeviceId, chat: String, prompt: String) -> AgentOutcome {
+        let refuse = |reason: &str| AgentOutcome::Refused {
+            reason: reason.into(),
+        };
+        let Some(_slot) = RunSlot::take(&self.open_running, OPEN_AT_ONCE) else {
+            return refuse(
+                "This computer is already waiting on as many open chats as it takes at once. Try again shortly.",
+            );
+        };
+        // One prompt from here per chat at a time, however it is named, so
+        // each answer is told apart from the next.
+        let resolved = {
+            let (assistant, chat) = (Arc::clone(&self.assistant), chat.clone());
+            tokio::task::spawn_blocking(move || assistant.resolve_open(&chat)).await
+        };
+        let session = match resolved {
+            Ok(Ok(session)) => session,
+            Ok(Err(why)) => return refuse(&why),
+            Err(e) => return refuse(&e.to_string()),
+        };
+        let Some(_busy) = Busy::take(&self.busy, &format!("open:{session}")) else {
+            return refuse("That chat is still answering another prompt from DeskMesh.");
+        };
+        let name = self.sender_name(from);
+        note(format!(
+            "agent: a prompt from {name} ({} characters) for a chat open here",
+            prompt.chars().count()
+        ));
+        // Said up front, so the chat knows who asks and that its answer goes back.
+        let prompt = format!(
+            "[From Claude Code on {name}, through DeskMesh. Your answer to this goes back to it.]\n\n{prompt}"
+        );
+        let started = Instant::now();
+        let assistant = Arc::clone(&self.assistant);
+        let until = Instant::now() + RUN_FOR_AT_MOST;
+        let outcome =
+            tokio::task::spawn_blocking(move || assistant.tell_open(&session, &prompt, until))
+                .await
+                .unwrap_or_else(|e| AgentOutcome::Refused {
+                    reason: e.to_string(),
+                });
+        note(format!(
+            "agent: a chat here answered {name} after {:.0} s{}",
+            started.elapsed().as_secs_f64(),
+            if matches!(outcome, AgentOutcome::Refused { .. }) {
+                ", refused"
+            } else {
+                ""
+            }
+        ));
+        outcome
+    }
+
     // ------------------------------------------------------------ bridge
 
     async fn serve_bridge(self: Arc<Self>) -> std::io::Result<()> {
@@ -511,6 +628,7 @@ impl AgentHub {
         let result = match request["op"].as_str() {
             Some("computers") => Ok(self.computers()),
             Some("sessions") => self.remote_sessions(request).await,
+            Some("chats") => self.remote_chats(request).await,
             Some("ask") => self.ask(request, wait).await,
             Some("result") => self.result(request, wait).await,
             _ => Err("unknown request".to_string()),
@@ -545,8 +663,13 @@ impl AgentHub {
         gethostname::gethostname().to_string_lossy().into_owned()
     }
 
-    /// A connected computer by its name, or the start of it.
+    /// A connected computer by its name, or the start of it, new enough for
+    /// prompts.
     fn pick(&self, request: &Value) -> Result<DeviceId, String> {
+        self.pick_new_enough(request, AGENT_PROTOCOL)
+    }
+
+    fn pick_new_enough(&self, request: &Value, protocol: u16) -> Result<DeviceId, String> {
         let wanted = request["computer"]
             .as_str()
             .unwrap_or("")
@@ -586,9 +709,9 @@ impl AgentHub {
                 ));
             }
         };
-        if found.protocol < AGENT_PROTOCOL {
+        if found.protocol < protocol {
             return Err(format!(
-                "{} has DeskMesh {}, which doesn't take prompts yet. Update it first.",
+                "{} has DeskMesh {}, which is too old for this. Update it first.",
                 found.device.name, found.device.app_version
             ));
         }
@@ -616,14 +739,39 @@ impl AgentHub {
                 }))
             }
             Ok(Ok(Reply::Sessions(Err(e)))) => Err(e),
-            Ok(Ok(Reply::Answer(_))) => Err("an unexpected answer".into()),
+            Ok(Ok(_)) => Err("an unexpected answer".into()),
+            Ok(Err(_)) => Err(GONE.into()),
+            Err(_) => Err("The other computer didn't answer.".into()),
+        }
+    }
+
+    async fn remote_chats(&self, request: &Value) -> Result<Value, String> {
+        let to = self.pick_new_enough(request, OPEN_CHAT_PROTOCOL)?;
+        let (_, rx) = self.send_ask(to, |ask| Session::AgentChatsRequest { ask });
+        match tokio::time::timeout(SESSIONS_WAIT, rx).await {
+            Ok(Ok(Reply::Chats(Ok(chats)))) => Ok(json!({
+                "chats": chats.iter().map(|c| json!({
+                    "chat": c.name,
+                    "session": c.session,
+                    "folder": c.folder,
+                    "busy": c.busy,
+                })).collect::<Vec<_>>(),
+                "note": "Use ask_claude with mode open and session set to a chat's name or session to type into it; a busy chat answers when it is done with what it is on.",
+            })),
+            Ok(Ok(Reply::Chats(Err(e)))) => Err(e),
+            Ok(Ok(_)) => Err("an unexpected answer".into()),
             Ok(Err(_)) => Err(GONE.into()),
             Err(_) => Err("The other computer didn't answer.".into()),
         }
     }
 
     async fn ask(&self, request: &Value, wait: Duration) -> Result<Value, String> {
-        let to = self.pick(request)?;
+        let open = request["mode"].as_str() == Some("open");
+        let to = if open {
+            self.pick_new_enough(request, OPEN_CHAT_PROTOCOL)?
+        } else {
+            self.pick(request)?
+        };
         let prompt = request["prompt"].as_str().unwrap_or("").to_string();
         if prompt.len() > LONGEST_PROMPT {
             return Err(format!(
@@ -647,8 +795,10 @@ impl AgentHub {
             },
             ("continue", Some(session)) => AgentTarget::Continue { session },
             ("copy", Some(session)) => AgentTarget::Copy { session },
+            ("open", Some(chat)) => AgentTarget::Open { chat },
             ("continue" | "copy", None) => return Err("Say which conversation, as session.".into()),
-            (other, _) => return Err(format!("mode is new, continue or copy, not {other}")),
+            ("open", None) => return Err("Say which open chat, as session: its name or id.".into()),
+            (other, _) => return Err(format!("mode is new, continue, copy or open, not {other}")),
         };
         let (ask, rx) = self.send_ask(to, |ask| Session::AgentAsk {
             ask,
@@ -679,7 +829,7 @@ impl AgentHub {
                 failed,
             }))) => Ok(json!({ "answer": text, "session": session, "failed": failed })),
             Ok(Ok(Reply::Answer(AgentOutcome::Refused { reason }))) => Err(reason),
-            Ok(Ok(Reply::Sessions(_))) => Err("an unexpected answer".into()),
+            Ok(Ok(_)) => Err("an unexpected answer".into()),
             Ok(Err(_)) => Err(GONE.into()),
             Err(_) => {
                 lock(&self.jobs).insert(ask, (Instant::now(), rx));
@@ -748,6 +898,7 @@ fn prepare(
         AgentTarget::Continue { session } | AgentTarget::Copy { session } => {
             assistant.session_folder(session)?
         }
+        AgentTarget::Open { .. } => return Err("An open chat isn't started here.".into()),
     };
     let changed = match target {
         AgentTarget::Continue { session } => assistant.session_changed(session),
@@ -822,10 +973,10 @@ fn resolve_folder(folder: &str) -> PathBuf {
 struct RunSlot<'a>(&'a AtomicUsize);
 
 impl<'a> RunSlot<'a> {
-    fn take(running: &'a AtomicUsize) -> Option<Self> {
+    fn take(running: &'a AtomicUsize, at_most: usize) -> Option<Self> {
         let mut now = running.load(Ordering::SeqCst);
         loop {
-            if now >= RUNS_AT_ONCE {
+            if now >= at_most {
                 return None;
             }
             match running.compare_exchange_weak(now, now + 1, Ordering::SeqCst, Ordering::SeqCst) {

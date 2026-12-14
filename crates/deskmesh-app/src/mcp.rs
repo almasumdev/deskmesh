@@ -12,8 +12,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 const INSTRUCTIONS: &str = "Tools to work with Claude Code on the user's other computers, through DeskMesh. \
-Use computers to see which are connected, claude_sessions to see the conversations on one, and ask_claude to send \
-a prompt and get the answer back. The other Claude has the same tools, so it can ask back. Write prompts that stand \
+Use computers to see which are connected, claude_sessions to see the conversations on one, open_chats to see the \
+chats open in windows on one, and ask_claude to send a prompt and get the answer back (mode open types it into an \
+open chat). The other Claude has the same tools, so it can ask back. Write prompts that stand \
 on their own: the other Claude sees only what you send, plus its conversation if you continue one.";
 
 /// Versions of the protocol this server speaks; the newest first.
@@ -113,15 +114,24 @@ fn tools() -> Value {
             },
         },
         {
+            "name": "open_chats",
+            "description": "List the Claude Code chats open in windows on another computer now: name, session id, folder and whether busy. Use a name with ask_claude mode open to type a prompt into that chat live; it shows there as a message from another Claude, and its answer comes back. Needs Claude Code 2.1.224 or newer there.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "computer": { "type": "string", "description": "Its name, or the start of it." } },
+                "required": ["computer"],
+            },
+        },
+        {
             "name": "ask_claude",
-            "description": "Send a prompt to Claude Code on another of the user's computers and wait for its answer. It runs there with that folder's own permission settings; anything needing approval is refused, as nobody is there to allow it. mode new starts a conversation (in folder, which must exist there, or the one set on that computer); continue carries on a conversation by session id, in its own folder (one not open in a window); copy works in a copy of a conversation with all its history and leaves the original alone, safe for one open in a window. The answer includes session, to continue the same conversation next time. If it takes longer than wait_seconds, you get a job number for ask_result.",
+            "description": "Send a prompt to Claude Code on another of the user's computers and wait for its answer. It runs there with that folder's own permission settings; anything needing approval is refused, as nobody is there to allow it. mode new starts a conversation (in folder, which must exist there, or the one set on that computer); continue carries on a conversation by session id, in its own folder (one not open in a window); copy works in a copy of a conversation with all its history and leaves the original alone, safe for one open in a window; open types the prompt into a chat open in a window there (session = its name or id, from open_chats), where its person sees it, with that chat's own permission settings, and returns that chat's answer. The answer includes session, to continue the same conversation next time. If it takes longer than wait_seconds, you get a job number for ask_result.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "computer": { "type": "string", "description": "Its name, or the start of it." },
                     "prompt": { "type": "string" },
-                    "mode": { "type": "string", "enum": ["new", "continue", "copy"], "default": "new" },
-                    "session": { "type": "string", "description": "The conversation, for continue or copy." },
+                    "mode": { "type": "string", "enum": ["new", "continue", "copy", "open"], "default": "new" },
+                    "session": { "type": "string", "description": "The conversation, for continue or copy; for open, the open chat's name or id." },
                     "folder": { "type": "string", "description": "For new: the folder on that computer to work in." },
                     "wait_seconds": { "type": "integer", "default": 600, "maximum": 3600 },
                 },
@@ -148,6 +158,7 @@ fn call(params: &Value) -> Value {
     let op = match params["name"].as_str().unwrap_or("") {
         "computers" => "computers",
         "claude_sessions" => "sessions",
+        "open_chats" => "chats",
         "ask_claude" => "ask",
         "ask_result" => "result",
         other => return text(format!("No tool called {other}."), true),

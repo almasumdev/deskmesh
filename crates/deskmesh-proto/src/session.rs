@@ -314,6 +314,17 @@ pub enum Session {
         ask: u64,
         sessions: Result<Vec<AgentSession>, String>,
     },
+    /// Asker → runner: which Claude Code chats are open on the runner now,
+    /// answered with [`Session::AgentChats`]. Added in protocol 16; only sent
+    /// to computers that know it.
+    AgentChatsRequest {
+        ask: u64,
+    },
+    /// Runner → asker: the open chats, or why not.
+    AgentChats {
+        ask: u64,
+        chats: Result<Vec<AgentChat>, String>,
+    },
 }
 
 /// Where on the runner a prompt goes.
@@ -326,6 +337,9 @@ pub enum AgentTarget {
     /// A copy of conversation `session`, with all of its history, leaving
     /// the conversation itself as it is (it may be open in a window).
     Copy { session: String },
+    /// Typed into `chat`, a chat open on the runner (its id or its name), as
+    /// a message from another Claude; its answer comes back. Protocol 16.
+    Open { chat: String },
 }
 
 /// What came of a prompt.
@@ -351,6 +365,19 @@ pub struct AgentSession {
     pub title: String,
     /// Seconds since 1970 when it last changed.
     pub changed: u64,
+}
+
+/// One Claude Code chat open on the runner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentChat {
+    /// Its conversation id.
+    pub session: String,
+    /// Its name, as shown in its window.
+    pub name: String,
+    /// The folder it works in.
+    pub folder: String,
+    /// Whether it is answering something now.
+    pub busy: bool,
 }
 
 /// A window that can be watched, as [`Session::WatchList`] gives it.
@@ -393,6 +420,8 @@ impl Session {
                     | Self::AgentAnswer { .. }
                     | Self::AgentSessionsRequest { .. }
                     | Self::AgentSessions { .. }
+                    | Self::AgentChatsRequest { .. }
+                    | Self::AgentChats { .. }
             )
     }
 
@@ -620,6 +649,11 @@ mod tests {
                 ask: 1,
                 sessions: Ok(Vec::new()),
             },
+            Session::AgentChatsRequest { ask: 1 },
+            Session::AgentChats {
+                ask: 1,
+                chats: Ok(Vec::new()),
+            },
             Session::WatchListRequest,
         ] {
             assert!(msg.is_for_app(), "{msg:?}");
@@ -778,6 +812,27 @@ mod tests {
                 shown: true
             }),
             35
+        );
+        assert_eq!(place(Session::AgentSessionsRequest { ask: 0 }), 38);
+        assert_eq!(place(Session::AgentChatsRequest { ask: 0 }), 40);
+    }
+
+    /// A new place for a prompt goes at the end, so older targets keep theirs.
+    #[test]
+    fn prompt_targets_keep_their_places() {
+        let place = |target: AgentTarget| postcard::to_stdvec(&target).unwrap()[0];
+        assert_eq!(place(AgentTarget::New { folder: None }), 0);
+        assert_eq!(
+            place(AgentTarget::Copy {
+                session: String::new()
+            }),
+            2
+        );
+        assert_eq!(
+            place(AgentTarget::Open {
+                chat: String::new()
+            }),
+            3
         );
     }
 

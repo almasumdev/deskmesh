@@ -1,10 +1,12 @@
 //! Claude Code as the assistant that answers prompts here.
 
+mod open;
+
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use deskmesh_proto::{AgentOutcome, AgentSession, AgentTarget};
+use deskmesh_proto::{AgentChat, AgentOutcome, AgentSession, AgentTarget};
 use serde_json::Value;
 
 use super::{Assistant, LONGEST_ANSWER, Ran, cut, home, is_session_id};
@@ -69,7 +71,7 @@ impl Assistant for Claude {
         .to_vec();
         // `--resume=` keeps the id from ever being read as an option.
         match target {
-            AgentTarget::New { .. } => {}
+            AgentTarget::New { .. } | AgentTarget::Open { .. } => {}
             AgentTarget::Continue { session } => args.push(format!("--resume={session}")),
             AgentTarget::Copy { session } => {
                 args.push(format!("--resume={session}"));
@@ -159,6 +161,18 @@ impl Assistant for Claude {
 
     fn session_changed(&self, session: &str) -> Option<SystemTime> {
         self.session_file(session)?.metadata().ok()?.modified().ok()
+    }
+
+    fn open_chats(&self) -> Result<Vec<AgentChat>, String> {
+        Ok(self.open().iter().map(open::OpenChat::listed).collect())
+    }
+
+    fn resolve_open(&self, chat: &str) -> Result<String, String> {
+        self.resolve(chat)
+    }
+
+    fn tell_open(&self, chat: &str, prompt: &str, until: Instant) -> AgentOutcome {
+        self.tell(chat, prompt, until)
     }
 }
 

@@ -1131,31 +1131,40 @@ pub fn check_starts(program: &Path) -> Result<String, String> {
 /// given to another process while anything in the group is alive.
 #[cfg(unix)]
 fn stop_group(pid: u32) {
-    let _ = Command::new("kill")
-        .args(["-KILL", &format!("-{pid}")])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    signal_group(pid, libc::SIGKILL);
+}
+
+/// Sends a signal to one process group, by the system call itself. The
+/// `kill` command reads `-<group>` differently from one system to another,
+/// and on Linux it took down every process of the user.
+#[cfg(unix)]
+fn signal_group(group: u32, signal: libc::c_int) {
+    // 0 and 1 would mean this process's own group and every process: never.
+    let Ok(group) = libc::pid_t::try_from(group) else {
+        return;
+    };
+    if group <= 1 {
+        return;
+    }
+    // SAFETY: killpg only sends a signal; the group is a positive number above 1.
+    unsafe {
+        libc::killpg(group, signal);
+    }
 }
 
 /// Stops the assistant and whatever it started.
 fn stop_tree(child: &mut std::process::Child) {
-    let pid = child.id().to_string();
     #[cfg(unix)]
     {
         // It leads its own process group, started so above.
-        let _ = Command::new("kill")
-            .args(["-TERM", &format!("-{pid}")])
-            .status();
+        signal_group(child.id(), libc::SIGTERM);
         std::thread::sleep(Duration::from_millis(500));
-        let _ = Command::new("kill")
-            .args(["-KILL", &format!("-{pid}")])
-            .status();
+        signal_group(child.id(), libc::SIGKILL);
     }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        let pid = child.id().to_string();
         let _ = Command::new("taskkill")
             .args(["/T", "/F", "/PID", &pid])
             .stdin(Stdio::null())
@@ -1610,11 +1619,9 @@ mod tests {
         );
         let pid = std::fs::read_to_string(root.join("leftover.pid")).expect("pid");
         std::thread::sleep(Duration::from_millis(300));
-        let alive = Command::new("kill")
-            .args(["-0", pid.trim()])
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
+        let pid: libc::pid_t = pid.trim().parse().expect("a pid");
+        // SAFETY: signal 0 only asks whether the process is there.
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
         assert!(!alive, "the helper was stopped");
         let _ = std::fs::remove_dir_all(&root);
     }

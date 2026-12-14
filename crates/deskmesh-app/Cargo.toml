@@ -32,6 +32,10 @@ serde_json = "1.0.157"
 gethostname = "1.1.0"
 ring = "0.17.14"
 
+# Stopping a prompt's process group by its number, with no command in between.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 tray-icon = "0.26.1"
 

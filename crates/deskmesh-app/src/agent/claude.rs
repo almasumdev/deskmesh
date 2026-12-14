@@ -79,6 +79,21 @@ impl Assistant for Claude {
         args
     }
 
+    /// Claude Code before `--permission-prompts` refuses what needs allowing
+    /// on its own when run with -p, so it goes without.
+    fn retry_args(&self, args: &[String], ran: &Ran) -> Option<Vec<String>> {
+        let at = args.iter().position(|a| a == "--permission-prompts")?;
+        let unknown = !ran.success
+            && ran.stderr.contains("--permission-prompts")
+            && (ran.stderr.contains("unknown option") || ran.stderr.contains("Unknown option"));
+        if !unknown {
+            return None;
+        }
+        let mut older = args.to_vec();
+        older.drain(at..(at + 2).min(older.len()));
+        Some(older)
+    }
+
     fn answer(&self, ran: &Ran) -> AgentOutcome {
         answer_from(&ran.stdout, &ran.stderr, ran.success)
     }
@@ -418,6 +433,44 @@ mod tests {
         let listed = claude.sessions(10).expect("list");
         assert_eq!(listed.len(), 3);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_older_claude_goes_without_permission_prompts() {
+        let claude = Claude::default();
+        let args = claude.args(&AgentTarget::Continue {
+            session: "s-1".into(),
+        });
+        let ran = |stderr: &str, success| Ran {
+            stdout: String::new(),
+            stderr: stderr.into(),
+            success,
+        };
+        let older = claude
+            .retry_args(
+                &args,
+                &ran("error: unknown option '--permission-prompts'", false),
+            )
+            .expect("retried");
+        assert!(
+            !older
+                .iter()
+                .any(|a| a == "--permission-prompts" || a == "none")
+        );
+        assert!(older.contains(&"--resume=s-1".to_string()));
+        assert!(
+            claude
+                .retry_args(&args, &ran("not logged in", false))
+                .is_none()
+        );
+        assert!(
+            claude
+                .retry_args(
+                    &older,
+                    &ran("error: unknown option '--permission-prompts'", false)
+                )
+                .is_none()
+        );
     }
 
     #[test]

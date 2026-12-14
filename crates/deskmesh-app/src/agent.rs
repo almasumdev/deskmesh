@@ -117,6 +117,11 @@ pub trait Assistant: Send + Sync {
     }
     /// What it is started with for a prompt, which goes in on standard input.
     fn args(&self, target: &AgentTarget) -> Vec<String>;
+    /// Different arguments to try once more with, when a run shows this
+    /// version doesn't take one of them.
+    fn retry_args(&self, _args: &[String], _ran: &Ran) -> Option<Vec<String>> {
+        None
+    }
     /// Its answer, from how its run went.
     fn answer(&self, ran: &Ran) -> AgentOutcome;
     /// Its newest conversations here.
@@ -416,7 +421,14 @@ impl AgentHub {
             AgentTarget::New { .. } => None,
         };
         let (outcome, changed) = tokio::task::spawn_blocking(move || {
-            let outcome = match run_program(&program, &args, &folder, &prompt) {
+            let ran =
+                run_program(&program, &args, &folder, &prompt).and_then(|ran| {
+                    match assistant.retry_args(&args, &ran) {
+                        Some(older) => run_program(&program, &older, &folder, &prompt),
+                        None => Ok(ran),
+                    }
+                });
+            let outcome = match ran {
                 Ok(ran) => assistant.answer(&ran),
                 Err(reason) => AgentOutcome::Refused {
                     reason: format!("{}: {reason}", assistant.name()),
@@ -1287,7 +1299,21 @@ mod tests {
         let text = answer["answer"].as_str().unwrap_or_default();
         assert!(text.contains("got: hello in work"), "{answer}");
         assert!(text.contains("--permission-prompts none"), "{answer}");
-        assert!(text.contains("nice 10"), "runs at low priority: {answer}");
+        let own = Command::new("ps")
+            .args(["-o", "nice=", "-p", &std::process::id().to_string()])
+            .output()
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .trim()
+                    .parse::<i32>()
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        let expected = (own + 10).min(19);
+        assert!(
+            text.contains(&format!("nice {expected} ")),
+            "runs 10 lower than DeskMesh, {expected}: {answer}"
+        );
         assert_eq!(answer["session"], "s-42");
 
         // Going on with a conversation needs it to be there, and runs in its folder.

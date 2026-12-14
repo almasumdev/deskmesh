@@ -3,7 +3,7 @@
 ;   ISCC packaging\windows\deskmesh.iss
 #define AppVersion GetEnv("DESKMESH_VERSION")
 #if AppVersion == ""
-  #define AppVersion "0.1.38"
+  #define AppVersion "0.1.39"
 #endif
 
 [Setup]

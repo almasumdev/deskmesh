@@ -5,6 +5,7 @@ All notable changes to DeskMesh. Versions follow [semantic versioning](https://s
 ## 0.1.38 (14 December 2026)
 
 - **Prompts can go into a Claude Code chat open on another computer.** Claude gets a new tool, open_chats, that lists the chats open in windows on another computer, and ask_claude can now type a prompt into one of them (mode open). It shows in that chat, where its person can see it, as a message from another Claude, and the chat's answer comes back. It all goes over your own network: it works with no internet between the computers and with each computer signed in to a different Claude account (Claude itself still needs the internet to answer). It needs Claude Code 2.1.224 or newer on the computer with the chat, and one chat started after updating.
+- **The pointer can't get stuck on the far side of a computer that isn't connected.** With three computers in a row and the one in control not connected to the last, moving back towards it left the pointer held at the middle computer's edge with no way back. It now comes home, saying the next computer isn't connected. Moving the other way, it stays where it is, as before.
 - Works with 0.1.14 and newer (protocol 16, compatible with 9). Prompts into open chats need 0.1.38 on both computers; the other prompts work with 0.1.34 and newer.
 
 ## 0.1.37 (14 December 2026)

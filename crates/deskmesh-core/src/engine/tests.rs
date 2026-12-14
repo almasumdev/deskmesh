@@ -1035,6 +1035,113 @@ fn a_computer_the_controller_cant_reach_leaves_things_as_they_are() {
     assert_eq!(engine.mode(), Mode::Sending(mac));
 }
 
+/// The pointer went past the controlled computer's far side, back towards
+/// this one, but the computer beyond is one this one can't reach. It comes
+/// home, never held at that edge with no way back.
+#[test]
+fn heading_back_past_a_computer_this_one_cant_reach_comes_home() {
+    let (mut engine, mac) = windows_with_mac_right();
+    cross_right(&mut engine);
+    engine.on_session(mac, Session::Entered);
+    let actions = engine.on_session(
+        mac,
+        Session::Onward {
+            to: id("not connected").to_hex(),
+            edge: Edge::Right,
+            position: 0.5,
+        },
+    );
+    assert_eq!(engine.mode(), Mode::Local);
+    assert!(actions.contains(&Action::Send(mac, Session::Leave)));
+    assert!(actions.iter().any(|a| matches!(a, Action::Info(_))));
+    let leaves = actions
+        .iter()
+        .filter(|a| matches!(a, Action::Send(_, Session::Leave)))
+        .count();
+    assert_eq!(leaves, 1, "only the computer in control is told");
+}
+
+/// After the pointer went on from the Mac to the laptop, the laptop's way back
+/// is the edge it went in by, not the edge this computer first crossed.
+#[test]
+fn after_going_on_the_way_back_is_the_edge_it_went_in_by() {
+    let (mut engine, mac) = windows_with_mac_right();
+    let laptop = id("laptop");
+    engine.peer_connected(laptop, peer(Os::Linux));
+    cross_right(&mut engine);
+    engine.on_session(mac, Session::Entered);
+    // Below the Mac: the laptop is entered by its top edge.
+    engine.on_session(
+        mac,
+        Session::Onward {
+            to: laptop.to_hex(),
+            edge: Edge::Top,
+            position: 0.5,
+        },
+    );
+    engine.on_session(laptop, Session::Entered);
+    let unreachable = id("not connected").to_hex();
+    // Its left side leads somewhere this computer can't reach: not its way
+    // back, so it stays there.
+    let sideways = engine.on_session(
+        laptop,
+        Session::Onward {
+            to: unreachable.clone(),
+            edge: Edge::Right,
+            position: 0.5,
+        },
+    );
+    assert!(sideways.is_empty());
+    assert_eq!(engine.mode(), Mode::Sending(laptop));
+    // Up, its way back, the Mac isn't there any more: it comes home.
+    engine.peer_disconnected(mac);
+    engine.on_session(
+        laptop,
+        Session::Onward {
+            to: mac.to_hex(),
+            edge: Edge::Bottom,
+            position: 0.5,
+        },
+    );
+    assert_eq!(engine.mode(), Mode::Local);
+}
+
+#[test]
+fn heading_back_past_a_computer_that_refused_comes_home() {
+    let (mut engine, mac) = windows_with_mac_right();
+    let laptop = id("laptop");
+    engine.peer_connected(laptop, peer(Os::Linux));
+    cross_right(&mut engine);
+    engine.on_session(mac, Session::Entered);
+    // The laptop refused a moment ago, so it isn't tried again yet.
+    engine.on_session(
+        mac,
+        Session::Onward {
+            to: laptop.to_hex(),
+            edge: Edge::Right,
+            position: 0.5,
+        },
+    );
+    engine.on_session(
+        laptop,
+        Session::Refused {
+            reason: Refusal::Paused,
+        },
+    );
+    assert_eq!(engine.mode(), Mode::Local);
+    cross_right(&mut engine);
+    engine.on_session(mac, Session::Entered);
+    engine.on_session(
+        mac,
+        Session::Onward {
+            to: laptop.to_hex(),
+            edge: Edge::Right,
+            position: 0.5,
+        },
+    );
+    assert_eq!(engine.mode(), Mode::Local);
+}
+
 fn press_left(engine: &mut Engine, pressed: bool) {
     engine.on_local(LocalInput::Button {
         button: Button::Left,

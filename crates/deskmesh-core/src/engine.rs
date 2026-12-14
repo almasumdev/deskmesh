@@ -167,6 +167,9 @@ pub struct Engine {
     /// Where the pointer was when control moved away; it comes back here.
     return_to: (f64, f64),
     sending_edge: Edge,
+    /// The edge of the computer being controlled that the pointer went in
+    /// by, which is its way back towards this one. None for a Watch window.
+    target_entry: Option<Edge>,
     /// Forwarding, but the peer hasn't accepted yet.
     awaiting_answer: bool,
     /// Peers that refused, and when. The pointer doesn't try them again until
@@ -418,6 +421,7 @@ impl Engine {
             local_known: false,
             return_to: (0.0, 0.0),
             sending_edge: Edge::Right,
+            target_entry: None,
             awaiting_answer: false,
             refused: HashMap::new(),
             local_seen_keys: HashMap::new(),
@@ -987,6 +991,7 @@ impl Engine {
         self.mode = Mode::Sending(peer);
         self.awaiting_answer = true;
         self.sending_edge = edge;
+        self.target_entry = Some(edge.opposite());
         self.return_to = self.inside(
             self.point_on_edge(edge, position),
             edge,
@@ -1063,6 +1068,7 @@ impl Engine {
         let peer = view.peer;
         self.mode = Mode::Sending(peer);
         self.awaiting_answer = true;
+        self.target_entry = None;
         // Should that computer hand the pointer back by the edge facing this
         // one after all, it comes back through that edge.
         self.sending_edge = self
@@ -1432,16 +1438,7 @@ impl Engine {
                 Vec::new()
             }
             Session::Exited { position, .. } if self.mode == Mode::Sending(from) => {
-                // The movement that took the pointer out of that computer
-                // carries on here, in this computer's own units.
-                let on_edge = self.point_on_edge(self.sending_edge, position);
-                let speed = self.peers.get(&from).map_or(1.0, |peer| peer.speed);
-                let units = self.units_at(on_edge) / speed.max(0.05);
-                let carried = self.carried.take().unwrap_or(0.0) * units;
-                let at = self.inside(on_edge, self.sending_edge, self.landing_margin() + carried);
-                // Movement sent while the pointer was already on its way back.
-                let (later_x, later_y) = self.unconsumed();
-                let at = self.clamp_to_screens((at.0 + later_x * units, at.1 + later_y * units));
+                let at = self.landing_back_from(from, position);
                 let mut actions = vec![Action::Log(format!(
                     "the pointer came back through the {:?} edge, landing at {:.0},{:.0}",
                     self.sending_edge, at.0, at.1
@@ -1913,21 +1910,61 @@ impl Engine {
     }
 
     /// Moves control from the computer in use to the next one along.
+    /// Where the pointer lands here when it comes back from `from` at
+    /// `position` along the edge it went out through.
+    fn landing_back_from(&mut self, from: DeviceId, position: f64) -> (f64, f64) {
+        // The movement that took the pointer out of that computer carries on
+        // here, in this computer's own units.
+        let on_edge = self.point_on_edge(self.sending_edge, position);
+        let speed = self.peers.get(&from).map_or(1.0, |peer| peer.speed);
+        let units = self.units_at(on_edge) / speed.max(0.05);
+        let carried = self.carried.take().unwrap_or(0.0) * units;
+        let at = self.inside(on_edge, self.sending_edge, self.landing_margin() + carried);
+        // Movement sent while the pointer was already on its way back.
+        let (later_x, later_y) = self.unconsumed();
+        self.clamp_to_screens((at.0 + later_x * units, at.1 + later_y * units))
+    }
+
+    /// The next computer can't be reached from here: not connected to this
+    /// one, or it just refused. When it blocks `from`'s way back, the edge the
+    /// pointer went in by, the pointer comes home rather than stay held there
+    /// with no way back; any other way, it stays where it is on `from`.
+    fn cannot_carry_on(&mut self, from: DeviceId, edge: Edge, position: f64) -> Vec<Action> {
+        // `edge` is the side the next computer would be entered by, so the
+        // pointer is leaving `from` by the opposite one.
+        if self.target_entry != Some(edge.opposite()) {
+            return Vec::new();
+        }
+        let at = self.landing_back_from(from, position);
+        let mut actions = vec![
+            Action::Log(format!(
+                "the next computer isn't reachable from here, so the pointer came back through the {:?} edge, landing at {:.0},{:.0}",
+                self.sending_edge, at.0, at.1
+            )),
+            Action::Info(
+                "The next computer isn't connected to this one or didn't accept, so the pointer came back here."
+                    .into(),
+            ),
+            Action::Send(from, Session::Leave),
+        ];
+        actions.extend(self.return_home(Some(at)));
+        actions
+    }
+
     fn carry_on(&mut self, from: DeviceId, to: &str, edge: Edge, position: f64) -> Vec<Action> {
-        let Ok(next) = DeviceId::try_from(to.to_string()) else {
-            return Vec::new();
-        };
-        let Some(info) = self.peers.get(&next).copied() else {
-            return Vec::new();
+        let next = DeviceId::try_from(to.to_string()).ok();
+        let Some((next, info)) = next.and_then(|n| Some((n, self.peers.get(&n).copied()?))) else {
+            return self.cannot_carry_on(from, edge, position);
         };
         if self.is_refused(&next) {
-            return Vec::new();
+            return self.cannot_carry_on(from, edge, position);
         }
         let held = self.held_modifiers(&info);
         let carried = self.carried.take().unwrap_or(0.0);
         let (later_x, later_y) = self.unconsumed();
         self.mode = Mode::Sending(next);
         self.awaiting_answer = true;
+        self.target_entry = Some(edge);
         self.begin_visit();
         // If this computer is next to that one, the pointer can come straight
         // home from there.
@@ -2207,6 +2244,8 @@ impl Engine {
         self.mode = Mode::Sending(peer);
         self.awaiting_answer = true;
         self.sending_edge = facing.unwrap_or(Edge::Right);
+        // It comes back by its edge facing this computer, if there is one.
+        self.target_entry = facing.map(Edge::opposite);
         self.begin_visit();
         actions.push(Action::Send(
             peer,

@@ -68,6 +68,10 @@ const BACK_WITHIN: Duration = Duration::from_secs(90);
 /// Set at quit: running prompts stop.
 static QUITTING: AtomicBool = AtomicBool::new(false);
 const SETTINGS_FILE: &str = "agent.toml";
+/// How many local connections to the bridge are served at once.
+const BRIDGE_CONNECTIONS: usize = 32;
+/// How long a local connection has to send its request.
+const BRIDGE_READ_WITHIN: Duration = Duration::from_secs(10);
 
 /// Whether DeskMesh is quitting, so whatever waits stops.
 pub(crate) fn quitting() -> bool {
@@ -110,8 +114,8 @@ impl AgentSettings {
             "# Let your other computers send prompts to Claude Code on this one.\n{}",
             toml::to_string(self).map_err(std::io::Error::other)?
         );
-        std::fs::create_dir_all(deskmesh_net::config_dir())?;
-        std::fs::write(Self::path(), text)
+        // Read for every prompt, so never seen half written.
+        deskmesh_net::write_atomic(&Self::path(), text.as_bytes()).map_err(std::io::Error::other)
     }
 }
 
@@ -558,7 +562,9 @@ impl AgentHub {
             Ok(Err(why)) => return refuse(&why),
             Err(e) => return refuse(&e.to_string()),
         };
-        let Some(_busy) = Busy::take(&self.busy, &format!("open:{session}")) else {
+        // The same mark as carrying the conversation on, so the two never
+        // write it at once.
+        let Some(_busy) = Busy::take(&self.busy, &session) else {
             return refuse("That chat is still answering another prompt from DeskMesh.");
         };
         let name = self.sender_name(from);
@@ -598,15 +604,23 @@ impl AgentHub {
         let port = listener.local_addr()?.port();
         let key = new_key()?;
         write_bridge_file(&self.bridge_dir, port, &key)?;
+        // Anything on this computer can connect before showing the key, so
+        // what it may hold up is limited.
+        let open = Arc::new(tokio::sync::Semaphore::new(BRIDGE_CONNECTIONS));
         loop {
             let (stream, _) = listener.accept().await?;
+            let Ok(permit) = Arc::clone(&open).try_acquire_owned() else {
+                continue;
+            };
             let hub = Arc::clone(&self);
             let key = key.clone();
             tokio::spawn(async move {
+                let _permit = permit;
                 let (read, mut write) = stream.into_split();
                 let mut line = String::new();
-                let mut read = BufReader::new(read).take(4 * 1024 * 1024);
-                if read.read_line(&mut line).await.is_err() {
+                let mut read = BufReader::new(read).take(LONGEST_PROMPT as u64 + 64 * 1024);
+                let request = tokio::time::timeout(BRIDGE_READ_WITHIN, read.read_line(&mut line));
+                if !matches!(request.await, Ok(Ok(_))) {
                     return;
                 }
                 let answer = match serde_json::from_str::<Value>(&line) {
@@ -900,6 +914,18 @@ fn prepare(
         }
         AgentTarget::Open { .. } => return Err("An open chat isn't started here.".into()),
     };
+    // Open in a window, however long it has sat still: two writing one
+    // conversation spoil it.
+    if let AgentTarget::Continue { session } = target
+        && assistant
+            .open_chats()
+            .is_ok_and(|chats| chats.iter().any(|c| c.session == *session))
+    {
+        return Err(
+            "That conversation is open in a window on this computer. Use mode open to type into it, or mode copy to work in a copy."
+                .into(),
+        );
+    }
     let changed = match target {
         AgentTarget::Continue { session } => assistant.session_changed(session),
         _ => None,

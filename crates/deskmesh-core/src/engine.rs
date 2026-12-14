@@ -1379,6 +1379,7 @@ impl Engine {
     // ----------------------------------------------------- peer messages
 
     pub fn on_session(&mut self, from: DeviceId, msg: Session) -> Vec<Action> {
+        let msg = finite_positions(msg);
         match msg {
             Session::Enter {
                 edge,
@@ -1437,7 +1438,10 @@ impl Engine {
                 self.carried = past.is_finite().then_some(past.clamp(0.0, MOST_CARRIED));
                 Vec::new()
             }
-            Session::Exited { position, .. } if self.mode == Mode::Sending(from) => {
+            Session::Exited { edge, position } if self.mode == Mode::Sending(from) => {
+                // After a jump or going on through another computer, the edge
+                // the pointer left by isn't the one it comes back through.
+                self.sending_edge = edge.opposite();
                 let at = self.landing_back_from(from, position);
                 let mut actions = vec![Action::Log(format!(
                     "the pointer came back through the {:?} edge, landing at {:.0},{:.0}",
@@ -2195,6 +2199,13 @@ impl Engine {
         if self.paused {
             return Vec::new();
         }
+        // The letting go would go to the other computer, and this one would
+        // go on dragging after control came back.
+        if self.mode == Mode::Local && !self.local_seen_buttons.is_empty() {
+            return vec![Action::Info(
+                "Let go of the mouse button first, then press the shortcut again.".to_string(),
+            )];
+        }
         let target = match index {
             0 => None,
             n => match self.jump_order.get(n - 1) {
@@ -2344,14 +2355,22 @@ impl Engine {
             .filter(|v| v.area.contains(at))
             .map(|v| v.id)
             .collect();
-        vec![
+        let mut actions = vec![
             // The pointer was kept somewhere out of the way while hidden. It goes
             // to where it lands first, and is only shown then.
             Action::LandAt(at.0, at.1),
             Action::Block(false),
             Action::Inject(Inject::MoveTo(at.0, at.1)),
             Action::ModeChanged(self.mode),
-        ]
+        ];
+        // A lock made over there held the pointer there. Kept on here, it
+        // would quietly stop every edge and picture.
+        if std::mem::take(&mut self.locked) {
+            actions.push(Action::Info(
+                "The pointer came back here, so it's unlocked.".to_string(),
+            ));
+        }
+        actions
     }
 
     /// Stops being controlled and releases everything the controller held.
@@ -2677,4 +2696,31 @@ fn jump_index(usage: u16) -> Option<usize> {
     (0x1E..=0x26)
         .contains(&usage)
         .then(|| usize::from(usage - 0x1E))
+}
+
+/// Positions from another computer that aren't numbers become the middle of
+/// the edge, so the pointer never ends up nowhere.
+fn finite_positions(msg: Session) -> Session {
+    let fix = |p: f64| if p.is_finite() { p } else { 0.5 };
+    match msg {
+        Session::Enter {
+            edge,
+            position,
+            held,
+        } => Session::Enter {
+            edge,
+            position: fix(position),
+            held,
+        },
+        Session::Exited { edge, position } => Session::Exited {
+            edge,
+            position: fix(position),
+        },
+        Session::Onward { to, edge, position } => Session::Onward {
+            to,
+            edge,
+            position: fix(position),
+        },
+        other => other,
+    }
 }

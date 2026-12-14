@@ -581,7 +581,12 @@ async fn run_capture(
                 Some(CaptureCommand::Release) => {
                     decide_by = None;
                     repeating = None;
-                    release(&portal, &session, &mut active, &mut holding).await;
+                    if !release(&portal, &session, &mut active, &mut holding).await {
+                        // Input that can't be given back stays caught; a new
+                        // session hands it back.
+                        let _ = session.close().await;
+                        return Err(os("the desktop wouldn't take input back"));
+                    }
                     if std::mem::take(&mut change_waiting) {
                         place_barriers(
                             &portal, &session, edges, &mut enabled, &mut barrier_edges, &mut bounds,
@@ -652,8 +657,11 @@ async fn run_capture(
             },
             Some(event) = deactivated.next() => {
                 // The desktop took input back by itself, as it does for its own
-                // shortcuts and when the screen locks.
-                if active.is_some() && active == event.activation_id() {
+                // shortcuts and when the screen locks. Not every desktop numbers
+                // its activations, and then any deactivation counts.
+                let id = event.activation_id();
+                if holding && (active.is_none() || id.is_none() || active == id) {
+                    repeating = None;
                     active = None;
                     holding = false;
                     INPUT_HELD.store(false, Ordering::SeqCst);
@@ -661,12 +669,16 @@ async fn run_capture(
             },
             () = sleep_until_if_any(wait_until) => {
                 decide_by = None;
-                if !swallow.load(Ordering::SeqCst) {
-                    release(&portal, &session, &mut active, &mut holding).await;
+                if !swallow.load(Ordering::SeqCst)
+                    && !release(&portal, &session, &mut active, &mut holding).await
+                {
+                    let _ = session.close().await;
+                    return Err(os("the desktop wouldn't take input back"));
                 }
             },
             () = sleep_until_if_any(next_repeat) => {
-                repeating = repeating.filter(|_| swallow.load(Ordering::SeqCst)).map(|(code, _)| {
+                let held = swallow.load(Ordering::SeqCst) && INPUT_HELD.load(Ordering::SeqCst);
+                repeating = repeating.filter(|_| held).map(|(code, _)| {
                     handler(RawEvent::Key { code, pressed: true }, Origin::Device);
                     (code, tokio::time::Instant::now() + REPEAT_EVERY)
                 });
@@ -770,15 +782,16 @@ async fn run_jump_shortcuts(jumps: mpsc::UnboundedSender<u32>) -> Result<()> {
 }
 
 /// Gives input back. Not every desktop provides an activation number.
+/// False when the desktop refused, and input may still be caught.
 async fn release(
     portal: &InputCapture,
     session: &ashpd::desktop::Session<InputCapture>,
     active: &mut Option<u32>,
     holding: &mut bool,
-) {
+) -> bool {
     INPUT_HELD.store(false, Ordering::SeqCst);
     if !std::mem::take(holding) {
-        return;
+        return true;
     }
     let mut options = ReleaseOptions::default();
     if let Some(id) = active.take() {
@@ -786,7 +799,9 @@ async fn release(
     }
     if let Err(e) = portal.release(session, options).await {
         crate::note(format!("Couldn't give input back to the desktop: {e}"));
+        return false;
     }
+    true
 }
 
 /// Which chosen edge a point is closest to.

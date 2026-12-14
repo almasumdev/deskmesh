@@ -744,6 +744,10 @@ fn download_and_install(
     shared
         .log()
         .write(&format!("update {} downloaded and checked", update.version));
+    // Cancel pressed while the download was being checked.
+    if cancel.is_cancelled() {
+        return Err("cancelled".into());
+    }
     let mut settings = Settings::load();
     settings.updating_to = Some(update.version.clone());
     settings.save()?;
@@ -2150,6 +2154,22 @@ fn tick_pairing(shared: &Shared) {
     let left = deadline.saturating_duration_since(Instant::now());
     if left.is_zero() {
         state.prompt_deadline = None;
+        // With prompts on, a computer that connects can run Claude Code here,
+        // so someone has to be here to say yes.
+        if crate::agent::AgentSettings::load().enabled {
+            if let Some(prompt) = state.prompt.take() {
+                prompt.answer(false);
+            }
+            shared.log().write(
+                "a request to connect ran out: prompts for Claude Code are on, so it needs a click",
+            );
+            state.pair.stage = "failed".into();
+            state.pair.message =
+                "Prompts for Claude Code are on here, so a computer only connects \
+                                  when someone clicks Connect now. Try again from there."
+                    .into();
+            return;
+        }
         if let Some(prompt) = state.prompt.take() {
             prompt.answer(true);
             state.accepted_unattended = true;

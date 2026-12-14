@@ -16,7 +16,7 @@ mod video;
 mod wire;
 
 pub use discovery::Found;
-pub use files::config_dir;
+pub use files::{config_dir, write_atomic};
 pub use identity::{DeviceId, Identity};
 pub use node::{Connection, DEFAULT_PORT, Node, NodeConfig, NodeEvent, PairingPrompt};
 pub use trust::{Peer, PeerPermissions, TrustStore};

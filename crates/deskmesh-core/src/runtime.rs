@@ -1031,7 +1031,11 @@ impl Parts {
             }
             NodeEvent::Session {
                 id,
-                msg: Session::Enter { .. } | Session::Jump { .. } | Session::EnterView { .. },
+                msg:
+                    Session::Enter { .. }
+                    | Session::Jump { .. }
+                    | Session::EnterView { .. }
+                    | Session::EnterWindowView { .. },
             } if !self.can_inject.load(Ordering::SeqCst)
                 || blocks_control(platform::input_obstacle()) =>
             {
@@ -1068,8 +1072,12 @@ impl Parts {
             }
             NodeEvent::Motion { id, motion, course } => {
                 if self.engine.mode() == Mode::Receiving(id) {
-                    self.heard_controller = Some(Instant::now());
-                    self.stray = None;
+                    // A still wake-up, sent while that computer's pointer only
+                    // nears an edge, says nothing about it being in control.
+                    if course.is_some() || motion.seq != 0 {
+                        self.heard_controller = Some(Instant::now());
+                        self.stray = None;
+                    }
                 } else if course.is_some() && self.stray_input_from(id) {
                     return self.engine.not_controlled_by(id);
                 } else if course.is_none() && self.engine.mode() == Mode::Local {

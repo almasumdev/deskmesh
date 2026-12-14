@@ -52,6 +52,8 @@ fn transport() -> Arc<quinn::TransportConfig> {
     // room means the pointer goes straight to where the hand is when the
     // network comes back, without first replaying where it has been.
     t.datagram_send_buffer_size(MOTION_BACKLOG);
+    // Each copied item is read whole, so only a couple at a time.
+    t.max_concurrent_uni_streams(2u32.into());
     Arc::new(t)
 }
 

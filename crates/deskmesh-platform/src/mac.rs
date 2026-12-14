@@ -12,7 +12,9 @@ use core_foundation::base::TCFType;
 use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
 use core_foundation::mach_port::CFMachPortRef;
-use core_foundation::runloop::{CFRunLoop, kCFRunLoopCommonModes, kCFRunLoopDefaultMode};
+use core_foundation::runloop::{
+    CFRunLoop, CFRunLoopRunResult, kCFRunLoopCommonModes, kCFRunLoopDefaultMode,
+};
 use core_foundation::string::{CFString, CFStringRef};
 use core_graphics::display::CGDisplay;
 use core_graphics::event::{
@@ -442,6 +444,9 @@ pub struct Capture {
     cursor_hidden: AtomicBool,
     stop: Arc<AtomicBool>,
     anchor: Arc<Anchor>,
+    /// Whether the tap is on, as last seen by its thread after turning it
+    /// back on. Off for good, input held here reaches nothing.
+    tap_on: Arc<AtomicBool>,
     run_loop: CFRunLoop,
     thread: Option<JoinHandle<()>>,
 }
@@ -469,13 +474,28 @@ impl Capture {
         let swallow = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let anchor = Arc::new(Anchor::default());
+        let tap_on = Arc::new(AtomicBool::new(true));
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread = {
-            let (swallow, stop, anchor) =
-                (Arc::clone(&swallow), Arc::clone(&stop), Arc::clone(&anchor));
+            let (swallow, stop, anchor, on) = (
+                Arc::clone(&swallow),
+                Arc::clone(&stop),
+                Arc::clone(&anchor),
+                Arc::clone(&tap_on),
+            );
             std::thread::Builder::new()
                 .name("deskmesh-capture".into())
-                .spawn(move || run_tap(handler, include_injected, swallow, stop, anchor, ready_tx))
+                .spawn(move || {
+                    run_tap(
+                        handler,
+                        include_injected,
+                        swallow,
+                        stop,
+                        anchor,
+                        on,
+                        ready_tx,
+                    );
+                })
                 .map_err(|e| os(format!("could not start the capture thread: {e}")))?
         };
         match ready_rx.recv() {
@@ -485,6 +505,7 @@ impl Capture {
                 cursor_hidden: AtomicBool::new(false),
                 stop,
                 anchor,
+                tap_on,
                 run_loop,
                 thread: Some(thread),
             }),
@@ -557,9 +578,14 @@ impl Capture {
         let _ = CGDisplay::warp_mouse_cursor_position(at);
     }
 
-    /// Whether forwarded input stopped arriving. The tap keeps reporting it.
+    /// Whether input held here stopped reaching DeskMesh: the tap is off and
+    /// can't be turned on again, or permission for it was taken away. The
+    /// pointer then has to come home, or it stays hidden with no way back.
     pub fn input_lost(&self) -> bool {
-        false
+        self.swallow.load(Ordering::SeqCst)
+            && (!self.tap_on.load(Ordering::SeqCst)
+                || AXIsProcessTrusted() == 0
+                || !CGPreflightListenEventAccess())
     }
 }
 
@@ -637,6 +663,7 @@ fn run_tap(
     swallow: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     anchor: Arc<Anchor>,
+    tap_on: Arc<AtomicBool>,
     ready: mpsc::Sender<Result<CFRunLoop>>,
 ) {
     // macOS turns off a tap that answers slowly, and every movement waits here.
@@ -709,17 +736,26 @@ fn run_tap(
 
     while !stop.load(Ordering::SeqCst) {
         // SAFETY: kCFRunLoopDefaultMode is a constant provided by CoreFoundation.
-        CFRunLoop::run_in_mode(
+        let ran = CFRunLoop::run_in_mode(
             unsafe { kCFRunLoopDefaultMode },
             Duration::from_millis(250),
             false,
         );
+        // With its source gone, the run loop returns at once: not a busy loop.
+        if matches!(ran, CFRunLoopRunResult::Finished) {
+            std::thread::sleep(Duration::from_millis(250));
+        }
         // macOS can turn a tap off without saying so. Left off, nothing would
         // be captured until DeskMesh was restarted.
+        let port = tap.mach_port().as_concrete_TypeRef();
         // SAFETY: the port belongs to the tap created above, alive in this scope.
-        if !unsafe { CGEventTapIsEnabled(tap.mach_port().as_concrete_TypeRef()) } {
+        let mut on = unsafe { CGEventTapIsEnabled(port) };
+        if !on {
             reenable_tap();
+            // SAFETY: as above.
+            on = unsafe { CGEventTapIsEnabled(port) };
         }
+        tap_on.store(on, Ordering::SeqCst);
     }
     TAP_PORT.with(|port| port.set(std::ptr::null_mut()));
 }

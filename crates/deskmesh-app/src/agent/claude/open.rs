@@ -121,7 +121,7 @@ impl Claude {
             .as_ref()
             .and_then(|f| f.metadata().ok())
             .map_or(0, |m| m.len());
-        if let Err(e) = deliver(chat, prompt) {
+        if let Err(e) = deliver_within(chat, prompt, DELIVER_WITHIN) {
             return refuse(format!(
                 "Couldn't reach the chat \"{}\": {e}. It may have just closed.",
                 chat.name
@@ -296,13 +296,30 @@ fn pick<'a>(chats: &'a [OpenChat], wanted: &str) -> Result<&'a OpenChat, String>
     }
 }
 
+/// How long a chat has to take a prompt into its inbox.
+const DELIVER_WITHIN: Duration = Duration::from_secs(20);
+
+/// [`deliver`], given up on after `within`: a chat that is open but not
+/// reading its inbox must not hold this, or DeskMesh quitting, up for ever.
+fn deliver_within(chat: &OpenChat, prompt: &str, within: Duration) -> std::io::Result<()> {
+    let (socket, key, prompt) = (chat.socket.clone(), chat.key.clone(), prompt.to_string());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(deliver(&socket, key.as_deref(), &prompt));
+    });
+    rx.recv_timeout(within).unwrap_or_else(|_| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "it didn't take the prompt",
+        ))
+    })
+}
+
 /// Puts the prompt in the chat's inbox.
-fn deliver(chat: &OpenChat, prompt: &str) -> std::io::Result<()> {
+fn deliver(socket: &Path, key: Option<&Path>, prompt: &str) -> std::io::Result<()> {
     let mut lines = String::new();
     // The key is passed on to the chat it belongs to, and nowhere else.
-    if let Some(token) = chat
-        .key
-        .as_ref()
+    if let Some(token) = key
         .and_then(|k| std::fs::read_to_string(k).ok())
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty())
@@ -313,7 +330,7 @@ fn deliver(chat: &OpenChat, prompt: &str) -> std::io::Result<()> {
     let message = json!({ "type": "user", "message": { "role": "user", "content": prompt } });
     lines.push_str(&message.to_string());
     lines.push('\n');
-    send(&chat.socket, lines.as_bytes())
+    send(socket, lines.as_bytes())
 }
 
 #[cfg(unix)]

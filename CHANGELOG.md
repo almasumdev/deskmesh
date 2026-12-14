@@ -2,6 +2,14 @@
 
 All notable changes to DeskMesh. Versions follow [semantic versioning](https://semver.org) while in 0.x: a new minor version may need every computer updated, and a patch version never does.
 
+## Unreleased
+
+- **Pairing is safer with prompts on.** While prompts for Claude Code are on, a computer only connects when someone clicks Connect now; the countdown no longer lets it in by itself. Pairing an already paired computer again keeps the permissions you set for it.
+- **Fewer ways to lose the pointer or the mouse button.** The jump shortcut waits until the mouse button is let go. Coming back from another computer lands on the edge that computer names, also after a jump. A lock made on another computer ends when the pointer comes home. A Watch window picture is refused when the other computer can't take input, as screens already were.
+- **Input capture recovers by itself.** On Windows, hooks that Windows removed are put back within a second or two. On a Mac, a capture the system turned off is noticed. On Linux (Wayland), deactivation without a number counts, held keys stop repeating when the desktop takes input back, and a failed hand-back restarts the session.
+- **Network.** Reconnecting is no longer blocked when another computer answers at an old address. Copied items are taken two at a time, and not at all from a computer that may not send them. A connection that says nothing for 5 seconds is closed. Why reconnecting fails now goes in the log.
+- **Settings.** A settings file that can't be read is kept as settings.toml.bad and the defaults are used. Settings and prompt settings are saved through a temporary file. The prompt bridge on this computer limits connections and how long a request may take. A cancelled update download stops at once.
+
 ## 0.1.38 (14 December 2026)
 
 - **Prompts can go into a Claude Code chat open on another computer.** Claude gets a new tool, open_chats, that lists the chats open in windows on another computer, and ask_claude can now type a prompt into one of them (mode open). It shows in that chat, where its person can see it, as a message from another Claude, and the chat's answer comes back. It all goes over your own network: it works with no internet between the computers and with each computer signed in to a different Claude account (Claude itself still needs the internet to answer). It needs Claude Code 2.1.224 or newer on the computer with the chat, and one chat started after updating.

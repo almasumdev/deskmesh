@@ -77,8 +77,17 @@ impl Cancel {
     }
 
     /// Waits for a program to end, unless cancelled first.
-    fn run(&self, child: Child, mut while_waiting: impl FnMut()) -> Result<bool, String> {
-        *self.running.lock().unwrap_or_else(PoisonError::into_inner) = Some(child);
+    fn run(&self, mut child: Child, mut while_waiting: impl FnMut()) -> Result<bool, String> {
+        {
+            let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+            // Cancelled before it started: it doesn't go on.
+            if self.is_cancelled() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(false);
+            }
+            *running = Some(child);
+        }
         loop {
             std::thread::sleep(Duration::from_millis(200));
             let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);

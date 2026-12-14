@@ -11,8 +11,14 @@ const MAX_MESSAGE: usize = 1024 * 1024;
 
 pub async fn write_msg<T: Serialize>(send: &mut quinn::SendStream, msg: &T) -> Result<()> {
     let body = postcard::to_stdvec(msg).map_err(|e| NetError::Protocol(format!("encode: {e}")))?;
-    let len =
-        u32::try_from(body.len()).map_err(|_| NetError::Protocol("message too large".into()))?;
+    // The other side closes the connection on a message it can't take.
+    if body.len() > MAX_MESSAGE {
+        return Err(NetError::Protocol(format!(
+            "message of {} bytes is too large",
+            body.len()
+        )));
+    }
+    let len = body.len() as u32;
     send.write_all(&len.to_be_bytes()).await.map_err(io_error)?;
     send.write_all(&body).await.map_err(io_error)?;
     Ok(())

@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::os::windows::process::CommandExt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Once, OnceLock, mpsc};
 use std::thread::JoinHandle;
 
@@ -36,22 +36,22 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MAPVK_VSC_TO_VK_EX,
-    MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
-    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
-    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
-    MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY,
-    VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
+    GetAsyncKeyState, GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
+    KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE,
+    LASTINPUTINFO, MAPVK_VSC_TO_VK_EX, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+    MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, MapVirtualKeyW, SendInput,
+    VIRTUAL_KEY, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetCursorPos, GetMessageW, GetSystemMetrics, HC_ACTION, KBDLLHOOKSTRUCT,
+    CallNextHookEx, GetCursorPos, GetMessageW, GetSystemMetrics, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT,
     LLKHF_EXTENDED, LLKHF_INJECTED, LLKHF_UP, MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT,
     PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetCursorPos, SetWindowsHookExW, UnhookWindowsHookEx,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_USER,
-    WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1, XBUTTON2,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetCursorPos, SetTimer, SetWindowsHookExW,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_TIMER, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1, XBUTTON2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateCursor, GetForegroundWindow, GetWindowThreadProcessId, SPI_SETCURSORS, SYSTEM_CURSOR_ID,
@@ -446,6 +446,63 @@ struct HookState {
     reserved: HashSet<u32>,
 }
 
+/// When the hooks last saw input, in the system's input clock.
+static HOOKS_HEARD: AtomicU32 = AtomicU32::new(0);
+
+/// How far the system's last input may run ahead of the hooks before they
+/// count as removed.
+const HOOKS_BEHIND_MS: i32 = 1500;
+
+/// The tick of the last keyboard or mouse input anywhere on this desktop.
+fn last_input_tick() -> Option<u32> {
+    let mut info = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    // SAFETY: info is a valid, sized LASTINPUTINFO.
+    let ok = unsafe { GetLastInputInfo(&mut info) }.as_bool();
+    ok.then_some(info.dwTime)
+}
+
+/// Whether input reached Windows that the hooks never saw.
+fn hooks_lost() -> bool {
+    let Some(last) = last_input_tick() else {
+        return false;
+    };
+    last.wrapping_sub(HOOKS_HEARD.load(Ordering::Relaxed)) as i32 > HOOKS_BEHIND_MS
+}
+
+fn heard_input(time: u32) {
+    HOOKS_HEARD.store(time, Ordering::Relaxed);
+}
+
+/// Installs both hooks, or neither.
+fn install_hooks() -> Option<(HHOOK, HHOOK)> {
+    // SAFETY: the hook procedures live for the whole program; the module handle is our own.
+    unsafe {
+        let module = GetModuleHandleW(None).ok().map(HINSTANCE::from);
+        match (
+            SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), module, 0),
+            SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module, 0),
+        ) {
+            (Ok(k), Ok(m)) => {
+                if let Some(now) = last_input_tick() {
+                    heard_input(now);
+                }
+                Some((k, m))
+            }
+            (k, m) => {
+                k.map(|h| UnhookWindowsHookEx(h)).ok();
+                m.map(|h| UnhookWindowsHookEx(h)).ok();
+                None
+            }
+        }
+    }
+}
+
+/// How often the capture thread checks that its hooks are still there.
+const HOOK_CHECK_MS: u32 = 1000;
+
 thread_local! {
     static HOOK: RefCell<Option<HookState>> = const { RefCell::new(None) };
 }
@@ -570,7 +627,10 @@ impl Capture {
         self.forget.store(true, Ordering::SeqCst);
     }
 
-    /// Whether forwarded input stopped arriving. The hooks keep reporting it.
+    /// Whether forwarded input stopped arriving. Windows quietly removes a
+    /// hook that answered too slowly, but the capture thread puts it back
+    /// within a second or two, so forwarding goes on. Touchpad gestures can
+    /// pass by the hooks too, and must not end it.
     pub fn input_lost(&self) -> bool {
         false
     }
@@ -623,25 +683,9 @@ fn run_hooks(
             reserved: HashSet::new(),
         });
     });
-    // SAFETY: the hook procedures live for the whole program; the module handle is our own.
-    let (keyboard, mouse) = unsafe {
-        let module = GetModuleHandleW(None).ok().map(HINSTANCE::from);
-        (
-            SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), module, 0),
-            SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module, 0),
-        )
-    };
-    let (keyboard, mouse) = match (keyboard, mouse) {
-        (Ok(k), Ok(m)) => (k, m),
-        (k, m) => {
-            // SAFETY: unhooking only the hooks that were installed.
-            unsafe {
-                k.map(|h| UnhookWindowsHookEx(h)).ok();
-                m.map(|h| UnhookWindowsHookEx(h)).ok();
-            }
-            let _ = ready.send(Err(os("could not install the keyboard and mouse hooks")));
-            return;
-        }
+    let Some((mut keyboard, mut mouse)) = install_hooks() else {
+        let _ = ready.send(Err(os("could not install the keyboard and mouse hooks")));
+        return;
     };
 
     let mut msg = MSG::default();
@@ -650,7 +694,18 @@ fn run_hooks(
     unsafe {
         let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
         let _ = ready.send(Ok(GetCurrentThreadId()));
-        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {}
+        SetTimer(None, 0, HOOK_CHECK_MS, None);
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            // Windows removes a slow hook without a word; put it back.
+            if msg.message == WM_TIMER && hooks_lost() {
+                let _ = UnhookWindowsHookEx(keyboard);
+                let _ = UnhookWindowsHookEx(mouse);
+                if let Some((k, m)) = install_hooks() {
+                    (keyboard, mouse) = (k, m);
+                    crate::note("Windows removed the keyboard and mouse hooks; put them back");
+                }
+            }
+        }
         let _ = UnhookWindowsHookEx(keyboard);
         let _ = UnhookWindowsHookEx(mouse);
     }
@@ -661,6 +716,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     if code == HC_ACTION as i32 {
         // SAFETY: for HC_ACTION, lparam points to a KBDLLHOOKSTRUCT.
         let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        heard_input(info.time);
         let injected = info.flags.0 & LLKHF_INJECTED.0 != 0;
         if let Some(origin) = origin_of(info.dwExtraInfo, injected)
             && dispatch_key(info, origin)
@@ -871,6 +927,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
     if code == HC_ACTION as i32 {
         // SAFETY: for HC_ACTION, lparam points to an MSLLHOOKSTRUCT.
         let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+        heard_input(info.time);
         let injected = info.flags & LLMHF_INJECTED != 0;
         if let Some(origin) = origin_of(info.dwExtraInfo, injected)
             && dispatch_mouse(wparam.0 as u32, info, origin)

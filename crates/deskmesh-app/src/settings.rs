@@ -59,23 +59,21 @@ impl Settings {
         deskmesh_net::config_dir().join("settings.toml")
     }
 
-    /// Missing or damaged settings fall back to the defaults.
+    /// Missing settings fall back to the defaults. Damaged ones too, kept
+    /// aside as `settings.toml.bad` so the next save doesn't wipe them out.
     pub fn load() -> Self {
-        std::fs::read_to_string(Self::path())
-            .ok()
-            .and_then(|text| toml::from_str(&text).ok())
-            .unwrap_or_default()
+        let path = Self::path();
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        toml::from_str(&text).unwrap_or_else(|_| {
+            let _ = std::fs::rename(&path, path.with_extension("toml.bad"));
+            Self::default()
+        })
     }
 
     pub fn save(&self) -> Result<(), String> {
         let text = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
-        let path = Self::path();
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, text)
-            .and_then(|()| std::fs::rename(&tmp, &path))
-            .map_err(|e| e.to_string())
+        deskmesh_net::write_atomic(&Self::path(), text.as_bytes()).map_err(|e| e.to_string())
     }
 }

@@ -2490,3 +2490,92 @@ fn an_entered_computer_places_its_pointer_before_showing_it() {
         .expect("shown");
     assert!(placed < shown, "{again:?}");
 }
+
+#[test]
+fn a_jump_waits_for_the_mouse_button_to_be_let_go() {
+    let (mut engine, mac) = windows_with_mac_right();
+    engine.set_jump_order(vec![mac]);
+    engine.on_local(LocalInput::Button {
+        button: Button::Left,
+        pressed: true,
+    });
+    let actions = press(&mut engine, &[0x1D, 0x38, 0x2A, 0x03]);
+    assert_eq!(engine.mode(), Mode::Local);
+    assert!(actions.iter().any(|a| matches!(a, Action::Info(_))));
+    engine.on_local(LocalInput::Button {
+        button: Button::Left,
+        pressed: false,
+    });
+    press(&mut engine, &[0x03]);
+    assert_eq!(engine.mode(), Mode::Sending(mac));
+}
+
+#[test]
+fn coming_back_lands_on_the_edge_the_other_computer_names() {
+    let (mut engine, mac) = windows_with_mac_right();
+    engine.set_jump_order(vec![mac]);
+    engine.on_local(LocalInput::Motion {
+        x: 500.0,
+        y: 400.0,
+        dx: 1.0,
+        dy: 0.0,
+    });
+    press(&mut engine, &[0x1D, 0x38, 0x2A, 0x03]);
+    assert_eq!(engine.mode(), Mode::Sending(mac));
+    // The Mac's right edge leads back here, so the pointer comes in on the left.
+    let actions = engine.on_session(
+        mac,
+        Session::Exited {
+            edge: Edge::Right,
+            position: 0.5,
+        },
+    );
+    let (x, _) = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Inject(Inject::MoveTo(x, y)) => Some((*x, *y)),
+            _ => None,
+        })
+        .expect("pointer placed");
+    assert!(x < 10.0, "left edge, x {x}");
+}
+
+#[test]
+fn a_lock_made_over_there_ends_when_the_pointer_comes_home() {
+    let (mut engine, mac) = windows_with_mac_right();
+    cross_right(&mut engine);
+    engine.on_local(LocalInput::Key {
+        code: 0x46,
+        pressed: true,
+    });
+    let actions = engine.on_session(mac, Session::Takeover);
+    assert_eq!(engine.mode(), Mode::Local);
+    assert!(actions.iter().any(|a| matches!(a, Action::Info(_))));
+    move_near_the_right_edge(&mut engine, 2000.0);
+    push_on_right(&mut engine);
+    assert_eq!(engine.mode(), Mode::Sending(mac));
+}
+
+#[test]
+fn a_position_that_is_not_a_number_lands_mid_edge() {
+    let pc = id("pc");
+    let mut engine = Engine::new(Os::Mac, vec![screen(1512.0, 982.0, 2.0)]);
+    engine.peer_connected(pc, peer(Os::Windows));
+    let actions = engine.on_session(
+        pc,
+        Session::Enter {
+            edge: Edge::Left,
+            position: f64::NAN,
+            held: vec![],
+        },
+    );
+    let (x, y) = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Inject(Inject::MoveTo(x, y)) => Some((*x, *y)),
+            _ => None,
+        })
+        .expect("pointer placed");
+    assert!(x.is_finite() && y.is_finite());
+    assert!((y - 491.0).abs() < 2.0, "middle, y {y}");
+}

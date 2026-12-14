@@ -50,6 +50,8 @@ const VIDEO_CONNECT_TIMEOUT: Duration = ms(2000);
 /// Then their own gets another chance, as the firewall may have changed.
 const MAIN_FIRST_FOR: Duration = Duration::from_secs(10 * 60);
 const PAIRING_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a new connection may wait before saying who it is.
+const FIRST_MESSAGE_WITHIN: Duration = Duration::from_secs(5);
 /// Waits between failed reconnect attempts. The first attempt after a drop
 /// is immediate; peers are on the same LAN, so retries stay frequent.
 const RETRY_DELAYS: [Duration; 4] = [ms(250), ms(500), ms(1000), ms(2000)];
@@ -654,14 +656,13 @@ impl Node {
         if addresses.is_empty() {
             return Err(NetError::Connection("no known address".into()));
         }
-        let conn = self.connect_any(addresses).await?;
-        if tls::peer_id(&conn)? != id {
-            conn.close(CLOSE_NORMAL.into(), b"wrong device");
-            return Err(NetError::Connection("a different device answered".into()));
-        }
+        let conn = self.connect_any(addresses, id).await?;
         let (mut send, mut recv) = conn.open_bi().await.map_err(connection_error)?;
         write_msg(&mut send, &self.hello()).await?;
-        match read_msg(&mut recv).await? {
+        let reply = tokio::time::timeout(FIRST_MESSAGE_WITHIN, read_msg(&mut recv))
+            .await
+            .map_err(|_| NetError::Connection("the other computer didn't answer hello".into()))?;
+        match reply? {
             Control::Hello {
                 protocol,
                 oldest,
@@ -811,8 +812,19 @@ impl Node {
     async fn handle_incoming(&self, incoming: quinn::Incoming) -> Result<()> {
         let conn = incoming.await.map_err(connection_error)?;
         let id = tls::peer_id(&conn)?;
-        let (mut send, mut recv) = conn.accept_bi().await.map_err(connection_error)?;
-        match read_msg(&mut recv).await? {
+        // Anyone can get this far. Saying nothing doesn't keep a connection.
+        let first = tokio::time::timeout(FIRST_MESSAGE_WITHIN, async {
+            let (send, mut recv) = conn.accept_bi().await.map_err(connection_error)?;
+            let msg = read_msg(&mut recv).await?;
+            Ok::<_, NetError>((send, recv, msg))
+        })
+        .await;
+        let Ok(first) = first else {
+            conn.close(CLOSE_NORMAL.into(), b"said nothing");
+            return Err(NetError::Connection("the other device said nothing".into()));
+        };
+        let (mut send, recv, first) = first?;
+        match first {
             Control::Hello {
                 protocol,
                 oldest,
@@ -906,7 +918,7 @@ impl Node {
             return Err(NetError::PairingDeclined { by_peer: mine });
         }
 
-        let peer = Peer {
+        let mut peer = Peer {
             id,
             name: device.name,
             os: device.os,
@@ -917,6 +929,11 @@ impl Node {
             permissions: PeerPermissions::default(),
         };
         self.update_trust(|t| {
+            // Pairing again, as after a reinstall there, keeps what the user
+            // allowed or turned off for that computer.
+            if let Some(known) = t.get(&id) {
+                peer.permissions = known.permissions;
+            }
             t.upsert(peer.clone());
             true
         });
@@ -926,7 +943,14 @@ impl Node {
         Ok(peer)
     }
 
-    async fn connect_any(&self, addresses: Vec<SocketAddr>) -> Result<quinn::Connection> {
+    /// Tries every address at once and keeps the first that `expected` answers
+    /// at. Another computer may have been given an old address since, and its
+    /// answer only rules out that address.
+    async fn connect_any(
+        &self,
+        addresses: Vec<SocketAddr>,
+        expected: DeviceId,
+    ) -> Result<quinn::Connection> {
         let mut attempts = JoinSet::new();
         for addr in addresses {
             let endpoint = self.inner.endpoint.clone();
@@ -935,7 +959,14 @@ impl Node {
         let mut last_error = NetError::Connection("no address answered".into());
         while let Some(result) = attempts.join_next().await {
             match result {
-                Ok(Ok(conn)) => return Ok(conn),
+                Ok(Ok(conn)) if tls::peer_id(&conn).ok() == Some(expected) => return Ok(conn),
+                Ok(Ok(conn)) => {
+                    conn.close(CLOSE_NORMAL.into(), b"wrong device");
+                    last_error = NetError::Connection(format!(
+                        "a different device answered at {}",
+                        conn.remote_address()
+                    ));
+                }
                 Ok(Err(e)) => last_error = e,
                 Err(_) => {}
             }
@@ -1065,6 +1096,13 @@ impl Node {
         let streams = conn.clone();
         tokio::spawn(async move {
             while let Ok(mut stream) = streams.accept_uni().await {
+                let wanted = lock(&node.inner.trust)
+                    .get(&id)
+                    .is_some_and(|peer| peer.permissions.clipboard_receive);
+                if !wanted {
+                    let _ = stream.stop(0u32.into());
+                    continue;
+                }
                 let node = node.clone();
                 tokio::spawn(async move {
                     if let Ok(data) = stream.read_to_end(MAX_CLIPBOARD_BYTES).await {
@@ -1145,7 +1183,15 @@ impl Node {
                          under About."
                     )));
                 }
-                Err(_) => {}
+                // The same line goes in the log at most once a minute.
+                Err(e) => {
+                    let name = self
+                        .peers()
+                        .into_iter()
+                        .find(|peer| peer.id == id)
+                        .map_or_else(String::new, |peer| peer.name);
+                    log::warn!("couldn't reach {name}: {e}");
+                }
             }
             let delay = RETRY_DELAYS[failures.min(RETRY_DELAYS.len() - 1)];
             failures += 1;

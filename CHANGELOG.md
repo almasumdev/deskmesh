@@ -2,8 +2,11 @@
 
 All notable changes to DeskMesh. Versions follow [semantic versioning](https://semver.org) while in 0.x: a new minor version may need every computer updated, and a patch version never does.
 
-## 0.1.35 (14 December 2026)
+## 0.1.36 (14 December 2026)
 
+0.1.35 was not published: a check that assumed the build computer runs at normal priority stopped its macOS build. Everything planned for it is here.
+
+- **Prompts work with older Claude Code.** One that doesn't know `--permission-prompts` answered nothing; it is now run again without it, and still refuses on its own whatever needs someone to allow it.
 - **Prompts between computers no longer slow down the pointer.** Claude Code answering a prompt from another computer now runs at low priority, along with everything it starts, so the keyboard and mouse always come first. Before, a prompt starting up could make the pointer jump back out when moving onto that computer.
 - **Carrying on an old conversation is surer.** Claude Code finds a conversation again only from the folder it worked in, so a prompt for one now always runs there. A conversation that isn't on that computer, or whose folder is gone, gets a clear answer instead of a confusing failure, and so does a new conversation in a folder that doesn't exist.
 - **A conversation open in a window is left alone.** Carrying on a conversation that changed in the last two minutes, other than by a prompt from another computer, is refused with a pointer to working in a copy, so two can't write one conversation at once. Carrying on straight after an earlier prompt, or after working in a copy, still works.

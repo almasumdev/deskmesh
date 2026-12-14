@@ -1176,7 +1176,7 @@ dependencies = [
 
 [[package]]
 name = "deskmesh-app"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "auto-launch",
  "deskmesh-core",
@@ -1203,7 +1203,7 @@ dependencies = [
 
 [[package]]
 name = "deskmesh-core"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "deskmesh-net",
  "deskmesh-platform",
@@ -1216,7 +1216,7 @@ dependencies = [
 
 [[package]]
 name = "deskmesh-net"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "bytes",
  "deskmesh-proto",
@@ -1236,7 +1236,7 @@ dependencies = [
 
 [[package]]
 name = "deskmesh-platform"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "arboard",
  "ashpd",
@@ -1256,7 +1256,7 @@ dependencies = [
 
 [[package]]
 name = "deskmesh-proto"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "postcard",
  "serde",
@@ -1264,14 +1264,14 @@ dependencies = [
 
 [[package]]
 name = "deskmesh-update-key"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "ring",
 ]
 
 [[package]]
 name = "deskmesh-watch"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "ashpd",
  "block2 0.6.2",

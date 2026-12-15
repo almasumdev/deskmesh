@@ -708,8 +708,12 @@ fn start_update(shared: &Arc<Shared>, refresh: &Arc<dyn Fn() + Send + Sync>) {
         let mut state = shared.state();
         state.update_cancel = None;
         match result {
-            Ok(after) => {
-                state.relaunch = after == updates::AfterInstall::Relaunch;
+            Ok(updates::AfterInstall::Relaunch) => {
+                drop(state);
+                restart(&shared);
+                return;
+            }
+            Ok(updates::AfterInstall::Quit) => {
                 let _ = slint::invoke_from_event_loop(|| {
                     let _ = slint::quit_event_loop();
                 });
@@ -1792,10 +1796,7 @@ fn restart_when_permitted(shared: Arc<Shared>) {
                 .status()
                 .is_ok_and(|status| status.success());
             if granted {
-                shared.state().relaunch = true;
-                let _ = slint::invoke_from_event_loop(|| {
-                    let _ = slint::quit_event_loop();
-                });
+                restart(&shared);
                 return;
             }
         }
@@ -1841,6 +1842,94 @@ fn wait_for_the_desktop() {
 
 /// What to start to open this app: on Windows, the starter next to it if it
 /// was installed, so no console window flashes.
+/// Set once the other computers have been told this one is going.
+static SAID_GOODBYE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Set once the copy that replaces this one has been started.
+static NEW_COPY_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// How long the window's loop gets to end before this copy ends without it.
+const RESTART_WITHIN: Duration = Duration::from_secs(5);
+
+/// Ends this copy and starts it again, as after an update. Asking the window's
+/// loop to end isn't always enough: on a Mac that started at login with no
+/// window, the loop went on for 17 minutes. So after a few seconds the
+/// goodbye is said and the new copy started from here.
+fn restart(shared: &Arc<Shared>) {
+    shared.state().relaunch = true;
+    let _ = slint::invoke_from_event_loop(|| {
+        let _ = slint::quit_event_loop();
+    });
+    let shared = Arc::clone(shared);
+    std::thread::spawn(move || {
+        std::thread::sleep(RESTART_WITHIN);
+        // Usually the process has ended by now. Still here, either the loop
+        // never ended or something after it hangs; this copy ends either way.
+        crate::agent::stop_all();
+        if !SAID_GOODBYE.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            shared
+                .log()
+                .write("the window didn't close to restart, so this copy ends by itself");
+            if let Some(kvm) = &shared.kvm {
+                kvm.stop();
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            shared.node.shutdown();
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        if let Err(e) = start_new_copy() {
+            shared
+                .log()
+                .write(&format!("couldn't start the new copy: {e}"));
+        }
+        std::process::exit(0);
+    });
+}
+
+/// Starts the copy that replaces this one, once.
+fn start_new_copy() -> std::io::Result<()> {
+    if NEW_COPY_STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return Ok(());
+    }
+    single_instance::stop_answering();
+    // macOS refuses to run a just-installed app that isn't signed by a known
+    // developer when this copy starts it directly, but lets it start the way
+    // Finder does.
+    #[cfg(target_os = "macos")]
+    if let Some(app) = this_app_bundle() {
+        let mut open = std::process::Command::new("/usr/bin/open");
+        open.arg("-n");
+        // A copy started this way doesn't get this one's surroundings, and
+        // a test copy has to keep its own settings folder.
+        for (name, value) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("DESKMESH_") {
+                let mut pair = name;
+                pair.push("=");
+                pair.push(value);
+                open.arg("--env").arg(pair);
+            }
+        }
+        open.arg(app)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        return Ok(());
+    }
+    std::process::Command::new(app_starter()?)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    Ok(())
+}
+
+/// The DeskMesh.app this program runs from, if it runs from one.
+#[cfg(target_os = "macos")]
+fn this_app_bundle() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let app = exe.parent()?.parent()?.parent()?;
+    (app.extension()? == "app").then(|| app.to_path_buf())
+}
+
 fn app_starter() -> std::io::Result<std::path::PathBuf> {
     let mut exe = std::env::current_exe()?;
     // Installing a new version replaces the file this copy is running from.
@@ -2480,8 +2569,6 @@ pub fn run(hidden: bool) -> Result<()> {
             let _ = slint::quit_event_loop();
         }
     });
-    // Set once the other computers have been told this one is going.
-    let said_goodbye = Arc::new(std::sync::atomic::AtomicBool::new(false));
     // So does the system asking it to quit, as Linux does before shutting down
     // or logging out. The goodbye is said right here, because by then the
     // desktop may be gone and the window's own loop with it.
@@ -2489,7 +2576,6 @@ pub fn run(hidden: bool) -> Result<()> {
     {
         let stop = shared.kvm.as_ref().map(|kvm| kvm.stopper());
         let node = node.clone();
-        let said_goodbye = Arc::clone(&said_goodbye);
         runtime.spawn(async move {
             use tokio::signal::unix::{SignalKind, signal};
             let (Ok(mut quit), Ok(mut hung_up)) = (
@@ -2502,7 +2588,7 @@ pub fn run(hidden: bool) -> Result<()> {
                 _ = quit.recv() => {}
                 _ = hung_up.recv() => {}
             }
-            if !said_goodbye.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            if !SAID_GOODBYE.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 if let Some(stop) = &stop {
                     stop();
                 }
@@ -2522,9 +2608,8 @@ pub fn run(hidden: bool) -> Result<()> {
         let stop = shared.kvm.as_ref().map(|kvm| kvm.stopper());
         let node = node.clone();
         let handle = runtime.handle().clone();
-        let said_goodbye = Arc::clone(&said_goodbye);
         deskmesh_platform::on_session_end(move || {
-            if said_goodbye.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            if SAID_GOODBYE.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 return;
             }
             if let Some(stop) = &stop {
@@ -2671,7 +2756,7 @@ pub fn run(hidden: bool) -> Result<()> {
     // alive unseen.
     crate::agent::stop_all();
 
-    if !said_goodbye.swap(true, std::sync::atomic::Ordering::SeqCst) {
+    if !SAID_GOODBYE.swap(true, std::sync::atomic::Ordering::SeqCst) {
         if let Some(kvm) = &shared.kvm {
             kvm.stop();
         }
@@ -2680,12 +2765,7 @@ pub fn run(hidden: bool) -> Result<()> {
     }
     ran?;
     if shared.state().relaunch {
-        single_instance::stop_answering();
-        std::process::Command::new(app_starter()?)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()?;
+        start_new_copy()?;
     }
     Ok(())
 }
@@ -2926,10 +3006,7 @@ fn connect_callbacks(
     });
     {
         let shared = Arc::clone(shared);
-        b.on_restart(move || {
-            shared.state().relaunch = true;
-            let _ = slint::quit_event_loop();
-        });
+        b.on_restart(move || restart(&shared));
     }
     {
         let (shared, refresh) = (Arc::clone(shared), Arc::clone(refresh));
@@ -3406,10 +3483,11 @@ fn connect_callbacks(
             if shared.kvm.is_none() && deskmesh_platform::permissions().all_granted() {
                 state.relaunch = true;
             }
-            if state.relaunch {
-                let _ = slint::quit_event_loop();
-            }
+            let restarting = state.relaunch;
             drop(state);
+            if restarting {
+                restart(&shared);
+            }
             refresh();
         });
     }

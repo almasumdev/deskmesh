@@ -2,6 +2,11 @@
 
 All notable changes to DeskMesh. Versions follow [semantic versioning](https://semver.org) while in 0.x: a new minor version may need every computer updated, and a patch version never does.
 
+## 0.1.40 (15 December 2026)
+
+- **DeskMesh opens again by itself after an update on a Mac.** macOS refused to start the new version when the old one started it directly, so after updating nothing came back until DeskMesh was opened by hand. The new version now starts the way Finder starts it. If the old version hasn't closed a few seconds after installing, as happened when it had started at login with no window, it now closes by itself and starts the new one. This takes effect from the update after this one, since the version doing the update is the one that restarts.
+- Works with 0.1.14 and newer (protocol 16, unchanged).
+
 ## 0.1.39 (14 December 2026)
 
 - **Pairing is safer with prompts on.** While prompts for Claude Code are on, a computer only connects when someone clicks Connect now; the countdown no longer lets it in by itself. Pairing an already paired computer again keeps the permissions you set for it.

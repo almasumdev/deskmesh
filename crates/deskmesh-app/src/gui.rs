@@ -1846,6 +1846,8 @@ fn wait_for_the_desktop() {
 static SAID_GOODBYE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Set once the copy that replaces this one has been started.
 static NEW_COPY_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Set when the copy that replaces this one should start without a window.
+static RESTART_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// How long the window's loop gets to end before this copy ends without it.
 const RESTART_WITHIN: Duration = Duration::from_secs(5);
 
@@ -1884,6 +1886,155 @@ fn restart(shared: &Arc<Shared>) {
     });
 }
 
+/// How often to check that the other computers can still be reached.
+#[cfg(target_os = "macos")]
+const LAN_CHECK_EVERY: Duration = Duration::from_secs(15);
+/// How long no computer may be connected before the probe is tried.
+#[cfg(target_os = "macos")]
+const LAN_UNREACHABLE_FOR: Duration = Duration::from_secs(60);
+/// The least time between two restarts for a blocked local network.
+#[cfg(target_os = "macos")]
+const LAN_RESTART_EVERY: Duration = Duration::from_secs(30 * 60);
+
+/// What to do after a check of the local network.
+#[cfg(target_os = "macos")]
+#[derive(Debug, PartialEq, Eq)]
+enum LanStep {
+    Wait,
+    Restart,
+    Tell,
+}
+
+/// A blocked probe has to repeat once, to rule out a passing failure. Then a
+/// restart is tried, but not more than once in half an hour, so a block that a
+/// restart doesn't fix ends in a message and not in a loop.
+#[cfg(target_os = "macos")]
+fn after_check(
+    blocked_in_a_row: u32,
+    last_restart: Option<std::time::SystemTime>,
+    now: std::time::SystemTime,
+) -> LanStep {
+    if blocked_in_a_row < 2 {
+        return LanStep::Wait;
+    }
+    match last_restart {
+        None => LanStep::Restart,
+        Some(at) => match now.duration_since(at) {
+            Ok(ago) if ago >= LAN_RESTART_EVERY => LanStep::Restart,
+            _ => LanStep::Tell,
+        },
+    }
+}
+
+/// macOS can give the Local Network permission to another copy of DeskMesh
+/// while this one runs. Every send then fails with "no route to host" until
+/// the process is new. So when paired computers stay unreachable and the probe
+/// says macOS is the cause, this restarts, once in a while.
+#[cfg(target_os = "macos")]
+fn restart_when_local_network_blocked(
+    shared: Arc<Shared>,
+    refresh: Arc<dyn Fn() + Send + Sync>,
+    hidden: bool,
+) {
+    std::thread::spawn(move || {
+        let marker = deskmesh_net::config_dir().join("local-network-restart");
+        let mut unreachable_since: Option<Instant> = None;
+        let mut blocked_in_a_row = 0;
+        loop {
+            std::thread::sleep(LAN_CHECK_EVERY);
+            if shared.state().setup.is_some() || shared.node.peers().is_empty() {
+                continue;
+            }
+            if !shared.node.connections().is_empty() {
+                unreachable_since = None;
+                blocked_in_a_row = 0;
+                continue;
+            }
+            let since = *unreachable_since.get_or_insert_with(Instant::now);
+            if since.elapsed() < LAN_UNREACHABLE_FOR {
+                continue;
+            }
+            let blocked = if std::env::var_os("DESKMESH_PRETEND_LAN_BLOCKED").is_some() {
+                Some(true)
+            } else {
+                deskmesh_net::local_network_blocked()
+            };
+            if blocked == Some(true) {
+                blocked_in_a_row += 1;
+            } else {
+                blocked_in_a_row = 0;
+            }
+            let now = std::time::SystemTime::now();
+            let last_restart = std::fs::read_to_string(&marker)
+                .ok()
+                .and_then(|text| text.trim().parse::<u64>().ok())
+                .map(|secs| std::time::UNIX_EPOCH + Duration::from_secs(secs));
+            match after_check(blocked_in_a_row, last_restart, now) {
+                LanStep::Wait => {}
+                LanStep::Restart => {
+                    let secs = now
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    let _ = deskmesh_net::write_atomic(&marker, secs.to_string().as_bytes());
+                    shared.log().write(
+                        "macOS stopped DeskMesh from reaching the local network, so it restarts",
+                    );
+                    RESTART_HIDDEN.store(hidden, std::sync::atomic::Ordering::SeqCst);
+                    restart(&shared);
+                    return;
+                }
+                LanStep::Tell => {
+                    shared.log().write(
+                        "macOS still stops DeskMesh from reaching the local network after a restart",
+                    );
+                    shared.state().notice = Some(
+                        "macOS isn't letting DeskMesh reach the other computers. Turn on DeskMesh in System Settings > Privacy & Security > Local Network, then quit and reopen DeskMesh.".to_string(),
+                    );
+                    schedule_refresh(&refresh);
+                    return;
+                }
+            }
+        }
+    });
+}
+
+/// Writes to the log where another DeskMesh.app is on this Mac, if one is. macOS
+/// can give the Local Network permission to that copy instead of this one.
+#[cfg(target_os = "macos")]
+fn log_other_copies(shared: Arc<Shared>) {
+    // A test copy runs next to the real one on purpose.
+    if std::env::var_os("DESKMESH_CONFIG_DIR").is_some() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let Ok(output) = std::process::Command::new("/usr/bin/mdfind")
+            .arg("kMDItemCFBundleIdentifier == 'app.deskmesh.DeskMesh'")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+        else {
+            return;
+        };
+        let own = this_app_bundle();
+        for path in String::from_utf8_lossy(&output.stdout).lines() {
+            let path = path.trim();
+            if path.is_empty()
+                || own
+                    .as_deref()
+                    .is_some_and(|own| own == std::path::Path::new(path))
+                || path.contains("/.Trash/")
+                || path.contains(".DeskMesh-old.app")
+                || path.contains(".DeskMesh-update")
+            {
+                continue;
+            }
+            shared.log().write(&format!(
+                "another copy of DeskMesh is at {path}. macOS can give the Local Network permission to that copy instead of this one, so delete it if DeskMesh loses the other computers after a restart."
+            ));
+        }
+    });
+}
+
 /// Starts the copy that replaces this one, once.
 fn start_new_copy() -> std::io::Result<()> {
     if NEW_COPY_STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -1907,14 +2058,22 @@ fn start_new_copy() -> std::io::Result<()> {
                 open.arg("--env").arg(pair);
             }
         }
-        open.arg(app)
-            .stdin(std::process::Stdio::null())
+        open.arg(app);
+        if RESTART_HIDDEN.load(std::sync::atomic::Ordering::SeqCst) {
+            // Everything after --args goes to the app, so this stays last.
+            open.arg("--args").arg("--hidden");
+        }
+        open.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()?;
         return Ok(());
     }
-    std::process::Command::new(app_starter()?)
+    let mut starter = std::process::Command::new(app_starter()?);
+    if RESTART_HIDDEN.load(std::sync::atomic::Ordering::SeqCst) {
+        starter.arg("--hidden");
+    }
+    starter
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -2734,6 +2893,11 @@ pub fn run(hidden: bool) -> Result<()> {
 
     refresh();
     watch_for_updates(Arc::clone(&shared), Arc::clone(&refresh));
+    #[cfg(target_os = "macos")]
+    if sharing {
+        restart_when_local_network_blocked(Arc::clone(&shared), Arc::clone(&refresh), hidden);
+        log_other_copies(Arc::clone(&shared));
+    }
     let something_needs_doing = {
         let state = shared.state();
         state.setup.is_some() || !deskmesh_platform::permissions().all_granted()
@@ -4424,5 +4588,22 @@ mod tests {
         node.forget(&other);
         assert_eq!(rows(&shared), 1, "back after forgetting, with no restart");
         node.shutdown();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_blocked_local_network_restarts_once_in_half_an_hour() {
+        use std::time::{Duration, SystemTime};
+        let now = SystemTime::now();
+        let ago = |mins: u64| Some(now - Duration::from_secs(mins * 60));
+        assert_eq!(after_check(0, None, now), LanStep::Wait);
+        assert_eq!(after_check(1, ago(120), now), LanStep::Wait);
+        assert_eq!(after_check(2, None, now), LanStep::Restart);
+        assert_eq!(after_check(2, ago(10), now), LanStep::Tell);
+        assert_eq!(after_check(3, ago(31), now), LanStep::Restart);
+        assert_eq!(
+            after_check(2, Some(now + Duration::from_secs(600)), now),
+            LanStep::Tell
+        );
     }
 }

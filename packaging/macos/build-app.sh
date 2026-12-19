@@ -1,5 +1,6 @@
 #!/bin/zsh
-# Builds dist/DeskMesh.app and dist/DeskMesh-<version>-macos.zip.
+# Builds dist/DeskMesh-<version>-macos.zip. Outside CI only the zip is kept, so no
+# second DeskMesh.app stays on this Mac.
 # It isn't notarized, so macOS asks for confirmation on first open elsewhere.
 set -e
 root=${0:A:h:h:h}
@@ -64,4 +65,12 @@ else
   codesign --force --deep --sign - --identifier app.deskmesh.DeskMesh "$app"
 fi
 ditto -c -k --keepParent "$app" "dist/DeskMesh-$version-macos.zip"
-echo "Built $app and dist/DeskMesh-$version-macos.zip"
+# macOS gives the Local Network permission to an app by its identifier, so a
+# second DeskMesh.app on this Mac can take it from the installed one.
+if [ -z "${CI:-}" ]; then
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "$app" 2>/dev/null || true
+  rm -rf "$app"
+  echo "Built dist/DeskMesh-$version-macos.zip (the .app isn't kept)"
+else
+  echo "Built $app and dist/DeskMesh-$version-macos.zip"
+fi
